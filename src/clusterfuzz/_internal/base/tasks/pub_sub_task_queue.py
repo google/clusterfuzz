@@ -19,7 +19,7 @@ from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base.feature_flags import FeatureFlags
 
 
-@dataclass
+@dataclass(frozen=True)
 class PubSubTaskQueue:
   """Data class that holds information about a pub/sub queue.
 
@@ -61,10 +61,43 @@ PREPROCESS_QUEUE = PubSubTaskQueue(
     target_size_flag=FeatureFlags.PREPROCESS_QUEUE_SIZE_LIMIT,
 )
 
-SWARMING_PREPROCESS_QUEUE = PubSubTaskQueue(
-    name=tasks.SWARMING_QUEUES[tasks.PREPROCESS_QUEUE],
+# Swarming 3-stage UTask queues:
+# - Preprocess queues receive fuzz tasks from schedule_fuzz and are drained by
+#   platform-specific tworker pools that prepare signed uworker_input bundles.
+# - utask_main queues receive preprocessed tasks (both fuzz and non-fuzz) and
+#   are drained by utask-main-scheduler to create LUCI Swarming tasks.
+#
+# LINUX and ANDROID_EMULATOR share the legacy default Swarming queues
+# (*_DEFAULT), while MAC_ARM64 uses dedicated per-platform queues (*_MAC_ARM64)
+# for independent backpressure, metrics, and kill-switch rollback.
+# TODO(b/591905081): Enumerate active Swarming queues dynamically from
+# swarming.get_supported_platforms() and resolve FeatureFlag IDs from the queue
+# name returned by tasks (blocked on removing the unused MAC entry in
+# swarming.yaml, b/591905283).
+SWARMING_PREPROCESS_QUEUE_DEFAULT = PubSubTaskQueue(
+    name=tasks.SWARMING_PREPROCESS_LEGACY_QUEUE,
     default_target_size=SWARMING_PREPROCESS_TARGET_SIZE_DEFAULT,
     target_size_flag=FeatureFlags.SWARMING_PREPROCESS_QUEUE_SIZE_LIMIT,
+)
+
+# TODO(b/591905081): Remove once active Swarming queues are derived dynamically.
+_SWARMING_PREPROCESS_QUEUE_MAC_ARM64 = PubSubTaskQueue(
+    name=tasks.swarming_queue_for_platform(
+        tasks.SWARMING_PREPROCESS_QUEUE_PREFIX, 'MAC_ARM64'),
+    default_target_size=SWARMING_PREPROCESS_TARGET_SIZE_DEFAULT,
+    target_size_flag=(
+        FeatureFlags.SWARMING_PREPROCESS_QUEUE_SIZE_LIMIT_MAC_ARM64),
+)
+
+SWARMING_PREPROCESS_QUEUES_BY_PLATFORM = {
+    'LINUX': SWARMING_PREPROCESS_QUEUE_DEFAULT,
+    'ANDROID_EMULATOR': SWARMING_PREPROCESS_QUEUE_DEFAULT,
+    'MAC_ARM64': _SWARMING_PREPROCESS_QUEUE_MAC_ARM64,
+}
+
+SWARMING_PREPROCESS_QUEUES = (
+    SWARMING_PREPROCESS_QUEUE_DEFAULT,
+    _SWARMING_PREPROCESS_QUEUE_MAC_ARM64,
 )
 
 UTASK_MAIN_QUEUE = PubSubTaskQueue(
@@ -73,13 +106,37 @@ UTASK_MAIN_QUEUE = PubSubTaskQueue(
     target_size_flag=FeatureFlags.UTASK_MAIN_QUEUE_LIMIT,
 )
 
-SWARMING_UTASK_MAIN_QUEUE = PubSubTaskQueue(
-    name=tasks.SWARMING_QUEUES[tasks.UTASK_MAIN_QUEUE],
+# TODO(b/591905081): Replace static utask_main queue definitions/maps with
+# dynamic lookup from swarming.get_supported_platforms().
+SWARMING_UTASK_MAIN_QUEUE_DEFAULT = PubSubTaskQueue(
+    name=tasks.SWARMING_UTASK_MAIN_LEGACY_QUEUE,
     default_target_size=SWARMING_UTASK_MAIN_QUEUE_LIMIT_DEFAULT,
     target_size_flag=FeatureFlags.SWARMING_UTASK_MAIN_QUEUE_SIZE_LIMIT,
 )
 
+# TODO(b/591905081): Remove once active Swarming queues are derived dynamically.
+SWARMING_UTASK_MAIN_QUEUE_MAC_ARM64 = PubSubTaskQueue(
+    name=tasks.swarming_queue_for_platform(
+        tasks.SWARMING_UTASK_MAIN_QUEUE_PREFIX, 'MAC_ARM64'),
+    default_target_size=SWARMING_UTASK_MAIN_QUEUE_LIMIT_DEFAULT,
+    target_size_flag=(
+        FeatureFlags.SWARMING_UTASK_MAIN_QUEUE_SIZE_LIMIT_MAC_ARM64),
+)
 
+SWARMING_UTASK_MAIN_QUEUES_BY_PLATFORM = {
+    'LINUX': SWARMING_UTASK_MAIN_QUEUE_DEFAULT,
+    'ANDROID_EMULATOR': SWARMING_UTASK_MAIN_QUEUE_DEFAULT,
+    'MAC_ARM64': SWARMING_UTASK_MAIN_QUEUE_MAC_ARM64,
+}
+
+SWARMING_UTASK_MAIN_QUEUES = (
+    SWARMING_UTASK_MAIN_QUEUE_DEFAULT,
+    SWARMING_UTASK_MAIN_QUEUE_MAC_ARM64,
+)
+
+
+# TODO(b/591905081): Accept string flag IDs so per-platform queue limits
+# can be resolved dynamically without FeatureFlags enum entries.
 def get_max_size_for_queue(default_size: int,
                            size_limit_flag: FeatureFlags) -> int:
   """Returns the maximum size for a queue, checking feature flags.

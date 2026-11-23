@@ -116,15 +116,29 @@ POSTPROCESS_QUEUE = 'postprocess'
 UTASK_MAIN_QUEUE = 'utask_main'
 PREPROCESS_QUEUE = 'preprocess'
 
-SWARMING_QUEUES = {
-    PREPROCESS_QUEUE: 'preprocess-swarming',
-    UTASK_MAIN_QUEUE: 'utask_main-swarming',
-}
+SWARMING_PREPROCESS_QUEUE_PREFIX = 'preprocess-swarming'
+SWARMING_UTASK_MAIN_QUEUE_PREFIX = 'utask_main-swarming'
 
-UNVERSIONED_SUBSCRIPTION_QUEUES = frozenset({
-    POSTPROCESS_QUEUE,
-    *SWARMING_QUEUES.values(),
+# Legacy shared Swarming queue names for LINUX and ANDROID_EMULATOR.
+# TODO(b/591904673): Migrate LINUX and ANDROID_EMULATOR to dedicated
+# per-platform Swarming queues and remove these legacy queues and overrides.
+SWARMING_PREPROCESS_LEGACY_QUEUE = 'preprocess-swarming'
+SWARMING_UTASK_MAIN_LEGACY_QUEUE = 'utask_main-swarming'
+
+_LEGACY_SHARED_SWARMING_PLATFORMS = frozenset({
+    'LINUX',
+    'ANDROID_EMULATOR',
 })
+
+_SWARMING_QUEUE_PREFIXES = (
+    SWARMING_PREPROCESS_QUEUE_PREFIX,
+    SWARMING_UTASK_MAIN_QUEUE_PREFIX,
+)
+
+_SWARMING_LEGACY_QUEUES = {
+    SWARMING_PREPROCESS_QUEUE_PREFIX: SWARMING_PREPROCESS_LEGACY_QUEUE,
+    SWARMING_UTASK_MAIN_QUEUE_PREFIX: SWARMING_UTASK_MAIN_LEGACY_QUEUE,
+}
 
 OS_VERSIONED_JOB_QUEUES = frozenset({
     f'{JOBS_PREFIX}-linux',
@@ -164,6 +178,26 @@ def queue_suffix_for_platform(platform):
   # Handle the case where a subqueue is used.
   platform = platform.lower().replace(SUBQUEUE_IDENTIFIER, '-')
   return '-' + platform.lower().replace('_', '-')
+
+
+def is_swarming_queue(queue_name: str) -> bool:
+  """Returns True when queue_name is a Swarming preprocess or utask_main
+  queue."""
+  return (queue_name in _SWARMING_LEGACY_QUEUES.values() or any(
+      queue_name.startswith(f'{prefix}-')
+      for prefix in _SWARMING_QUEUE_PREFIXES))
+
+
+def swarming_queue_for_platform(prefix: str, platform: str) -> str:
+  """Returns the Swarming queue name for |platform| under |prefix|.
+
+  Derives `<prefix>-<platform>` via queue_suffix_for_platform(), except for
+  legacy platforms in _LEGACY_SHARED_SWARMING_PLATFORMS which share the legacy
+  queue for |prefix|.
+  """
+  if platform in _LEGACY_SHARED_SWARMING_PLATFORMS:
+    return _SWARMING_LEGACY_QUEUES.get(prefix, prefix)
+  return prefix + queue_suffix_for_platform(platform)
 
 
 def default_queue_suffix():
@@ -228,7 +262,7 @@ def _uses_unversioned_subscription(queue_name: str) -> bool:
   attributes, and Swarming queues dispatch across guest OS versions from a
   shared unsuffixed queue.
   """
-  return queue_name in UNVERSIONED_SUBSCRIPTION_QUEUES
+  return queue_name == POSTPROCESS_QUEUE or is_swarming_queue(queue_name)
 
 
 def _supports_os_versioned_job_routing(queue_name: str) -> bool:
@@ -814,7 +848,7 @@ def _dispatches_tasks_across_os_versions(queue_name: Optional[str]) -> bool:
   the local dispatcher's BASE_OS_VERSION, so tworkers and schedulers must never
   acknowledge and discard Swarming messages due to a host OS mismatch.
   """
-  return queue_name in SWARMING_QUEUES.values()
+  return bool(queue_name) and is_swarming_queue(queue_name)
 
 
 def get_task_from_message(message, queue=None, can_defer=True,
