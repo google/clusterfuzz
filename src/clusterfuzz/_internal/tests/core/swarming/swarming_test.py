@@ -479,6 +479,19 @@ class SwarmingTest(unittest.TestCase):
     """Tests that is_swarming_job returns False when the job doesn't exist."""
     self.assertFalse(swarming.is_swarming_job('non_existent_job'))
 
+  def test_get_supported_platforms(self):
+    """Tests that get_supported_platforms returns configured platforms."""
+    self.assertCountEqual(swarming.get_supported_platforms(),
+                          ['LINUX', 'ANDROID_EMULATOR', 'MAC', 'MAC_ARM64'])
+
+    with mock.patch(
+        'clusterfuzz._internal.swarming.get_swarming_config') as mock_cfg:
+      mock_cfg.return_value.get.return_value = {'LINUX': {}, 'MAC': None}
+      self.assertEqual(swarming.get_supported_platforms(), ['LINUX'])
+
+      mock_cfg.return_value.get.return_value = None
+      self.assertEqual(swarming.get_supported_platforms(), [])
+
   def test_get_task_dimensions_with_env_var(self):
     """Tests that _get_task_dimensions handles SWARMING_DIMENSIONS env var."""
     environment.set_value('SWARMING_DIMENSIONS', {

@@ -118,6 +118,22 @@ def get_swarming_config() -> local_config.SwarmingConfig | None:
     return None
 
 
+def get_supported_platforms() -> list[str]:
+  """Returns the platforms configured under `mapping` in swarming.yaml.
+
+  Returns:
+    A list of platform names with a non-None Swarming instance spec, or an
+    empty list if the Swarming config is unavailable or has no mapping.
+  """
+  swarming_config = get_swarming_config()
+  if swarming_config is None:
+    return []
+  mapping = swarming_config.get('mapping')
+  if not isinstance(mapping, dict):
+    return []
+  return [platform for platform, spec in mapping.items() if spec is not None]
+
+
 _SWARMING_OS_BY_PLATFORM = {
     'ANDROID_EMULATOR': 'Linux',
     'MAC_ARM64': 'Mac',
