@@ -479,6 +479,46 @@ class SwarmingTest(unittest.TestCase):
     """Tests that is_swarming_job returns False when the job doesn't exist."""
     self.assertFalse(swarming.is_swarming_job('non_existent_job'))
 
+  def test_get_swarming_job_platform(self):
+    """Tests that get_swarming_job_platform returns the platform for swarming
+    jobs and None otherwise."""
+    mac_job = data_types.Job(
+        name='mac_arm64_swarming',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = True')
+    mac_job.put()
+    self.assertEqual(
+        swarming.get_swarming_job_platform(mac_job.name), 'MAC_ARM64')
+
+    non_swarming_job = data_types.Job(
+        name='mac_arm64_local',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = False')
+    non_swarming_job.put()
+    self.assertIsNone(swarming.get_swarming_job_platform(non_swarming_job.name))
+
+    unmapped_job = data_types.Job(
+        name='unmapped_swarming',
+        platform='UNKNOWN-PLATFORM',
+        environment_string='IS_SWARMING_JOB = True')
+    unmapped_job.put()
+    self.assertIsNone(swarming.get_swarming_job_platform(unmapped_job.name))
+
+    self.assertIsNone(swarming.get_swarming_job_platform('non_existent_job'))
+
+  def test_get_swarming_job_platform_with_job_instance(self):
+    """Tests that get_swarming_job_platform avoids DB query when job is
+    provided."""
+    helpers.patch(self,
+                  ['clusterfuzz._internal.datastore.data_types.Job.query'])
+    job = data_types.Job(
+        name='mac_arm64_swarming',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = True')
+    self.assertEqual(
+        swarming.get_swarming_job_platform(job.name, job=job), 'MAC_ARM64')
+    self.mock.query.assert_not_called()
+
   def test_get_supported_platforms(self):
     """Tests that get_supported_platforms returns configured platforms."""
     self.assertCountEqual(swarming.get_supported_platforms(),
