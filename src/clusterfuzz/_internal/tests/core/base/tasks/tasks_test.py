@@ -536,6 +536,21 @@ class GetTaskQueueSelectionTest(unittest.TestCase):
         pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name)
     mock_puller.assert_called_with('utask_main-swarming')
 
+  def test_get_utask_mains_pull_seconds(self, mock_env_get, mock_puller):
+    """Tests get_utask_mains selects pull duration based on queue type."""
+    mock_puller.return_value.get_messages_time_limited.return_value = []
+    mock_env_get.return_value = None
+
+    tasks.get_utask_mains(pub_sub_task_queue.UTASK_MAIN_QUEUE.name)
+    mock_puller.return_value.get_messages_time_limited.assert_called_with(
+        tasks.MAX_UTASKS, tasks.UTASK_QUEUE_PULL_SECONDS)
+
+    for swarming_queue in pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES:
+      with self.subTest(queue=swarming_queue.name):
+        tasks.get_utask_mains(swarming_queue.name)
+        mock_puller.return_value.get_messages_time_limited.assert_called_with(
+            tasks.MAX_UTASKS, tasks.SWARMING_UTASK_QUEUE_PULL_SECONDS)
+
   @mock.patch(
       'clusterfuzz._internal.base.tasks.full_utask_task_model',
       return_value=False)
