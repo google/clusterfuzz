@@ -1215,6 +1215,10 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       build_url=fuzz_task_output.build_url,
       gn_args=fuzz_task_output.gn_args,
       update=True)
+  if uworker_output.platform_id:
+    testcase.platform = uworker_output.platform_id.split(':')[0]
+    testcase.platform_id = uworker_output.platform_id
+    testcase.put()
 
   if group.context.fuzzer_metadata:
     sanitized_metadata = data_handler.sanitize_issue_metadata(
