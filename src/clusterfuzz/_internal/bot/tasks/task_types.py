@@ -174,9 +174,13 @@ class UTask(BaseUTask):
       return
 
     queue = pub_sub_task_queue.UTASK_MAIN_QUEUE
-    is_swarming_job = swarming.is_swarming_job(job_type)
-    if is_swarming_job:
-      queue = pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT
+    swarming_platform = swarming.get_swarming_job_platform(job_type)
+    if swarming_platform is not None:
+      # TODO(b/591905081): Replace dict lookup with a dynamic
+      # pub_sub_task_queue helper backed by tasks.swarming_queue_for_platform().
+      queue = pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES_BY_PLATFORM.get(
+          swarming_platform,
+          pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT)
 
     utask_main_queue_size = tasks.get_utask_main_queue_size(queue.name)
     utask_main_queue_limit = queue.get_max_target_size()
@@ -192,7 +196,8 @@ class UTask(BaseUTask):
       return
 
     # TODO(crfuzz/infra): Refactor so we check against a single source of truth.
-    assert batch_service.is_remote_task(command, job_type) or is_swarming_job
+    assert (batch_service.is_remote_task(command, job_type) or
+            swarming_platform is not None)
 
     logs.info(
         f'Queueing task for remote execution in {queue.name}',

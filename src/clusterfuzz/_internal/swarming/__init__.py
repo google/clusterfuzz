@@ -62,6 +62,41 @@ def is_swarming_enabled() -> bool:
     return False
 
 
+def get_swarming_job_platform(job_name: str,
+                              job: data_types.Job | None = None) -> str | None:
+  """Returns the job's platform if meant to run on swarming, else None.
+
+  Args:
+    job_name: The name of the job.
+    job: The job object, use if available to avoid querying datastore.
+
+  Returns:
+    The platform string for a swarming job, or None otherwise.
+  """
+  if job is None:
+    job = data_types.Job.query(data_types.Job.name == job_name).get()
+    if not job:
+      logs.debug('[Swarming] Job not found', job_name=job_name)
+      return None
+
+  if not has_swarming_env_vars(job.get_environment()):
+    logs.debug('[Swarming] No swarming env var', job_name=job_name)
+    return None
+
+  swarming_config = get_swarming_config()
+  if swarming_config is None:
+    logs.warning(
+        """[Swarming] current task is not suitable for swarming.
+    Reason: failed to retrieve config.""",
+        job_name=job_name)
+    return None
+
+  if _get_instance_spec(swarming_config, job) is None:
+    return None
+
+  return job.platform
+
+
 def is_swarming_job(job_name: str, job: data_types.Job | None = None) -> bool:
   """Validates that the current job is meant to be scheduled on swarming.
 
@@ -72,25 +107,7 @@ def is_swarming_job(job_name: str, job: data_types.Job | None = None) -> bool:
   Returns:
     True if the job is supposed to run on swarming.
   """
-  if job is None:
-    job = data_types.Job.query(data_types.Job.name == job_name).get()
-    if not job:
-      logs.debug('[Swarming] Job not found', job_name=job_name)
-      return False
-
-  if not has_swarming_env_vars(job.get_environment()):
-    logs.debug('[Swarming] No swarming env var', job_name=job_name)
-    return False
-
-  swarming_config = get_swarming_config()
-  if swarming_config is None:
-    logs.warning(
-        """[Swarming] current task is not suitable for swarming.
-    Reason: failed to retrieve config.""",
-        job_name=job_name)
-    return False
-
-  return _get_instance_spec(swarming_config, job) is not None
+  return get_swarming_job_platform(job_name, job=job) is not None
 
 
 def is_swarming_applicable(job_name: str,
