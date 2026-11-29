@@ -17,14 +17,18 @@ import contextlib
 import datetime
 import functools
 import json
+import os
 import random
+import re
 import threading
 import time
 from typing import List
 from typing import Optional
 
 from google.cloud import monitoring_v3
+import yaml
 
+from clusterfuzz._internal import swarming
 from clusterfuzz._internal.base import external_tasks
 from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import memoize
@@ -46,6 +50,14 @@ from clusterfuzz._internal.system import environment
 # Task queue prefixes for various job types.
 JOBS_PREFIX = 'jobs'
 HIGH_END_JOBS_PREFIX = 'high-end-jobs'
+ML_JOBS_PREFIX = 'ml-jobs'
+BASE_OS_VERSION_ATTR = 'base_os_version'
+PROGRESSION_RETRY_TASK_NAME = 'progression'
+PROGRESSION_BAD_MIN_BUILD_RETRY_TASK_NAME = 'progression_bad_min_build'
+PROGRESSION_RETRY_METADATA_KEYS = (
+    f'{PROGRESSION_RETRY_TASK_NAME}_retry',
+    f'{PROGRESSION_BAD_MIN_BUILD_RETRY_TASK_NAME}_retry',
+)
 
 # Default task queue names for various job types. These will be different for
 # different platforms with the platform name added as suffix later.
@@ -108,6 +120,18 @@ SWARMING_QUEUES = {
     UTASK_MAIN_QUEUE: 'utask_main-swarming',
 }
 
+UNVERSIONED_SUBSCRIPTION_QUEUES = frozenset({
+    POSTPROCESS_QUEUE,
+    *SWARMING_QUEUES.values(),
+})
+
+OS_VERSIONED_JOB_QUEUES = frozenset({
+    f'{JOBS_PREFIX}-linux',
+    f'{HIGH_END_JOBS_PREFIX}-linux',
+})
+
+_KNOWN_OS_SUFFIX_PATTERN = re.compile(r'-(ubuntu-\d{2}-\d{2})$')
+
 # See https://github.com/google/clusterfuzz/issues/3347 for usage
 SUBQUEUE_IDENTIFIER = ':'
 
@@ -142,21 +166,12 @@ def queue_suffix_for_platform(platform):
 
 
 def default_queue_suffix():
-  """Get the queue suffix for the current platform."""
+  """Gets the base topic queue suffix for the current platform."""
   queue_override = environment.get_value('QUEUE_OVERRIDE')
   logs.info(f'QUEUE_OVERRIDE is [{queue_override}]. '
             f'Platform is {environment.platform()}')
-  if queue_override:
-    platform = queue_override
-  else:
-    platform = environment.platform()
-
-  platform_suffix = queue_suffix_for_platform(platform)
-  base_os_version = environment.get_value('BASE_OS_VERSION')
-  if base_os_version and 'LINUX' in platform.upper():
-    platform_suffix = f'{platform_suffix}-{base_os_version}'
-
-  return platform_suffix
+  platform = queue_override or environment.platform()
+  return queue_suffix_for_platform(platform)
 
 
 def regular_queue(prefix=JOBS_PREFIX):
@@ -178,6 +193,106 @@ def default_queue():
     return high_end_queue()
 
   return regular_queue()
+
+
+def subscription_name_for_queue(queue_name: Optional[str]) -> Optional[str]:
+  """Resolves the OS-versioned Pub/Sub subscription ID for a queue."""
+  if not queue_name:
+    return queue_name
+
+  base_os_version = environment.get_value('BASE_OS_VERSION')
+  if not base_os_version:
+    return queue_name
+
+  os_suffix = f'-{base_os_version}'
+  if queue_name.endswith(os_suffix):
+    return queue_name
+
+  if _uses_unversioned_subscription(queue_name):
+    return queue_name
+
+  if not _supports_os_versioned_job_routing(queue_name):
+    return queue_name
+
+  if not _config_supports_os_version(queue_name, base_os_version):
+    return queue_name
+
+  return f'{queue_name}{os_suffix}'
+
+
+def _uses_unversioned_subscription(queue_name: str) -> bool:
+  """Returns True for queues that never pull from OS-suffixed subscriptions.
+
+  Postprocess receives GCS OBJECT_FINALIZE notifications without base_os_version
+  attributes, and Swarming queues dispatch across guest OS versions from a
+  shared unsuffixed queue.
+  """
+  return queue_name in UNVERSIONED_SUBSCRIPTION_QUEUES
+
+
+def _supports_os_versioned_job_routing(queue_name: str) -> bool:
+  """Returns True when a job queue stamps per-OS Pub/Sub message attributes.
+
+  project_setup only sets job.base_os_version on LINUX platforms, so non-Linux
+  job queues (such as Android Cuttlefish or Fuchsia hosts running Ubuntu 24.04
+  containers) publish without base_os_version and must pull unsuffixed
+  subscriptions even when queues.yaml defines unused OS subscriptions.
+  """
+  if not _is_any_job_queue(queue_name):
+    return True
+
+  return queue_name in OS_VERSIONED_JOB_QUEUES
+
+
+def _is_any_job_queue(queue_name: str) -> bool:
+  """Returns True when queue_name starts with a platform job queue prefix."""
+  return queue_name.startswith((f'{JOBS_PREFIX}-', f'{HIGH_END_JOBS_PREFIX}-',
+                                f'{ML_JOBS_PREFIX}-'))
+
+
+def _config_supports_os_version(queue_name: str, os_version: str) -> bool:
+  """Checks whether pubsub/queues.yaml enables os_version for queue_name."""
+  config_dir = _resolve_config_directory()
+  if not config_dir:
+    return True
+
+  configured_map = _load_configured_os_versions(os.path.abspath(config_dir))
+  if configured_map is None:
+    return True
+
+  return os_version in configured_map.get(queue_name, frozenset())
+
+
+def _resolve_config_directory() -> Optional[str]:
+  """Resolves the active config directory, or None when ROOT_DIR is unset."""
+  if (not environment.get_value('CONFIG_DIR_OVERRIDE') and
+      not environment.is_running_on_app_engine() and
+      not environment.get_root_directory()):
+    return None
+
+  return environment.get_config_directory()
+
+
+@functools.lru_cache(maxsize=16)
+def _load_configured_os_versions(
+    config_dir: str) -> Optional[dict[str, frozenset[str]]]:
+  """Loads supported_os_versions per queue from pubsub/queues.yaml."""
+  queues_path = os.path.join(config_dir, 'pubsub', 'queues.yaml')
+  if not os.path.isfile(queues_path):
+    return None
+
+  with open(queues_path, encoding='utf-8') as handle:
+    parsed = yaml.safe_load(handle) or {}
+
+  mapping: dict[str, frozenset[str]] = {}
+  for resource in parsed.get('resources') or ():
+    name = resource.get('name')
+    if not name:
+      continue
+    props = resource.get('properties') or {}
+    versions = props.get('supported_os_versions') or ()
+    mapping[name] = frozenset(str(v) for v in versions)
+  return mapping
 
 
 def default_android_queue():
@@ -226,14 +341,16 @@ def get_regular_task(queue=None):
   if not queue:
     queue = regular_queue()
 
-  pubsub_puller = PubSubPuller(queue)
+  subscription_name = subscription_name_for_queue(queue)
+  topic_queue = _strip_os_version_suffix(queue)
+  pubsub_puller = PubSubPuller(subscription_name)
 
   while True:
     messages = pubsub_puller.get_messages(max_messages=1)
     if not messages:
       return None
 
-    task = get_task_from_message(messages[0], queue)
+    task = get_task_from_message(messages[0], topic_queue)
     if not task:
       continue
 
@@ -343,12 +460,8 @@ def get_postprocess_task():
   if not environment.platform().lower() == 'linux':
     return None
 
-  queue_name = POSTPROCESS_QUEUE
-  base_os_version = environment.get_value('BASE_OS_VERSION')
-  if base_os_version:
-    queue_name = f'{queue_name}-{base_os_version}'
-
-  pubsub_puller = PubSubPuller(queue_name)
+  subscription_name = subscription_name_for_queue(POSTPROCESS_QUEUE)
+  pubsub_puller = PubSubPuller(subscription_name)
   logs.info('Pulling from postprocess queue')
   messages = pubsub_puller.get_messages(max_messages=1)
   if not messages:
@@ -370,12 +483,8 @@ def allow_all_tasks():
 
 def get_preprocess_task():
   """Get a preprocess task."""
-  queue_name = PREPROCESS_QUEUE
-  base_os_version = environment.get_value('BASE_OS_VERSION')
-  if base_os_version:
-    queue_name = f'{queue_name}-{base_os_version}'
-
-  pubsub_puller = PubSubPuller(queue_name)
+  subscription_name = subscription_name_for_queue(PREPROCESS_QUEUE)
+  pubsub_puller = PubSubPuller(subscription_name)
   logs.info('Pulling from preprocess queue')
   messages = pubsub_puller.get_messages(max_messages=1)
   if not messages:
@@ -461,8 +570,10 @@ def get_task():
       for p in enable_fuzz_flag.string_value.split(',')
       if p.strip()
   ]
-  if (not enable_fuzz_flag.enabled or
-      environment.platform().lower() not in allowed_platforms):
+  platform = environment.platform().lower()
+  base_platform = environment.base_platform(platform)
+  if (not enable_fuzz_flag.enabled or (platform not in allowed_platforms and
+                                       base_platform not in allowed_platforms)):
     logs.warning('Fuzzing is disabled for long-lived bots.')
     return None
 
@@ -674,8 +785,11 @@ def _filter_task_for_os_mismatch(message, queue) -> bool:
     bool: True if the message had a mismatch and was acknowledged, otherwise
     False.
   """
+  if _dispatches_tasks_across_os_versions(queue):
+    return False
+
   base_os_version = environment.get_value('BASE_OS_VERSION')
-  message_base_os_version = message.attributes.get('base_os_version')
+  message_base_os_version = message.attributes.get(BASE_OS_VERSION_ATTR)
 
   if not message_base_os_version:
     return False
@@ -690,6 +804,16 @@ def _filter_task_for_os_mismatch(message, queue) -> bool:
     return True
 
   return False
+
+
+def _dispatches_tasks_across_os_versions(queue_name: Optional[str]) -> bool:
+  """Returns True when a queue dispatches tasks across guest OS versions.
+
+  Swarming queues select the execution OS via Swarming dimensions rather than
+  the local dispatcher's BASE_OS_VERSION, so tworkers and schedulers must never
+  acknowledge and discard Swarming messages due to a host OS mismatch.
+  """
+  return queue_name in SWARMING_QUEUES.values()
 
 
 def get_task_from_message(message, queue=None, can_defer=True,
@@ -722,27 +846,24 @@ def get_task_from_message(message, queue=None, can_defer=True,
 def get_utask_mains(queue_name: str) -> List[PubSubTask]:
   """Returns a list of tasks for preprocessing many utasks on this bot and then
   running the uworker_mains in the same batch job."""
-  base_os_version = environment.get_value('BASE_OS_VERSION')
-  if base_os_version:
-    queue_name = f'{queue_name}-{base_os_version}'
-
-  pubsub_puller = PubSubPuller(queue_name)
+  subscription_name = subscription_name_for_queue(queue_name)
+  topic_queue = _strip_os_version_suffix(queue_name)
+  pubsub_puller = PubSubPuller(subscription_name)
   messages = pubsub_puller.get_messages_time_limited(MAX_UTASKS,
                                                      UTASK_QUEUE_PULL_SECONDS)
-  return handle_multiple_utask_main_messages(messages, UTASK_MAIN_QUEUE)
+  return handle_multiple_utask_main_messages(messages, topic_queue)
 
 
 @memoize.wrap(memoize.InMemory(60))
 def get_utask_main_queue_size(queue_name: str) -> int:
   """Returns the size of the utask main queue."""
-  base_os_version = environment.get_value('BASE_OS_VERSION')
-  if base_os_version:
-    queue_name = f'{queue_name}-{base_os_version}'
+  subscription_name = subscription_name_for_queue(queue_name)
 
   application_id = utils.get_application_id()
   metric = 'pubsub.googleapis.com/subscription/num_undelivered_messages'
   query_filter = (f'metric.type="{metric}" AND '
-                  f'resource.labels.subscription_id="{queue_name}"')
+                  f'resource.labels.project_id="{application_id}" AND '
+                  f'resource.labels.subscription_id="{subscription_name}"')
 
   try:
     creds = credentials.get_default()[0]
@@ -839,6 +960,7 @@ class _PubSubLeaserThread(threading.Thread):
   """Thread that continuously renews the lease for a message."""
 
   EXTENSION_TIME_SECONDS = 10 * 60  # 10 minutes.
+  FAILURE_WAIT_SECONDS = 5
 
   def __init__(self,
                message,
@@ -884,6 +1006,8 @@ class _PubSubLeaserThread(threading.Thread):
           break
       except Exception:
         logs.error('Leaser thread failed.')
+        if self._done_event.wait(self.FAILURE_WAIT_SECONDS):
+          break
 
 
 def add_utask_main(command: str, input_url: str, job_type: str,
@@ -905,6 +1029,8 @@ def bulk_add_tasks(tasks, queue=None, eta_now=False):
   # Old testcases may pass in queue=None explicitly, so we must check this here.
   if queue is None:
     queue = default_queue()
+  else:
+    queue = _strip_os_version_suffix(queue, tasks)
 
   # If callers want delays, they must do it themselves, because this function is
   # meant to be used for batch tasks which don't need this.
@@ -923,13 +1049,46 @@ def bulk_add_tasks(tasks, queue=None, eta_now=False):
     pubsub_client.publish(topic_name, batch)
 
 
+def _strip_os_version_suffix(queue_name: Optional[str],
+                             task_list=None) -> Optional[str]:
+  """Strips any OS-version subscription suffix to recover the topic name."""
+  if not queue_name:
+    return queue_name
+
+  match = _KNOWN_OS_SUFFIX_PATTERN.search(queue_name)
+  if match and match.start() > 0:
+    return queue_name[:match.start()]
+
+  candidate_versions = set()
+  env_os_version = environment.get_value('BASE_OS_VERSION')
+  if env_os_version:
+    candidate_versions.add(str(env_os_version))
+
+  for task in task_list or ():
+    extra_info = getattr(task, 'extra_info', None) or {}
+    task_os_version = extra_info.get(BASE_OS_VERSION_ATTR)
+    if task_os_version:
+      candidate_versions.add(str(task_os_version))
+
+  for os_version in candidate_versions:
+    os_suffix = f'-{os_version}'
+    if queue_name.endswith(os_suffix) and len(queue_name) > len(os_suffix):
+      return queue_name[:-len(os_suffix)]
+
+  return queue_name
+
+
 def add_task(command,
              argument,
              job_type,
              queue=None,
              wait_time=None,
              extra_info=None):
-  """Add a new task to the job queue."""
+  """Adds a new task to the job queue.
+
+  When `queue` is None, tasks for Swarming-applicable jobs are routed to the
+  job's platform queue instead of the default Linux queue.
+  """
   if wait_time is None:
     wait_time = random.randint(1, TASK_CREATION_WAIT_INTERVAL)
 
@@ -954,11 +1113,14 @@ def add_task(command,
       external_tasks.add_external_task(command, argument, job)
       return
 
+    if queue is None and swarming.is_swarming_applicable(job_type, job=job):
+      queue = queue_for_platform(job.platform)
+
   # Add the task.
   eta = utils.utcnow() + datetime.timedelta(seconds=wait_time)
   extra_info = extra_info or {}
   if base_os_version:
-    extra_info['base_os_version'] = base_os_version
+    extra_info[BASE_OS_VERSION_ATTR] = base_os_version
   task = Task(command, argument, job_type, eta=eta, extra_info=extra_info)
 
   bulk_add_tasks([task], queue=queue)
@@ -1013,6 +1175,12 @@ def redo_testcase(testcase, tasks, user_email):
     if task not in VALID_REDO_TASKS:
       raise InvalidRedoTask(task)
 
+  # TODO(crbug.com/582825425): Support blame and impact tasks for Swarming jobs.
+  if swarming.is_swarming_applicable(testcase.job_type):
+    for task in tasks:
+      if task in ('impact', 'blame'):
+        raise InvalidRedoTask(task)
+
   minimize = 'minimize' in tasks
   regression = 'regression' in tasks
   progression = 'progression' in tasks
@@ -1049,7 +1217,10 @@ def redo_testcase(testcase, tasks, user_email):
     testcase.triaged = False
     testcase.set_metadata('progression_pending', True, update_testcase=False)
     metadata_keys_to_clear += [
-        'last_progression_min', 'last_progression_max', 'last_tested_revision'
+        'last_progression_min',
+        'last_progression_max',
+        'last_tested_revision',
+        *PROGRESSION_RETRY_METADATA_KEYS,
     ]
 
   if impact:

@@ -28,6 +28,11 @@ import yaml
 
 from clusterfuzz._internal import fuzzing
 
+try:
+  import resource
+except ImportError:
+  resource = None
+
 # Tools supporting customization of options via ADDITIONAL_{TOOL_NAME}_OPTIONS.
 # FIXME: Support ADDITIONAL_UBSAN_OPTIONS and ADDITIONAL_LSAN_OPTIONS in an
 # ASAN instrumented build.
@@ -54,6 +59,24 @@ COMMON_SANITIZER_OPTIONS = {
     'print_summary': 1,
     'use_sigaltstack': 1,
 }
+
+# CPU architectures whose binaries live in the default unsuffixed platform
+# resource directory (e.g., `resources/platform/mac`) rather than an
+# architecture-suffixed directory (e.g., `resources/platform/mac_arm64`).
+_UNSUFFIXED_ARCHS = {
+    'x86_64',
+    'x86',
+}
+
+TARGET_OPEN_FILE_LIMIT = 65535
+BUNDLED_GLIBC_SONAMES = (
+    'libc.so.6',
+    'libm.so.6',
+    'libpthread.so.0',
+    'librt.so.1',
+    'libdl.so.2',
+    'libresolv.so.2',
+)
 
 
 class UtaskMainRuntime(enum.Enum):
@@ -365,25 +388,160 @@ def get_sanitizer_options_for_display():
   return result
 
 
+def ensure_open_file_limit(target_limit=TARGET_OPEN_FILE_LIMIT):
+  """Raises soft RLIMIT_NOFILE up to target_limit when allowed."""
+  from clusterfuzz._internal.metrics import logs
+
+  if resource is None:
+    return
+
+  try:
+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+  except (OSError, ValueError) as error:
+    logs.warning(f'Failed to query RLIMIT_NOFILE: {error}')
+    return
+
+  desired_soft = _compute_target_soft_nofile_limit(
+      soft_limit, hard_limit, target_limit, resource.RLIM_INFINITY)
+  if desired_soft <= soft_limit:
+    return
+
+  try:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (desired_soft, hard_limit))
+  except (OSError, ValueError) as error:
+    logs.warning(
+        f'Failed to raise RLIMIT_NOFILE from {soft_limit} to {desired_soft}: '
+        f'{error}')
+
+
+def _compute_target_soft_nofile_limit(soft_limit, hard_limit, target_limit,
+                                      infinity_limit):
+  """Computes the target soft RLIMIT_NOFILE bounded by hard_limit."""
+  if soft_limit >= target_limit:
+    return soft_limit
+  if hard_limit == infinity_limit or hard_limit <= 0:
+    return target_limit
+  return min(target_limit, hard_limit)
+
+
+def _stringify_env(base_env=None):
+  """Returns a stringified environment dict for direct subprocess calls."""
+  raw_env = copy() if base_env is None else dict(base_env)
+  # FIXME: Since we are not using process_handler.run_process here, we can run
+  # into issues with unicode environment variable and values. Add this
+  # explicit hack to convert these into strings.
+  return {str(key): str(value) for key, value in raw_env.items()}
+
+
+def _get_standalone_llvm_symbolizer_env(symbolizer_path, base_env=None):
+  """Returns env for llvm-symbolizer without its dir in LD_LIBRARY_PATH."""
+  standalone_env = _stringify_env(base_env)
+  if platform() == 'WINDOWS':
+    return standalone_env
+
+  symbolizer_dir = os.path.dirname(symbolizer_path)
+  if symbolizer_dir:
+    _strip_directory_from_ld_library_path(standalone_env, symbolizer_dir)
+  return standalone_env
+
+
+def get_llvm_symbolizer_env(symbolizer_path, base_env=None):
+  """Returns a stringified environment safe for launching llvm-symbolizer."""
+  symbolizer_env = _stringify_env(base_env)
+  if platform() == 'WINDOWS':
+    return symbolizer_env
+
+  symbolizer_dir = os.path.dirname(symbolizer_path)
+  if not symbolizer_dir:
+    return symbolizer_env
+
+  if _directory_contains_bundled_glibc(symbolizer_dir):
+    _strip_directory_from_ld_library_path(symbolizer_env, symbolizer_dir)
+    return symbolizer_env
+
+  # Set LD_LIBRARY_PATH to use the right libstdc++.
+  symbolizer_env['LD_LIBRARY_PATH'] = symbolizer_dir
+  return symbolizer_env
+
+
+def _directory_contains_bundled_glibc(directory):
+  """Returns True when directory bundles core glibc shared libraries."""
+  return any(
+      os.path.isfile(os.path.join(directory, soname))
+      for soname in BUNDLED_GLIBC_SONAMES)
+
+
+def _strip_directory_from_ld_library_path(env_map, directory_to_remove):
+  """Removes directory_to_remove from LD_LIBRARY_PATH if present."""
+  current_path = env_map.get('LD_LIBRARY_PATH')
+  if not current_path:
+    return
+  target_norm = os.path.normpath(directory_to_remove)
+  kept_entries = [
+      entry for entry in current_path.split(os.pathsep)
+      if entry and os.path.normpath(entry) != target_norm
+  ]
+  if kept_entries:
+    env_map['LD_LIBRARY_PATH'] = os.pathsep.join(kept_entries)
+    return
+  env_map.pop('LD_LIBRARY_PATH', None)
+
+
+def _probe_llvm_symbolizer(llvm_symbolizer_path):
+  """Probes llvm-symbolizer in standalone and LLVMSymbolizer environments."""
+  standalone_env = _get_standalone_llvm_symbolizer_env(llvm_symbolizer_path)
+  symbolizer_env = get_llvm_symbolizer_env(llvm_symbolizer_path)
+  probes = [('without build dir in LD_LIBRARY_PATH', standalone_env)]
+  if symbolizer_env != standalone_env:
+    probes.append(('with build dir in LD_LIBRARY_PATH', symbolizer_env))
+
+  for probe_label, env in probes:
+    return_code = subprocess.call(
+        [llvm_symbolizer_path, '--help'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env)
+    if return_code != 0:
+      return return_code, probe_label
+  return 0, ''
+
+
 def get_llvm_symbolizer_path():
   """Get the path of the llvm-symbolizer binary."""
+  # Imported here to avoid a circular import (logs imports environment).
+  # TODO(crbug.com/570547357): Find a cleaner solution to handle logs in this
+  # function/module.
+  from clusterfuzz._internal.metrics import logs
+
   llvm_symbolizer_path = get_value('LLVM_SYMBOLIZER_PATH')
 
   if llvm_symbolizer_path and os.path.exists(llvm_symbolizer_path):
     # Make sure that llvm symbolizer binary is executable.
     os.chmod(llvm_symbolizer_path, 0o750)
 
-    return_code = subprocess.call(
-        [llvm_symbolizer_path, '--help'],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL)
+    try:
+      return_code, failed_probe = _probe_llvm_symbolizer(llvm_symbolizer_path)
+    except OSError as e:
+      # E.g. the binary was built for the wrong architecture.
+      logs.warning(f'Failed to execute build llvm-symbolizer at '
+                   f'{llvm_symbolizer_path}, falling back to the default '
+                   f'one. Exception: {e}')
+      return_code = None
+      failed_probe = ''
+
     if return_code == 0:
       # llvm-symbolize works, return it.
       return llvm_symbolizer_path
 
+    if return_code is not None:
+      logs.warning(f'Failed to execute build llvm-symbolizer at '
+                   f'{llvm_symbolizer_path} ({failed_probe}), falling back '
+                   f'to the default one. Return code: {return_code}')
+
   # Either
   # 1. llvm-symbolizer was not found in build archive. OR
-  # 2. llvm-symbolizer fails due to dependency issue, clang regression, etc.
+  # 2. llvm-symbolizer fails due to dependency issue, clang regression, wrong
+  #    architecture, etc.
   # So, use our own version of llvm-symbolizer.
   llvm_symbolizer_path = get_default_tool_path('llvm-symbolizer')
 
@@ -438,12 +596,19 @@ def get_resources_directory():
 def get_platform_resources_directory(platform_override=None):
   """Return the path to platform-specific resources directory."""
   plt = platform_override or platform()
+  platform_directory = os.path.join(get_resources_directory(), 'platform')
 
-  # Android resources share the same android directory.
-  if is_android(plt):
-    plt = 'ANDROID'
+  # All Android variants share the same android directory. It holds host-side
+  # tools (adb, aapt) and device-side payloads (.apk), neither of which is
+  # keyed by host arch, so it is never arch-split.
+  if is_android(plt.upper()):
+    return os.path.join(platform_directory, 'android')
 
-  return os.path.join(get_resources_directory(), 'platform', plt.lower())
+  arch = get_host_cpu_arch()
+  if (not arch or arch in _UNSUFFIXED_ARCHS):
+    return os.path.join(platform_directory, plt.lower())
+
+  return os.path.join(platform_directory, f'{plt.lower()}_{arch}')
 
 
 def get_suppressions_directory():

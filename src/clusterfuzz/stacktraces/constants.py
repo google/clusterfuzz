@@ -203,8 +203,8 @@ RUNTIME_ERROR_REGEX = re.compile(r'#\s*Runtime error in (.*)')
 RUNTIME_ERROR_LINE_REGEX = re.compile(r'#\s*Runtime error in (.*), line [0-9]+')
 RUST_ASSERT_REGEX = re.compile(r'thread\s.*\spanicked at \'([^\']*)',
                                re.IGNORECASE)
-SAN_ABRT_REGEX = re.compile(r'.*[a-zA-Z]+Sanitizer: ABRT ')
-SAN_BREAKPOINT_REGEX = re.compile(r'.*[a-zA-Z]+Sanitizer: breakpoint ')
+SAN_ABRT_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: ABRT ')
+SAN_BREAKPOINT_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: breakpoint ')
 SAN_CHECK_FAILURE_REGEX = re.compile(
     r'.*Sanitizer CHECK failed[:]\s*[^ ]*\s*(.*)')
 SAN_CRASH_TYPE_ADDRESS_REGEX = re.compile(
@@ -217,9 +217,9 @@ CONCATENATED_SAN_DEADLYSIGNAL_REGEX = re.compile(
     r'\n(?=.*Sanitizer\:DEADLYSIGNAL.*)([^\n]*\S[^\n]*)(' +
     SAN_DEADLYSIGNAL_REGEX.pattern + r')\n')
 SPLIT_CONCATENATED_SAN_DEADLYSIGNAL_REGEX = r'\n\1\n\2\n'
-SAN_FPE_REGEX = re.compile(r'.*[a-zA-Z]+Sanitizer: FPE ')
-SAN_ILL_REGEX = re.compile(r'.*[a-zA-Z]+Sanitizer: ILL ')
-SAN_TRAP_REGEX = re.compile(r'.*[a-zA-Z]+Sanitizer: TRAP ')
+SAN_FPE_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: FPE ')
+SAN_ILL_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: ILL ')
+SAN_TRAP_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: TRAP ')
 SAN_SEGV_CRASH_TYPE_REGEX = re.compile(
     r'.*The signal is caused by a ([A-Z]+) memory access.')
 # FIXME: Replace when better ways to check signal crashes are available.
@@ -249,7 +249,7 @@ SAN_STACK_FRAME_REGEX = re.compile(
     r')')
 SAN_ADDR_REGEX = re.compile(r'.*(ERROR: [a-zA-Z]+Sanitizer)[: ]*(.*) on '
                             r'(unknown address |address |)([xX0-9a-fA-F]+)')
-SAN_SEGV_REGEX = re.compile(r'.*([a-zA-Z]+Sanitizer).*(SEGV|access-violation) '
+SAN_SEGV_REGEX = re.compile(r'.*([a-zA-Z]Sanitizer).*(SEGV|access-violation) '
                             r'on unknown address ([xX0-9a-fA-F]+)')
 SECURITY_CHECK_FAILURE_REGEX = re.compile(
     r'.*\[[^\]]*[:]([^\](]*).*\].*Security CHECK failed[:]\s*(.*)\.\s*')
@@ -333,7 +333,7 @@ WINDOWS_CDB_CRASH_TYPE_REGEX = re.compile(
     r'.*DEFAULT_BUCKET_ID[ ]*[:][ ]*([a-zA-Z_]+)')
 WINDOWS_CDB_STACK_OVERFLOW_REGEX = re.compile(
     r'.*ExceptionCode: .*\(Stack overflow\).*')
-WINDOWS_SAN_ILL_REGEX = re.compile(r'.*[a-zA-Z]+Sanitizer: illegal-instruction')
+WINDOWS_SAN_ILL_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: illegal-instruction')
 
 WYCHEPROOF_JAVA_EXCEPTION = re.compile(
     r'.*\) (.*\(com\.google\.security\.wycheproof\.[a-zA-Z0-9]*\))')
@@ -406,17 +406,28 @@ ANDROID_KERNEL_STATUS_TO_STRING = {
     0b1111: 'Permissions Fault, Page',
 }
 
+
+def _exact_func_regex_ignoring_suffix(func_name: str) -> str:
+  """Matches exact func_name with optional trailing args or source info.
+
+  Checks raw frames before _filter_stack_frame strips whitespace, '(', or '['.
+  """
+  return r'^%s($|[\s(\[])' % re.escape(func_name)
+
+
 # Ignore lists.
 STACK_FRAME_IGNORE_REGEXES = [
     # Function names (exact match).
-    r'^abort$',
-    r'^exit$',
+    # Don't ignore parameters/source locations for historical reasons (existing
+    # crash states retain pthread_create with suffixes). May want to revisit.
     r'^pthread_create$',
-    r'^pthread_kill$',
-    r'^raise$',
-    r'^tgkill$',
-    r'^__chk_fail$',
-    r'^__fortify_fail$',
+    _exact_func_regex_ignoring_suffix('abort'),
+    _exact_func_regex_ignoring_suffix('exit'),
+    _exact_func_regex_ignoring_suffix('pthread_kill'),
+    _exact_func_regex_ignoring_suffix('raise'),
+    _exact_func_regex_ignoring_suffix('tgkill'),
+    _exact_func_regex_ignoring_suffix('__chk_fail'),
+    _exact_func_regex_ignoring_suffix('__fortify_fail'),
 
     # Function names (startswith).
     r'^(|__)aeabi_',
@@ -613,6 +624,9 @@ STACK_FRAME_IGNORE_REGEXES = [
     r'^linux-gate.so.*$',
 
     # Golang specific frames to ignore.
+    # Don't ignore parameters/source locations (Go frames already strip args
+    # via GOLANG_STACK_FRAME_FUNCTION_REGEX; widening would match C/kernel
+    # panic() frames with source paths). May want to revisit in the future.
     r'^panic$',
     r'^runtime\.',
 

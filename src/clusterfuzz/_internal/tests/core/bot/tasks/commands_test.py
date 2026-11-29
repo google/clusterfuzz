@@ -20,6 +20,7 @@ from unittest import mock
 from google.cloud import ndb
 
 from clusterfuzz._internal.base import errors
+from clusterfuzz._internal.base.tasks import task_rate_limiting
 from clusterfuzz._internal.bot.tasks import commands
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.protos import uworker_msg_pb2
@@ -185,13 +186,27 @@ class RunCommandTest(unittest.TestCase):
     task_status_entities = list(data_types.TaskStatus.query())
     self.assertEqual(1, len(task_status_entities))
 
-    # TaskStatus should still indicate success.
     task_status = task_status_entities[0]
     self.assertDictEqual({
         'bot_name': 'bot_name',
-        'status': 'finished',
+        'status': 'errored out',
         'time': test_utils.CURRENT_TIME,
     }, task_status.to_dict())
+
+  def test_run_command_invalid_fuzzer(self):
+    """Test that run_command returns normally (so the task is not retried) but
+    records a failure when the testcase's fuzzer no longer exists."""
+    self.mock.progression_utask_preprocess.side_effect = (
+        errors.InvalidFuzzerError())
+    with mock.patch.object(task_rate_limiting.TaskRateLimiter,
+                           'record_task') as record_task:
+      result = commands.run_command('progression', '123', 'job', {})
+
+    self.assertIsNone(result)
+    record_task.assert_called_once_with(success=False)
+    task_status_entities = list(data_types.TaskStatus.query())
+    self.assertEqual(1, len(task_status_entities))
+    self.assertEqual('errored out', task_status_entities[0].status)
 
   def test_run_command_already_running(self):
     """Test run_command with another instance currently running."""
@@ -341,3 +356,119 @@ class IsSupportedCpuArchForJobTest(unittest.TestCase):
     self.mock.get_target_cpu_arch.return_value = 'arm64'
     environment.set_value('CPU_ARCH', ['x86_64', 'arm64'])
     self.assertTrue(commands.is_supported_cpu_arch_for_job())
+
+
+@test_utils.with_cloud_emulators('datastore')
+class TworkerNonFuzzGuardsCommandTest(unittest.TestCase):
+  """Tests for tworker non-fuzz preprocessing guards."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.base.tasks.add_task',
+        'clusterfuzz._internal.base.tasks.add_utask_main',
+        'clusterfuzz._internal.base.tasks.get_utask_main_queue_size',
+        'clusterfuzz._internal.bot.tasks.commands.cleanup_task_state',
+        'clusterfuzz._internal.bot.tasks.commands.start_web_server_if_needed',
+        'clusterfuzz._internal.bot.tasks.utasks.tworker_preprocess',
+        'clusterfuzz._internal.system.environment.get_platform_id',
+        'clusterfuzz._internal.system.environment.get_target_cpu_arch',
+        'clusterfuzz._internal.system.environment.platform',
+        'time.sleep',
+    ])
+    self.mock.get_utask_main_queue_size.return_value = 0
+    self.mock.get_platform_id.return_value = 'linux'
+    self.mock.get_target_cpu_arch.return_value = 'x86_64'
+    self.mock.platform.return_value = 'LINUX'
+    self.mock.tworker_preprocess.return_value = (
+        'https://example.com/uworker_in', 'https://example.com/uworker_out')
+
+    os.environ['BOT_NAME'] = 'clusterfuzz-android-emulator-1'
+    os.environ['FAIL_WAIT'] = '1'
+
+    data_types.Job(
+        name='android_emu_swarming',
+        platform='ANDROID_EMULATOR',
+        environment_string='IS_SWARMING_JOB = True\nCPU_ARCH = arm64\n').put()
+    self.testcase = test_utils.create_generic_testcase()
+    self.testcase.job_type = 'android_emu_swarming'
+    self.testcase.platform = 'android'
+    self.testcase.platform_id = 'android:aluminium'
+    self.testcase.put()
+
+  def test_tworker_preprocesses_non_linux_arm64_testcase(self):
+    """Tests that a Linux x86_64 tworker preprocesses an Android arm64 UTask."""
+    os.environ['TWORKER'] = 'True'
+
+    commands.process_command_impl(
+        task_name='minimize',
+        task_argument=str(self.testcase.key.id()),
+        job_name='android_emu_swarming',
+        high_end=False,
+        is_command_override=False,
+        queue='jobs-android-emulator')
+
+    self.mock.add_task.assert_not_called()
+    self.mock.tworker_preprocess.assert_called_once()
+    self.mock.add_utask_main.assert_called_once_with(
+        'minimize', 'https://example.com/uworker_in', 'android_emu_swarming',
+        None, 'utask_main-swarming')
+
+  @mock.patch('clusterfuzz._internal.datastore.data_handler.update_task_status')
+  @mock.patch('clusterfuzz._internal.bot.tasks.impact_task.execute_task')
+  def test_tworker_trusted_task_is_dropped(self, mock_impact_execute,
+                                           mock_update_status):
+    """Tests that a stray TrustedTask on a tworker is dropped without running."""
+    os.environ['TWORKER'] = 'True'
+
+    result = commands.run_command('impact', str(self.testcase.key.id()),
+                                  'android_emu_swarming', {})
+    self.assertIsNone(result)
+    mock_impact_execute.assert_not_called()
+    mock_update_status.assert_not_called()
+
+  @mock.patch(
+      'clusterfuzz._internal.base.tasks.full_utask_task_model',
+      return_value=False)
+  def test_wrong_platform_requeues_to_target_platform_topic_on_os_versioned_bot(
+      self, unused_mock_utask):
+    """Tests platform mismatch on Ubuntu 24.04 bot re-queues to target topic."""
+    os.environ['BASE_OS_VERSION'] = 'ubuntu-24-04'
+    data_types.Job(name='windows_asan_chrome', platform='WINDOWS').put()
+
+    result = commands.process_command_impl(
+        task_name='minimize',
+        task_argument=str(self.testcase.key.id()),
+        job_name='windows_asan_chrome',
+        high_end=False,
+        is_command_override=False,
+        queue='jobs-linux')
+
+    self.assertIsNone(result)
+    self.mock.add_task.assert_called_once_with('minimize',
+                                               str(self.testcase.key.id()),
+                                               'windows_asan_chrome',
+                                               'jobs-windows')
+
+  @mock.patch(
+      'clusterfuzz._internal.base.tasks.full_utask_task_model',
+      return_value=False)
+  def test_wrong_subqueue_platform_requeues_preserving_subqueue_suffix(
+      self, unused_mock_utask):
+    """Tests subqueue platform mismatch preserves full subqueue topic suffix."""
+    os.environ['BASE_OS_VERSION'] = 'ubuntu-24-04'
+    data_types.Job(name='windows_gpu_chrome', platform='WINDOWS:GPU').put()
+
+    result = commands.process_command_impl(
+        task_name='minimize',
+        task_argument=str(self.testcase.key.id()),
+        job_name='windows_gpu_chrome',
+        high_end=True,
+        is_command_override=False,
+        queue='high-end-jobs-linux')
+
+    self.assertIsNone(result)
+    self.mock.add_task.assert_called_once_with('minimize',
+                                               str(self.testcase.key.id()),
+                                               'windows_gpu_chrome',
+                                               'high-end-jobs-windows-gpu')

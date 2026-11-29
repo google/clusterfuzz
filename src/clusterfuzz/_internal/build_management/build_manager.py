@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from typing import Optional
 
@@ -55,6 +56,12 @@ REVISION_FILE_NAME = 'REVISION'
 BUILD_TYPE_SUBSTRINGS = [
     '-beta', '-stable', '-debug', '-release', '-symbolized', '-extended_stable'
 ]
+
+# Windows CreateProcess cannot launch executables whose path is >= MAX_PATH
+# (260) characters, so we need to shorten directory names. The hash only needs
+# to distinguish file patterns within the same bucket path, so 12 hex
+# characters (48 bits) is plenty.
+WINDOWS_BUILD_DIR_HASH_LENGTH = 12
 
 # Build eviction constants.
 MAX_EVICTED_BUILDS = 100
@@ -162,8 +169,13 @@ def _handle_unrecoverable_error_on_windows():
     return
 
   logs.error('Unrecoverable error, restarting machine...')
+  # Allow async Cloud Logging transport to flush error logs before forced
+  # shutdown (shutdown /f /r /t 0 skips atexit) and throttle reboot loops.
   time.sleep(60)
   utils.restart_machine()
+  # Only reached if OS shutdown fails or times out; exit non-zero so the
+  # failed task is not acked and no new task is leased.
+  sys.exit(1)
 
 
 def _remove_scheme(bucket_path):
@@ -189,6 +201,8 @@ def _get_build_directory(bucket_path, job_name):
     file_pattern = utils.remove_sub_strings(file_pattern, BUILD_TYPE_SUBSTRINGS)
 
     file_pattern_hash = utils.string_hash(file_pattern)
+    if environment.platform() == 'WINDOWS':
+      file_pattern_hash = file_pattern_hash[:WINDOWS_BUILD_DIR_HASH_LENGTH]
     job_directory = f'{bucket_path}_{file_pattern_hash}'
   else:
     job_directory = job_name
@@ -1122,8 +1136,8 @@ def get_primary_bucket_path():
 
 def get_revisions_list(bucket_path, bad_revisions, testcase=None):
   """Returns a sorted ascending list of revisions from a bucket path, excluding
-  bad build revisions. Testcase crash revision is not excluded from the list
-  even if it appears in the bad_revisions list."""
+  bad build revisions. Testcase crash revision and last tested crash revision
+  are not excluded from the list even if they appear in bad_revisions."""
   revision_pattern = revisions.revision_pattern_from_build_bucket_path(
       bucket_path)
 
@@ -1139,17 +1153,57 @@ def get_revisions_list(bucket_path, bad_revisions, testcase=None):
       revision = revisions.convert_revision_to_integer(match.group(1))
       revision_list.append(revision)
 
+  preserved_revisions = _get_preserved_revisions(testcase)
+
   for bad_revision in bad_revisions:
-    # Don't remove testcase revision even if it is in bad build list. This
-    # usually happens when a bad bot sometimes marks a particular revision as
-    # bad due to flakiness.
-    if testcase and bad_revision == testcase.crash_revision:
+    if bad_revision in preserved_revisions:
       continue
 
     if bad_revision in revision_list:
       revision_list.remove(bad_revision)
 
   return revision_list
+
+
+def _get_preserved_revisions(testcase):
+  """Returns testcase revisions exempted from bad_revisions filtering."""
+  if not testcase:
+    return set()
+
+  preserved_revisions = set()
+  for candidate in (
+      testcase.crash_revision,
+      testcase.get_metadata('last_tested_crash_revision'),
+  ):
+    parsed_revision = parse_revision_metadata(candidate)
+    if parsed_revision is not None:
+      preserved_revisions.add(parsed_revision)
+  return preserved_revisions
+
+
+MAX_REVISION_INT64 = (1 << 63) - 1
+MAX_REVISION_INT64_DIGITS = len(str(MAX_REVISION_INT64))
+
+
+def parse_revision_metadata(value):
+  """Parses a positive 64-bit integer revision, or returns None."""
+  if isinstance(value, bool):
+    return None
+  if isinstance(value, int):
+    parsed_revision = value
+  elif isinstance(value, str):
+    stripped = value.strip()
+    if not stripped or not stripped.isascii() or not stripped.isdigit():
+      return None
+    normalized = stripped.lstrip('0')
+    if not normalized or len(normalized) > MAX_REVISION_INT64_DIGITS:
+      return None
+    parsed_revision = int(normalized)
+  else:
+    return None
+  if parsed_revision <= 0 or parsed_revision > MAX_REVISION_INT64:
+    return None
+  return parsed_revision
 
 
 def get_job_bad_revisions():

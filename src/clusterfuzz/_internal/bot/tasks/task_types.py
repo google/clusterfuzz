@@ -126,7 +126,7 @@ def is_remote_utask(command, job):
     return False
 
   return batch_service.is_remote_task(command,
-                                      job) or swarming.is_swarming_task(job)
+                                      job) or swarming.is_swarming_job(job)
 
 
 def task_main_runs_on_uworker():
@@ -174,7 +174,7 @@ class UTask(BaseUTask):
       return
 
     queue = pub_sub_task_queue.UTASK_MAIN_QUEUE
-    is_swarming_job = swarming.is_swarming_task(job_type)
+    is_swarming_job = swarming.is_swarming_job(job_type)
     if is_swarming_job:
       queue = pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE
 
@@ -182,9 +182,7 @@ class UTask(BaseUTask):
     utask_main_queue_limit = queue.get_max_target_size()
 
     if utask_main_queue_size > utask_main_queue_limit:
-      base_os_version = environment.get_value('BASE_OS_VERSION')
-      display_queue_name = queue.name if not base_os_version else \
-        f'{queue.name}-{base_os_version}'
+      display_queue_name = tasks.subscription_name_for_queue(queue.name)
       raise errors.QueueLimitReachedError(utask_main_queue_size,
                                           display_queue_name)
 

@@ -208,7 +208,8 @@ def get_command_object(task_name):
     return task
 
   if isinstance(task, task_types.TrustedTask):
-    # We don't need to execute this remotely.
+    # TrustedTasks have no utask split and cannot run on tworkers; return
+    # as-is so run_command drops them.
     return task
 
   # Force remote execution.
@@ -220,6 +221,11 @@ def run_command(task_name, task_argument, job_name, uworker_env):
   task = get_command_object(task_name)
   if not task:
     logs.error(f'Unknown command "{task_name}"')
+    return None
+
+  if environment.is_tworker() and isinstance(task, task_types.TrustedTask):
+    # Returning (not raising) acks the message: dropped, not retried.
+    logs.error(f'Dropping TrustedTask "{task_name}" on tworker.')
     return None
 
   # If applicable, ensure this is the only instance of the task running.
@@ -249,23 +255,22 @@ def run_command(task_name, task_argument, job_name, uworker_env):
     return None
   try:
     result = task.execute(task_argument, job_name, uworker_env)
-  except errors.InvalidTestcaseError:
-    # It is difficult to try to handle the case where a test case is deleted
-    # during processing. Rather than trying to catch by checking every point
-    # where a test case is reloaded from the datastore, just abort the task.
-    logs.warning('Test case %s no longer exists.' % task_argument)
-    rate_limiter.record_task(success=False)
-  except BaseException:
-    # On any other exceptions, update state to reflect error and re-raise.
+  except BaseException as e:
     rate_limiter.record_task(success=False)
     if should_update_task_status(task_name):
       data_handler.update_task_status(task_state_name,
                                       data_types.TaskState.ERROR)
+    if isinstance(e, errors.NonRetryableError):
+      # Return normally so the task is acked rather than redelivered: retrying
+      # cannot succeed, e.g. once the test case or its fuzzer is deleted.
+      # TODO(b/582875759): Drop tasks in one place; Task.dont_retry() also drops
+      # fuzz tasks with no fuzzer and tasks with unparseable uworker output.
+      logs.warning(f'Aborting task "{task_state_name}": {e}')
+      return None
     raise
-  else:
-    rate_limiter.record_task(success=True)
 
   # Task completed successfully.
+  rate_limiter.record_task(success=True)
   if should_update_task_status(task_name):
     data_handler.update_task_status(task_state_name,
                                     data_types.TaskState.FINISHED)
@@ -308,6 +313,13 @@ def process_command_impl(task_name,
   environment.set_value('CF_TASK_NAME', task_name)
   environment.set_value('CF_TASK_ARGUMENT', task_argument)
   environment.set_value('CF_TASK_JOB_NAME', job_name)
+
+  # Tworkers never run tasks themselves: they only run utask preprocess and
+  # postprocess, and utask_main runs on Batch/Swarming. Checks that compare the
+  # task against this bot's platform or CPU arch only apply to bots that may run
+  # the task locally.
+  may_run_task_locally = not environment.is_tworker()
+
   if job_name != 'none':
     job = data_types.Job.query(data_types.Job.name == job_name).get()
     # Job might be removed. In that case, we don't want an exception
@@ -332,8 +344,7 @@ def process_command_impl(task_name,
     # old untrusted worker architecture.
     # If the job base quque is '-android', which is the default Android queue
     # ignore the mismatch since with subqueues, it is expected
-    if (not environment.get_value('DEBUG_TASK') and
-        not environment.is_tworker() and
+    if (not environment.get_value('DEBUG_TASK') and may_run_task_locally and
         not environment.is_trusted_host(ensure_connected=False) and
         job_base_queue_suffix != bot_base_queue_suffix and
         job_base_queue_suffix != '-android'):
@@ -341,10 +352,7 @@ def process_command_impl(task_name,
       logs.error('Wrong platform for job %s: job queue [%s], bot queue [%s].' %
                  (job_name, job_base_queue_suffix, bot_base_queue_suffix))
 
-      # Try to recreate the job in the correct task queue.
-      new_queue = (
-          tasks.high_end_queue() if high_end else tasks.regular_queue())
-      new_queue += job_base_queue_suffix
+      new_queue = tasks.queue_for_platform(job.platform, is_high_end=high_end)
 
       # Command override is continuously run by a bot. If we keep failing
       # and recreating the task, it will just DoS the entire task queue.
@@ -382,7 +390,8 @@ def process_command_impl(task_name,
       # This indicates we are trying to run this job on the wrong platform
       # and potentially blocks fuzzing. See the 'subqueues' feature for
       # more details: https://github.com/google/clusterfuzz/issues/3347
-      if (task_name != 'variant' and testcase_platform_id and
+      if (may_run_task_locally and task_name != 'variant' and
+          testcase_platform_id and
           not utils.fields_match(testcase_platform_id, current_platform_id)):
 
         logs.info(f'Testcase {testcase_id} platform {testcase_platform_id} '
@@ -474,7 +483,7 @@ def process_command_impl(task_name,
 
   # Match the cpu architecture with the ones required in the job definition.
   # If they don't match, then bail out and recreate task.
-  if not is_supported_cpu_arch_for_job():
+  if may_run_task_locally and not is_supported_cpu_arch_for_job():
     logs.info(
         'Unsupported cpu architecture specified in job definition, exiting.')
     tasks.add_task(

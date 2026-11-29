@@ -13,7 +13,11 @@
 # limitations under the License.
 """Tests for the stack analyzer module."""
 
+import contextlib
 import os
+import signal
+import threading
+import time
 import unittest
 
 from clusterfuzz._internal.bot.fuzzers.centipede.engine import \
@@ -26,6 +30,38 @@ from clusterfuzz.stacktraces import StackParser
 
 DATA_DIRECTORY = os.path.join(os.path.dirname(__file__), 'stack_analyzer_data')
 TEST_JOB_NAME = 'test'
+
+
+class _CpuTimeLimitExceeded(BaseException):
+  """Raised from SIGVTALRM handler so `except Exception:` cannot swallow it."""
+
+
+@contextlib.contextmanager
+def _cpu_time_limit(seconds):
+  """Fails the test if user CPU time exceeds `seconds` on POSIX main thread."""
+  if (not hasattr(signal, 'SIGVTALRM') or
+      not hasattr(signal, 'ITIMER_VIRTUAL') or
+      threading.current_thread() is not threading.main_thread()):
+    yield
+    return
+
+  def _handle_timeout(signum, frame):
+    del signum, frame
+    raise _CpuTimeLimitExceeded()
+
+  previous_handler = signal.signal(signal.SIGVTALRM, _handle_timeout)
+  try:
+    try:
+      signal.setitimer(signal.ITIMER_VIRTUAL, seconds)
+      yield
+    finally:
+      try:
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+      finally:
+        signal.signal(signal.SIGVTALRM, previous_handler)
+  except _CpuTimeLimitExceeded as exc:
+    raise AssertionError(
+        f'Stack parsing exceeded {seconds}s of user CPU time') from exc
 
 
 class StackAnalyzerTestcase(unittest.TestCase):
@@ -746,6 +782,55 @@ class StackAnalyzerTestcase(unittest.TestCase):
                       'std::__1::basic_string<cha\n'
                       'nlohmann::basic_json<std::__1::map, std::__1::vector, '
                       'std::__1::basic_string<cha\n')
+    expected_stacktrace = data
+    expected_security_flag = False
+
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_ignore_abort_frames_with_source_info(self):
+    """Test that abort/exit/fortify frames with source info or args are ignored."""
+    data = (
+        '==1==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000001 '
+        '(pc 0x7fb31a28e418 bp 0x7ffc4aa89af0 sp 0x7ffc4aa898b8 T0)\n'
+        'SCARINESS: 10 (signal)\n'
+        '    #0 0x7fb31a28e417 in pthread_kill ./nptl/pthread_kill.c:44:76\n'
+        '    #1 0x7fb31a28e390 in raise ./signal/../sysdeps/posix/raise.c:26:13\n'
+        '    #2 0x7fb31a290019 in abort ./stdlib/abort.c:79:7\n'
+        '    #3 0x7fb31a290100 in tgkill(int, int, int)\n'
+        '    #4 0x7fb31a290200 in __chk_fail ./debug/chk_fail.c:28:3\n'
+        '    #5 0x7fb31a290300 in __fortify_fail ./debug/fortify_fail.c:30:3\n'
+        '    #6 0x7fb31a290400 in exit ./stdlib/exit.c:148:3\n'
+        '    #7 0x55a1b2c30001 in raise_error /src/foo.cc:10:3\n'
+        '    #8 0x55a1b2c30002 in exit_helper /src/foo.cc:20:3\n'
+        '    #9 0x7fb31a290500 in pthread_create ./nptl/pthread_create.c:447:8\n'
+        'SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35417)\n'
+    )
+    expected_type = 'Abrt'
+    expected_address = '0x000000000001'
+    expected_state = 'raise_error\nexit_helper\npthread_create\n'
+    expected_stacktrace = data
+    expected_security_flag = False
+
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_ignore_abort_frames_does_not_overmatch(self):
+    """Test that scoped, prefixed, and exact-only frames are not ignored."""
+    data = (
+        '==1==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000001 '
+        '(pc 0x7fb31a28e418 bp 0x7ffc4aa89af0 sp 0x7ffc4aa898b8 T0)\n'
+        'SCARINESS: 10 (signal)\n'
+        '    #0 0x55a1b2c30001 in exit::Cleanup()\n'
+        '    #1 0x55a1b2c30002 in pthread_kill_wrapper /src/foo.cc:30:3\n'
+        '    #2 0x55a1b2c30003 in panic ./kernel/panic.c:10:1\n'
+        'SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35417)\n'
+    )
+    expected_type = 'Abrt'
+    expected_address = '0x000000000001'
+    expected_state = 'exit::Cleanup\npthread_kill_wrapper\npanic\n'
     expected_stacktrace = data
     expected_security_flag = False
 
@@ -3991,6 +4076,33 @@ class StackAnalyzerTestcase(unittest.TestCase):
     well crafted input."""
     stacktrace = "S text\n" + " 42 " * 100000 + "j text\n"
     StackParser.split_stacktrace(stacktrace)
+
+  def test_parse_long_line_no_dos(self):
+    """Tests that parsing a single long line scales sub-quadratically."""
+    parser = StackParser(detect_v8_runtime_errors=True)
+
+    def _measure_min_cpu_time(stacktrace):
+      best = float('inf')
+      for _ in range(3):
+        start = time.process_time()
+        with _cpu_time_limit(5):
+          actual_state = parser.parse(stacktrace)
+        best = min(best, time.process_time() - start)
+        self.assertEqual(actual_state.crash_type, '')
+      return best
+
+    payloads = (
+        ('letters', lambda n: 'a' * n),
+        ('digits_and_spaces', lambda n: ('0' * (n // 2)) + (' ' * (n // 2))),
+    )
+    for label, build_body in payloads:
+      with self.subTest(payload=label):
+        small_input = f'ReferenceError: {build_body(1000)} is not defined\n'
+        large_input = f'ReferenceError: {build_body(100000)} is not defined\n'
+        small_time = _measure_min_cpu_time(small_input)
+        large_time = _measure_min_cpu_time(large_input)
+        # 100x larger input should grow far less than 10,000x (O(N^2)).
+        self.assertLess(large_time, max(small_time, 1e-4) * 1000)
 
   def test_jazzer_js_javascript(self):
     """Test Jazzer.js JS stacktrace."""
