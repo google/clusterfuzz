@@ -1908,6 +1908,47 @@ class DoBlackboxFuzzingTest(fake_filesystem_unittest.TestCase):
     self.assertAlmostEqual(6.0, exec_dist.sum)
     mock_monitor_logs.error.assert_not_called()
 
+  @mock.patch('clusterfuzz._internal.system.process_handler.get_process')
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.fuzz_task.FuzzingSession.generate_blackbox_testcases'
+  )
+  def test_utask_main_blackbox_fuzz_thread_start_failure(
+      self, mock_generate_blackbox_testcases, mock_get_process):
+    """Test that thread start failure fails both fuzz and fuzz_process_exec."""
+    self._setup_utask_env()
+    fuzzer = self._create_test_fuzzer()
+
+    mock_thread = mock.MagicMock()
+    mock_thread.start.side_effect = RuntimeError('cannot start thread')
+    mock_get_process.return_value = mock.MagicMock(return_value=mock_thread)
+
+    fuzz_task_input = uworker_msg_pb2.FuzzTaskInput()
+    setup_input = uworker_msg_pb2.SetupInput(
+        fuzzer_name=fuzzer.name, fuzzer=uworker_io.entity_to_protobuf(fuzzer))
+    uworker_input = uworker_msg_pb2.Input(
+        fuzzer_name=fuzzer.name,
+        job_type='asan_test',
+        fuzz_task_input=fuzz_task_input,
+        setup_input=setup_input,
+        uworker_env={'FUZZ_TEST_TIMEOUT': '10'})
+    mock_generate_blackbox_testcases.return_value = (
+        fuzz_task.GenerateBlackboxTestcasesResult(
+            True, ['/tests/0', '/tests/1'],
+            {'fuzzer_binary_name': fuzzer.name}))
+
+    fuzz_task.utask_main(uworker_input)
+
+    self.assertEqual(0, self._get_fuzz_dist(fuzzer.name, success=True).count)
+    self.assertEqual(1, self._get_fuzz_dist(fuzzer.name, success=False).count)
+    self.assertEqual(
+        0,
+        self._get_fuzz_dist(
+            fuzzer.name, success=True, step='fuzz_process_exec').count)
+    self.assertEqual(
+        1,
+        self._get_fuzz_dist(
+            fuzzer.name, success=False, step='fuzz_process_exec').count)
+
 
 class DoBlackboxFuzzingDeferredLoggingTest(fake_filesystem_unittest.TestCase):
   """do_blackbox_fuzzing deferred log upload unit tests without datastore dependency."""

@@ -2063,7 +2063,9 @@ class FuzzingSession:
           time.sleep(thread_delay)
 
         with self.steps_time_tracker.track(
-            'fuzz_process_exec', expected_parent_step='fuzz'):
+            'fuzz_process_exec', expected_parent_step='fuzz') as exec_step:
+          if thread_error_occurred:
+            exec_step.fail()
           with _TrackFuzzTime(self.fully_qualified_fuzzer_name,
                               job_type) as tracker:
             tracker.timeout = utils.wait_until_timeout(threads, thread_timeout)
