@@ -17,6 +17,7 @@
 import datetime
 import os
 import queue
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -43,6 +44,13 @@ class InitializeTest(unittest.TestCase):
     self.mock.get.return_value = True
 
     os.environ['BOT_NAME'] = 'somebot'
+    self._reset_monitor_state()
+    self.addCleanup(self._reset_monitor_state)
+
+  def _reset_monitor_state(self):
+    monitor._active_monitoring_count = 0
+    monitor._monitoring_daemon = None
+    monitor._preemption_poller = None
 
   def test_local(self):
     """Tests no initialization on local development."""
@@ -333,6 +341,190 @@ class TestMonitoringDaemon(unittest.TestCase):
     daemon.stop()
     assert not daemon._flushing_thread.is_alive()
     assert calls == 1
+
+  def test_monitoring_daemon_flush_triggers_flush_without_stopping(self):
+    """Tests that flush() wakes the daemon to flush without terminating it."""
+    flushed = threading.Event()
+    calls = 0
+
+    def mock_flush():
+      nonlocal calls
+      calls += 1
+      flushed.set()
+
+    daemon = monitor._MonitoringDaemon(mock_flush, 10000)
+    daemon.start()
+    self.assertEqual(0, calls)
+
+    daemon.flush()
+    self.assertTrue(flushed.wait(timeout=5))
+    self.assertEqual(1, calls)
+    self.assertTrue(daemon._flushing_thread.is_alive())
+
+    daemon.stop()
+    self.assertFalse(daemon._flushing_thread.is_alive())
+    self.assertEqual(2, calls)
+
+  def test_monitoring_daemons_serialize_flushes(self):
+    """Tests that concurrent _MonitoringDaemon instances never flush in parallel."""
+    first_flush_started = threading.Event()
+    release_first_flush = threading.Event()
+    second_flush_started = threading.Event()
+
+    in_flight = 0
+    max_in_flight = 0
+    call_num = 0
+    state_lock = threading.Lock()
+
+    def controlled_flush():
+      nonlocal in_flight, max_in_flight, call_num
+      with state_lock:
+        call_num += 1
+        current_call = call_num
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+
+      try:
+        if current_call == 1:
+          first_flush_started.set()
+          self.assertTrue(release_first_flush.wait(timeout=5))
+        else:
+          second_flush_started.set()
+      finally:
+        with state_lock:
+          in_flight -= 1
+
+    daemon1 = monitor._MonitoringDaemon(controlled_flush, 10000)
+    daemon2 = monitor._MonitoringDaemon(controlled_flush, 10000)
+    daemon1.start()
+    daemon2.start()
+
+    daemon1.flush()
+    self.assertTrue(first_flush_started.wait(timeout=5))
+
+    daemon2.flush()
+    self.assertFalse(second_flush_started.wait(timeout=0.05))
+
+    release_first_flush.set()
+    self.assertTrue(second_flush_started.wait(timeout=5))
+
+    daemon1.stop()
+    daemon2.stop()
+    self.assertEqual(1, max_in_flight)
+
+
+class WrapWithMonitoringTest(unittest.TestCase):
+  """Tests for reference-counted wrap_with_monitoring."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.config.local_config.ProjectConfig.get',
+        'clusterfuzz._internal.google_cloud_utils.compute_metadata.is_gce',
+        'clusterfuzz._internal.google_cloud_utils.compute_metadata.is_preemptible',
+        'clusterfuzz._internal.metrics.monitor.check_module_loaded',
+        'clusterfuzz._internal.metrics.monitor._flush_metrics',
+        'google.cloud.monitoring_v3.MetricServiceClient',
+        'signal.signal',
+    ])
+    helpers.patch_environ(self, {'BOT_NAME': 'somebot'})
+    self.mock.check_module_loaded.return_value = True
+    self.mock.get.return_value = True
+    self.mock.is_gce.return_value = False
+    self.mock.is_preemptible.return_value = False
+
+    monitor.stop(force=True)
+    self.addCleanup(monitor.stop, force=True)
+
+  def test_concurrent_wrap_with_monitoring(self):
+    """Tests 0->1 initializes once, 2->1 flushes without stopping, 1->0 stops."""
+    flushed = threading.Event()
+    self.mock._flush_metrics.side_effect = flushed.set
+
+    t1_entered = threading.Event()
+    t2_entered = threading.Event()
+    release_t1 = threading.Event()
+    release_t2 = threading.Event()
+
+    def worker(entered_event, release_event):
+      with monitor.wrap_with_monitoring():
+        entered_event.set()
+        self.assertTrue(release_event.wait(timeout=5))
+
+    t1 = threading.Thread(target=worker, args=(t1_entered, release_t1))
+    t2 = threading.Thread(target=worker, args=(t2_entered, release_t2))
+
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      t1.start()
+      self.assertTrue(t1_entered.wait(timeout=5))
+      daemon = monitor._monitoring_daemon
+      self.assertIsNotNone(daemon)
+      self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(1, self.mock.MetricServiceClient.call_count)
+
+      t2.start()
+      self.assertTrue(t2_entered.wait(timeout=5))
+      self.assertEqual(2, monitor._active_monitoring_count)
+      self.assertEqual(1, self.mock.MetricServiceClient.call_count)
+      self.assertIs(daemon, monitor._monitoring_daemon)
+
+      # Exiting first context (2->1) triggers a flush without stopping daemon.
+      release_t1.set()
+      t1.join(timeout=5)
+      self.assertFalse(t1.is_alive())
+      self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertIs(daemon, monitor._monitoring_daemon)
+      self.assertTrue(flushed.wait(timeout=5))
+      self.assertTrue(daemon._flushing_thread.is_alive())
+
+      # Exiting last context (1->0) stops and clears the daemon.
+      release_t2.set()
+      t2.join(timeout=5)
+      self.assertFalse(t2.is_alive())
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(daemon._flushing_thread.is_alive())
+      self.assertEqual(2, self.mock._flush_metrics.call_count)
+
+  def test_sequential_wrap_with_monitoring(self):
+    """Tests sequential wrap_with_monitoring calls initialize and stop cleanly."""
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with monitor.wrap_with_monitoring():
+        first_daemon = monitor._monitoring_daemon
+        self.assertIsNotNone(first_daemon)
+        self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(first_daemon._flushing_thread.is_alive())
+
+      with monitor.wrap_with_monitoring():
+        second_daemon = monitor._monitoring_daemon
+        self.assertIsNotNone(second_daemon)
+        self.assertIsNot(first_daemon, second_daemon)
+        self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(second_daemon._flushing_thread.is_alive())
+
+  def test_force_stop_with_active_contexts(self):
+    """Tests stop(force=True) stops daemon even when count > 1."""
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with monitor.wrap_with_monitoring():
+        with monitor.wrap_with_monitoring():
+          daemon = monitor._monitoring_daemon
+          self.assertEqual(2, monitor._active_monitoring_count)
+          monitor.stop(force=True)
+          self.assertEqual(0, monitor._active_monitoring_count)
+          self.assertIsNone(monitor._monitoring_daemon)
+          self.assertFalse(daemon._flushing_thread.is_alive())
+      self.assertEqual(0, monitor._active_monitoring_count)
+
+  def test_initialize_exception_leaves_count_unchanged(self):
+    """Tests that an exception in initialize() leaves the count unchanged."""
+    self.mock.MetricServiceClient.side_effect = RuntimeError('init failed')
+    with self.assertRaises(RuntimeError):
+      with monitor.wrap_with_monitoring():
+        pass
+    self.assertEqual(0, monitor._active_monitoring_count)
 
 
 @unittest.skip('Skip this because it\'s only used by metzman for debugging.')
