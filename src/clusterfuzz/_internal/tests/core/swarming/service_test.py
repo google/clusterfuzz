@@ -234,7 +234,7 @@ class SwarmingServiceTest(unittest.TestCase):
     self.mock_api.push_task.assert_called_once_with(self.mock_request)
 
   def test_create_utask_main_jobs_backpressure_does_not_block_other_os(self):
-    """Tests per-(pool, os) backpressure skips repeat full buckets without blocking other OSes."""
+    """Tests per-OS backpressure skips repeat full platforms without blocking other OSes."""
     mac_request = swarming_pb2.NewTaskRequest(task_slices=[
         swarming_pb2.TaskSlice(
             properties=swarming_pb2.TaskProperties(dimensions=[

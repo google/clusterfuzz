@@ -104,7 +104,7 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
       return remote_tasks
 
     logs.info(f'[Swarming] Pushing {len(remote_tasks)} tasks trough service.')
-    full_queues = set()
+    full_platforms = set()
     for task in remote_tasks:
       if not swarming.is_swarming_job(task.job_type):
         unscheduled_tasks.append(task)
@@ -129,10 +129,9 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
             job_name=task.job_type)
         continue
 
-      # Apply backpressure per (pool, os) bucket within this batch so a full
-      # platform does not block tasks for other platforms.
-      queue_key = (pool_val, os_val)
-      if queue_key in full_queues:
+      # Apply backpressure per OS within this batch so a full platform does not
+      # block tasks for other platforms.
+      if os_val in full_platforms:
         unscheduled_tasks.append(task)
         continue
 
@@ -146,7 +145,7 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
 
       # TODO(b/524280052): Memoize queue state check.
       if self._is_queue_full(count_request):
-        full_queues.add(queue_key)
+        full_platforms.add(os_val)
         unscheduled_tasks.append(task)
         continue
 
