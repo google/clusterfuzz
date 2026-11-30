@@ -104,7 +104,8 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
       return remote_tasks
 
     logs.info(f'[Swarming] Pushing {len(remote_tasks)} tasks trough service.')
-    for i, task in enumerate(remote_tasks):
+    full_queues = set()
+    for task in remote_tasks:
       if not swarming.is_swarming_job(task.job_type):
         unscheduled_tasks.append(task)
         logs.debug(
@@ -128,6 +129,13 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
             job_name=task.job_type)
         continue
 
+      # Apply backpressure per (pool, os) bucket within this batch so a full
+      # platform does not block tasks for other platforms.
+      queue_key = (pool_val, os_val)
+      if queue_key in full_queues:
+        unscheduled_tasks.append(task)
+        continue
+
       # Since there are multiple concurrent scheduling sessions/bots, it is
       # important to always check the queue size with Swarming to account for
       # the possibility that the queue was empty in the first iteration but
@@ -136,13 +144,11 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
           tags=[f'pool:{pool_val}', f'os:{os_val}'],
           state=swarming_pb2.QUERY_PENDING)  # pylint: disable=no-member
 
-      # If the queue is full, there is no sense in continuing to schedule
-      # tasks in this session, so we return the remaining tasks as
-      # unscheduled.
       # TODO(b/524280052): Memoize queue state check.
       if self._is_queue_full(count_request):
-        unscheduled_tasks.extend(remote_tasks[i:])
-        break
+        full_queues.add(queue_key)
+        unscheduled_tasks.append(task)
+        continue
 
       response: swarming_pb2.NewTaskResponse
       try:

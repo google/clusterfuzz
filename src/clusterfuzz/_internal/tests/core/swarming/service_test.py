@@ -233,6 +233,41 @@ class SwarmingServiceTest(unittest.TestCase):
     self.assertEqual(self.mock_api.push_task.call_count, 1)
     self.mock_api.push_task.assert_called_once_with(self.mock_request)
 
+  def test_create_utask_main_jobs_backpressure_does_not_block_other_os(self):
+    """Tests per-(pool, os) backpressure skips repeat full buckets without blocking other OSes."""
+    mac_request = swarming_pb2.NewTaskRequest(task_slices=[
+        swarming_pb2.TaskSlice(
+            properties=swarming_pb2.TaskProperties(dimensions=[
+                swarming_pb2.StringPair(key='os', value='Mac'),
+                swarming_pb2.StringPair(
+                    key='pool', value='chrome-sec-clusterfuzz'),
+            ]))
+    ])
+    tasks = [
+        remote_task_types.RemoteTask('fuzz', 'linux_job1', 'url1'),
+        remote_task_types.RemoteTask('fuzz', 'linux_job2', 'url2'),
+        remote_task_types.RemoteTask('fuzz', 'mac_job', 'url3'),
+    ]
+    self.mock.is_swarming_job.return_value = True
+    self.mock.create_new_task_request.side_effect = [
+        self.mock_request,
+        self.mock_request,
+        mac_request,
+    ]
+    self.mock_api.count_tasks.side_effect = [
+        swarming_pb2.TasksCount(count=25),  # linux hits 25 cap
+        swarming_pb2.TasksCount(count=0),  # mac passes (< 25)
+    ]
+    self.mock_api.push_task.return_value = swarming_pb2.TaskRequestResponse(
+        task_id='123')
+
+    unscheduled = self.service.create_utask_main_jobs(tasks)
+
+    self.assertEqual([t.job_type for t in unscheduled],
+                     ['linux_job1', 'linux_job2'])
+    self.mock_api.push_task.assert_called_once_with(mac_request)
+    self.assertEqual(self.mock_api.count_tasks.call_count, 2)
+
   def test_create_utask_main_jobs_count_tasks_failure(self):
     """Test that count_tasks failure fails closed (not scheduling) when 
     the api call fails."""
