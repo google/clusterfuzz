@@ -20,6 +20,7 @@ import os
 import random
 import re
 import shutil
+import time
 
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.bot import testcase_manager
@@ -27,6 +28,7 @@ from clusterfuzz._internal.bot.fuzzers import engine_common
 from clusterfuzz._internal.bot.fuzzers import options as fuzzer_options
 from clusterfuzz._internal.bot.fuzzers import utils as fuzzer_utils
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import constants
+from clusterfuzz._internal.bot.fuzzers.libFuzzer import merge_watchdog
 from clusterfuzz._internal.fuzzing import strategy
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.platforms import android
@@ -197,10 +199,32 @@ class LibFuzzerCommon:
     if tmp_dir:
       extra_env['TMPDIR'] = tmp_dir
 
-    return self.run_and_wait(
+    return self._run_merge(
         additional_args=arguments.list() + corpus_directories,
         timeout=merge_timeout,
         max_stdout_len=MAX_OUTPUT_LEN,
+        extra_env=extra_env)
+
+  def _run_merge(self, additional_args, timeout, max_stdout_len, extra_env):
+    """Executes the prepared libFuzzer merge command.
+
+    Subclasses can override this hook to wrap merge execution (for example,
+    to attach a platform-specific watchdog) without duplicating merge argument
+    preparation in merge().
+
+    Args:
+      additional_args: Prepared libFuzzer flags and corpus directory paths.
+      timeout: Overall merge timeout in seconds, or None for no timeout.
+      max_stdout_len: Maximum bytes of combined output to retain.
+      extra_env: Extra environment variables for the merge process.
+
+    Returns:
+      ProcessResult from executing the merge process.
+    """
+    return self.run_and_wait(
+        additional_args=additional_args,
+        timeout=timeout,
+        max_stdout_len=max_stdout_len,
         extra_env=extra_env)
 
   def run_single_testcase(self,
@@ -323,6 +347,61 @@ class LibFuzzerRunner(new_process.ModifierProcessRunnerMixin,
 
     return LibFuzzerCommon.fuzz(self, corpus_directories, fuzz_timeout,
                                 artifact_prefix, additional_args, extra_env)
+
+  def _run_merge(self, additional_args, timeout, max_stdout_len, extra_env):
+    """Runs merge with a Windows watchdog for hung -merge_inner children.
+
+    On non-Windows platforms, or when psutil is unavailable or no positive
+    -timeout flag is configured, delegates directly to super()._run_merge().
+    Otherwise starts the outer merge process under WindowsMergeWatchdog so
+    deadlocked -merge_inner children are reaped while preserving outer timeout
+    and interrupt cleanup semantics.
+
+    Args:
+      additional_args: Prepared libFuzzer flags and corpus directory paths.
+      timeout: Overall merge timeout in seconds, or None for no timeout.
+      max_stdout_len: Maximum bytes of combined output to retain.
+      extra_env: Extra environment variables for the merge process.
+
+    Returns:
+      ProcessResult with Unicode-decoded output matching UnicodeProcessRunner.
+    """
+    effective_args = list(self.default_args) + list(additional_args or [])
+    config = (
+        merge_watchdog.get_merge_config(effective_args)
+        if environment.platform() == 'WINDOWS' else None)
+    if config is None:
+      return super()._run_merge(additional_args, timeout, max_stdout_len,
+                                extra_env)
+
+    unit_timeout, fallback_cf = config
+    process = self.run(
+        additional_args=additional_args,
+        max_stdout_len=max_stdout_len,
+        extra_env=extra_env)
+    try:
+      with merge_watchdog.WindowsMergeWatchdog(
+          process.popen.pid,
+          unit_timeout=unit_timeout,
+          fallback_control_file=fallback_cf,
+          cwd=self.cwd):
+        if not timeout:
+          start_time = time.time()
+          output = process.communicate()[0]
+          result = new_process.ProcessResult(process.command, process.poll(),
+                                             output,
+                                             time.time() - start_time, False)
+        else:
+          result = new_process.wait_process(process, timeout=timeout)
+          result.command = process.command
+    except BaseException:
+      if process.poll() is None:
+        process.kill()
+      raise
+
+    if result.output is not None:
+      result.output = utils.decode_to_unicode(result.output)
+    return result
 
 
 class FuchsiaUndercoatLibFuzzerRunner(new_process.UnicodeProcessRunner,

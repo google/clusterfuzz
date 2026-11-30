@@ -15,12 +15,15 @@
 
 import os
 import shutil
+import sys
 import tempfile
+import textwrap
 import unittest
 from unittest import mock
 
 import psutil
 
+from clusterfuzz._internal.bot.fuzzers import libfuzzer
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import merge_watchdog
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 
@@ -248,6 +251,66 @@ class MergeWatchdogTest(unittest.TestCase):
     self.assertEqual(watchdog._consecutive_no_progress_kills, 2)
     self.assertFalse(_run_attempt(304, 5.0))
     self.assertEqual(watchdog._consecutive_no_progress_kills, 3)
+
+  def test_end_to_end_recovers_hung_merge_inner_subprocess(self) -> None:
+    """Real subprocess merge recovers when attempt 1 stalls after STARTED."""
+    cf_path = os.path.join(self.temp_dir, 'merge_control.txt')
+    out_dir = os.path.join(self.temp_dir, 'out')
+    in_dir = os.path.join(self.temp_dir, 'in')
+    os.makedirs(out_dir)
+    os.makedirs(in_dir)
+
+    script_path = os.path.join(self.temp_dir, 'fake_merge.py')
+    with open(script_path, 'w', encoding='utf-8') as handle:
+      handle.write(
+          textwrap.dedent("""\
+              import os
+              import subprocess
+              import sys
+              import time
+
+              mcf_arg = [a for a in sys.argv[1:]
+                         if a.startswith('-merge_control_file=')][-1]
+              mcf = mcf_arg.split('=', 1)[1]
+              if any(a.startswith('-merge_inner=') for a in sys.argv[1:]):
+                if not os.path.exists(mcf):
+                  with open(mcf, 'ab') as f:
+                    f.write(b'STARTED 0 4\\n')
+                    f.flush()
+                    time.sleep(30)
+                with open(mcf, 'ab') as f:
+                  f.write(b'FT 0 1 2\\n')
+                  f.flush()
+                sys.exit(0)
+
+              cmd = [sys.executable, '-S', __file__, mcf_arg, '-merge_inner=1']
+              rc1 = subprocess.call(cmd)
+              print(f'attempt1_rc={rc1}', flush=True)
+              rc2 = subprocess.call(cmd)
+              print('MERGE-OUTER: recovered', flush=True)
+              sys.exit(rc2)
+          """))
+
+    os.environ['OS_OVERRIDE'] = 'WINDOWS'
+    runner = libfuzzer.LibFuzzerRunner(
+        sys.executable, default_args=['-S', script_path, '-timeout=5'])
+    with mock.patch.object(merge_watchdog, 'DEFAULT_POLL_INTERVAL_SEC',
+                           0.05), mock.patch.object(
+                               merge_watchdog,
+                               'compute_stall_timeout',
+                               return_value=0.8):
+      result = runner.merge(
+          [out_dir, in_dir],
+          merge_timeout=15,
+          additional_args=[],
+          merge_control_file=cf_path)
+
+    self.assertEqual(result.return_code, 0)
+    self.assertFalse(result.timed_out)
+    self.assertIsInstance(result.output, str)
+    self.assertIn('attempt1_rc=', result.output)
+    self.assertNotIn('attempt1_rc=0', result.output)
+    self.assertIn('MERGE-OUTER: recovered', result.output)
 
 
 if __name__ == '__main__':

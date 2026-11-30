@@ -25,8 +25,10 @@ from clusterfuzz._internal.bot.fuzzers import options as fuzzer_options
 from clusterfuzz._internal.bot.fuzzers import strategy_selection
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import constants
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import fuzzer
+from clusterfuzz._internal.bot.fuzzers.libFuzzer import merge_watchdog
 from clusterfuzz._internal.fuzzing import strategy
 from clusterfuzz._internal.system import environment
+from clusterfuzz._internal.system import new_process
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 
 TESTDATA_PATH = os.path.join(os.path.dirname(__file__), 'libfuzzer_test_data')
@@ -324,6 +326,92 @@ class FixTimeoutArgumentForReproductionTest(unittest.TestCase):
         os.environ.update(env_case)
         with self.assertRaises(ValueError):
           libfuzzer.fix_timeout_argument_for_reproduction(['-arg=1'])
+
+
+class LibFuzzerRunnerMergeWatchdogTest(unittest.TestCase):
+  """Tests for LibFuzzerRunner Windows merge watchdog gating and cleanup."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+
+  def test_merge_watchdog_gating(self):
+    """Watchdog runs only on Windows with positive -timeout and psutil."""
+    runner = libfuzzer.LibFuzzerRunner('/fake/fuzzer')
+
+    # Non-Windows delegates directly to run_and_wait.
+    os.environ['OS_OVERRIDE'] = 'LINUX'
+    with mock.patch.object(runner, 'run_and_wait') as mock_run_and_wait:
+      runner.merge(
+          ['/out', '/in'], merge_timeout=60, additional_args=['-timeout=5'])
+      mock_run_and_wait.assert_called_once()
+
+    # Windows without positive -timeout or without psutil delegates directly.
+    os.environ['OS_OVERRIDE'] = 'WINDOWS'
+    with mock.patch.object(runner, 'run_and_wait') as mock_run_and_wait:
+      runner.merge(
+          ['/out', '/in'], merge_timeout=60, additional_args=['-timeout=0'])
+      runner.merge(['/out', '/in'], merge_timeout=60, additional_args=[])
+      with mock.patch.object(merge_watchdog, 'psutil', None):
+        runner.merge(
+            ['/out', '/in'], merge_timeout=60, additional_args=['-timeout=5'])
+      self.assertEqual(mock_run_and_wait.call_count, 3)
+
+    # Windows with positive -timeout in default_args starts watchdog & decodes.
+    runner_with_default = libfuzzer.LibFuzzerRunner(
+        '/fake/fuzzer', default_args=['-timeout=15'], cwd='C:\\work')
+    fake_proc = mock.MagicMock()
+    fake_proc.popen.pid = 4321
+    fake_proc.command = ['/fake/fuzzer', '-timeout=15', '-merge=1']
+    fake_result = new_process.ProcessResult(
+        command=None, return_code=0, output=b'ok', timed_out=False)
+
+    with mock.patch.object(
+        runner_with_default, 'run', return_value=fake_proc), mock.patch.object(
+            new_process, 'wait_process',
+            return_value=fake_result), mock.patch.object(
+                merge_watchdog, 'WindowsMergeWatchdog') as mock_watchdog:
+      result = runner_with_default.merge(
+          ['/out', '/in'],
+          merge_timeout=120,
+          additional_args=[],
+          merge_control_file='C:\\tmp\\mcf.txt')
+
+    mock_watchdog.assert_called_once_with(
+        4321,
+        unit_timeout=15,
+        fallback_control_file='C:\\tmp\\mcf.txt',
+        cwd='C:\\work')
+    mock_watchdog.return_value.__enter__.assert_called_once()
+    mock_watchdog.return_value.__exit__.assert_called_once()
+    self.assertEqual(result.command, fake_proc.command)
+    self.assertEqual(result.output, 'ok')
+
+  def test_merge_interrupt_stops_watchdog_and_kills_outer_process(self):
+    """Interrupting merge stops watchdog before killing running outer process."""
+    os.environ['OS_OVERRIDE'] = 'WINDOWS'
+    runner = libfuzzer.LibFuzzerRunner('/fake/fuzzer')
+    events = []
+    fake_proc = mock.MagicMock()
+    fake_proc.popen.pid = 5432
+    fake_proc.poll.return_value = None
+    fake_proc.kill.side_effect = lambda: events.append('kill_outer')
+
+    fake_watchdog = mock.MagicMock()
+    fake_watchdog.__enter__.return_value = fake_watchdog
+    fake_watchdog.__exit__.side_effect = lambda *_: events.append('stop_wd')
+
+    with mock.patch.object(
+        runner, 'run', return_value=fake_proc), mock.patch.object(
+            new_process, 'wait_process',
+            side_effect=KeyboardInterrupt), mock.patch.object(
+                merge_watchdog,
+                'WindowsMergeWatchdog',
+                return_value=fake_watchdog):
+      with self.assertRaises(KeyboardInterrupt):
+        runner.merge(
+            ['/out', '/in'], merge_timeout=120, additional_args=['-timeout=5'])
+
+    self.assertEqual(events, ['stop_wd', 'kill_outer'])
 
 
 if __name__ == '__main__':
