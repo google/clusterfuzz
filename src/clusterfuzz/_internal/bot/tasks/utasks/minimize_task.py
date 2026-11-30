@@ -1126,15 +1126,14 @@ def check_deadline_exceeded_and_store_partial_minimized_testcase(
 
 def _calculate_per_test_timeout(crash_times: List[float],
                                 max_timeout: float) -> float:
-  """Calculates the per-test minimization timeout from warmup crash times.
+  """Returns the per-test minimization timeout, compensating for analysis time.
 
-  Accounts for the analysis overhead subtracted by process_handler.run_process
-  so the effective wait time stays at least 1s above the slowest warmup crash,
-  capping the base timeout at max_timeout before adding the 1s buffer.
+  Offsets the analysis overhead subtracted by process_handler.run_process so
+  trials keep a 1s buffer above the slowest warmup crash.
 
   Args:
-    crash_times: Observed crash durations in seconds from warmup runs.
-    max_timeout: Maximum allowed base per-test timeout.
+    crash_times: Observed warmup crash durations in seconds.
+    max_timeout: Maximum base timeout in seconds.
 
   Returns:
     Per-test timeout in seconds.
