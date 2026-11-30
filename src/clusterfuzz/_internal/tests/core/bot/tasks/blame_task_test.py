@@ -491,6 +491,7 @@ class PreparePredatorRequestBodyTest(ComponentRevisionPatchingTest):
     gpu_message = blame_task._prepare_predator_message(testcase)
     self.assertEqual('linux', json.loads(gpu_message.data)['platform'])
 
+
 class FilterStacktraceTest(unittest.TestCase):
   """Tests for the _filter_stacktrace helper function."""
 
