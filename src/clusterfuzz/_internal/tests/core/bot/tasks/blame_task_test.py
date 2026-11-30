@@ -16,6 +16,7 @@
 
 import json
 import unittest
+from unittest import mock
 
 from clusterfuzz._internal.bot.tasks import blame_task
 from clusterfuzz._internal.datastore import data_handler
@@ -462,6 +463,31 @@ class PreparePredatorRequestBodyTest(ComponentRevisionPatchingTest):
     actual_message = blame_task._prepare_predator_message(testcase)
     actual_message = json.loads(actual_message.data)
     self.assertDictEqual(actual_message, expected_message)
+
+  def test_zero_crash_revision_sets_error(self):
+    """Test crash_revision == 0 sets Predator error instead of IndexError."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 0
+    testcase.regression = 'NA'
+    testcase.put()
+
+    self.assertIsNone(blame_task._prepare_predator_message(testcase))
+    testcase = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertEqual(
+        'Failed to fetch component revisions for revision 0.',
+        testcase.get_metadata('predator_result')['result']['error_message'])
+
+  def test_missing_src_entry_returns_none(self):
+    """Test non-empty revisions dict without /src returns (None, None)."""
+    with mock.patch(
+        'clusterfuzz._internal.build_management.revisions.'
+        'get_component_revisions_dict',
+        return_value={'v8': {
+            'url': 'https://example/v8',
+            'rev': 'abc'
+        }}):
+      self.assertEqual((None, None),
+                       blame_task._prepare_component_revisions_dict(123, 'job'))
 
 
 class FilterStacktraceTest(unittest.TestCase):

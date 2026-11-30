@@ -133,6 +133,9 @@ def _prepare_component_revisions_dict(revision, job_type):
   if not revisions_dict:
     return revisions_dict, None
 
+  if '/src' not in revisions_dict:
+    return None, None
+
   # Other code depends on the "/" prefix, but it doesn't match the DEPS format
   # that we would usually expect. Clean these values up before sending to
   # predator.
@@ -169,8 +172,7 @@ def _prepare_predator_message(testcase):
 
   crash_revisions_dict, crash_revision_hash = _prepare_component_revisions_dict(
       testcase.crash_revision, testcase.job_type)
-  # Do a None check since we can return {} for revision = 0.
-  if crash_revisions_dict is None:
+  if not crash_revisions_dict:
     _set_predator_result_with_error(
         testcase, 'Failed to fetch component revisions for revision %s.' %
         testcase.crash_revision)
@@ -194,8 +196,7 @@ def _prepare_predator_message(testcase):
 
     end_revisions_dict, end_revision_hash = (
         _prepare_component_revisions_dict(end_revision, testcase.job_type))
-    # Do a None check since we can return {} for revision = 0.
-    if end_revisions_dict is None:
+    if not end_revisions_dict:
       _set_predator_result_with_error(
           testcase,
           'Failed to fetch component revisions for revision %s.' % end_revision)
