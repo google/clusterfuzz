@@ -49,6 +49,8 @@ MERGE_FLAGNAME = 'merge'
 
 MERGE_CONTROL_FILE_FLAGNAME = 'merge_control_file'
 
+MERGE_INNER_FLAGNAME = 'merge_inner'
+
 MINIMIZE_CRASH_FLAGNAME = 'minimize_crash'
 
 PRINT_FINAL_STATS_FLAGNAME = 'print_final_stats'
