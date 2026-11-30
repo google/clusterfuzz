@@ -321,11 +321,13 @@ class IsPackageRunningTest(unittest.TestCase):
 
     self.assertFalse(util.is_package_running('com.example.app'))
 
-  def test_returns_false_when_ps_output_empty_or_none(self):
-    """Verifies empty or None `ps -A` output (e.g. adb failure) returns False
-    instead of raising."""
+  def test_raises_when_ps_output_empty_or_none(self):
+    """Verifies empty or None `ps -A` output raises RuntimeError instead of
+    reporting the package as dead."""
     self.mock.get_ps_output.return_value = ''
-    self.assertFalse(util.is_package_running('com.example.app'))
+    with self.assertRaises(RuntimeError):
+      util.is_package_running('com.example.app')
 
     self.mock.get_ps_output.return_value = None
-    self.assertFalse(util.is_package_running('com.example.app'))
+    with self.assertRaises(RuntimeError):
+      util.is_package_running('com.example.app')

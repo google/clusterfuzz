@@ -292,9 +292,17 @@ def is_package_running(app_package: str) -> bool:
 
   Returns:
     True if at least one process of `app_package` is running, False otherwise.
+
+  Raises:
+    RuntimeError: If `ps -A` returns None or empty output.
   """
+  ps_output = adb.get_ps_output()
+  if not ps_output:
+    raise RuntimeError('[Android] Failed to determine if %s is running. '
+                       'Process list from device is empty.' % app_package)
+
   service_prefix = '%s:' % app_package
-  for line in (adb.get_ps_output() or '').splitlines():
+  for line in ps_output.splitlines():
     data = line.split()
     if not data:
       continue
