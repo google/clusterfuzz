@@ -4295,7 +4295,14 @@ class StackAnalyzerTestcase(unittest.TestCase):
     self.assertEqual(actual_frames, expected_frames)
 
   def test_check_failure_chrome_win_no_symbol_and_asan_thread_fallback(self):
-    """Tests (No symbol) skipping and prefixed _asan_ filtering before ASan."""
+    """Tests Win2016 (No symbol) skipping and prefixed _asan_ filtering.
+
+    On older Windows hosts (e.g. Win2016), dbghelp.dll prints (No symbol) for
+    the fuzzer binary but still symbolizes DLL frames such as
+    clang_rt.asan_dynamic-x86_64!_asan_wrap_CreateThread. Without stripping the
+    module! prefix before ignore checks, _asan_wrap_CreateThread bypasses
+    ^_asan_ and leaks into crash_state ahead of the ASan frames below.
+    """
     data = self._read_test_data(
         'check_failure_chrome_win_no_symbol_fallback.txt')
     expected_type = 'CHECK failure'
@@ -4305,3 +4312,13 @@ class StackAnalyzerTestcase(unittest.TestCase):
                       'absl::Cleanup<absl::cleanup_internal::Tag,`lambda\n')
     self._validate_get_crash_data(data, expected_type, expected_address,
                                   expected_state, data, False)
+
+  def test_chrome_win_operator_not_equal(self):
+    """Tests that C++ operator!= is not split as a module! prefix."""
+    data = self._read_test_data(
+        'check_failure_chrome_win_operator_not_equal.txt')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_state, 'a != b in foo.cc\nFoo::operator!=\n')
+    self.assertEqual(
+        [(f.module_name, f.function_name) for f in parsed.frames[0]],
+        [('my_fuzzer', 'Foo::operator!='), (None, 'operator!=')])
