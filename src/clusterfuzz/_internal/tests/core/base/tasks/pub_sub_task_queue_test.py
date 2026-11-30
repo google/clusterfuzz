@@ -17,6 +17,8 @@ import unittest
 
 from clusterfuzz._internal.base.feature_flags import FeatureFlags
 from clusterfuzz._internal.base.tasks import pub_sub_task_queue
+from clusterfuzz._internal.base.tasks.pub_sub_task_queue import \
+    get_swarming_non_fuzz_queue_limit
 from clusterfuzz._internal.base.tasks.pub_sub_task_queue import PubSubTaskQueue
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.tests.test_libs import test_utils
@@ -100,3 +102,19 @@ class PubSubTaskQueueTest(unittest.TestCase):
     self.assertEqual(
         set(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES_BY_PLATFORM.values()),
         set(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES))
+
+  def test_get_swarming_non_fuzz_queue_limit(self):
+    """Tests default multiplier, feature flag override, and >= 1.0 clamp."""
+    self.assertEqual(get_swarming_non_fuzz_queue_limit(25), 50)
+
+    data_types.FeatureFlag(
+        id=FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER.value,
+        enabled=True,
+        value=3.0).put()
+    self.assertEqual(get_swarming_non_fuzz_queue_limit(25), 75)
+
+    data_types.FeatureFlag(
+        id=FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER.value,
+        enabled=True,
+        value=0.5).put()
+    self.assertEqual(get_swarming_non_fuzz_queue_limit(25), 25)

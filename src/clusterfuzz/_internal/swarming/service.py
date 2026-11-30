@@ -18,6 +18,8 @@ from clusterfuzz._internal.base.feature_flags import FeatureFlags
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.base.tasks.pub_sub_task_queue import \
     get_max_size_for_queue
+from clusterfuzz._internal.base.tasks.pub_sub_task_queue import \
+    get_swarming_non_fuzz_queue_limit
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.protos import swarming_pb2
 from clusterfuzz._internal.remote_task import remote_task_types
@@ -51,8 +53,10 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
         return dimension.value
     return ""
 
-  def _is_queue_full(self,
-                     count_request: swarming_pb2.TasksCountRequest) -> bool:  # pylint: disable=no-member
+  def _is_queue_full(
+      self,
+      count_request: swarming_pb2.TasksCountRequest,  # pylint: disable=no-member
+      is_fuzz: bool = True) -> bool:
     """Checks if the queue is full based on pending tasks count.
 
     Returns True if the queue is full or if the check fails (Fail Closed).
@@ -70,6 +74,8 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
     max_pending_tasks = get_max_size_for_queue(
         SWARMING_MAIN_QUEUE_LIMIT_DEFAULT,
         FeatureFlags.SWARMING_MAX_PENDING_TASKS)
+    if not is_fuzz:
+      max_pending_tasks = get_swarming_non_fuzz_queue_limit(max_pending_tasks)
     if count >= max_pending_tasks:
       logs.info(f'[Swarming] Backpressure applied. Queue size: {count}. '
                 'Stopping scheduling.')
@@ -129,9 +135,12 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
             job_name=task.job_type)
         continue
 
-      # Apply backpressure per OS within this batch so a full platform does not
-      # block tasks for other platforms.
-      if os_val in full_platforms:
+      # Apply backpressure per (os, is_fuzz) within this batch so a full fuzz
+      # platform does not block non-fuzz triage tasks (which have extra
+      # headroom) or other platforms.
+      is_fuzz = task.command == 'fuzz'
+      platform_key = (os_val, is_fuzz)
+      if platform_key in full_platforms:
         unscheduled_tasks.append(task)
         continue
 
@@ -144,8 +153,8 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
           state=swarming_pb2.QUERY_PENDING)  # pylint: disable=no-member
 
       # TODO(b/524280052): Memoize queue state check.
-      if self._is_queue_full(count_request):
-        full_platforms.add(os_val)
+      if self._is_queue_full(count_request, is_fuzz=is_fuzz):
+        full_platforms.add(platform_key)
         unscheduled_tasks.append(task)
         continue
 

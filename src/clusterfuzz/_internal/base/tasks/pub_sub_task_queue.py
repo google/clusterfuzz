@@ -55,6 +55,9 @@ SWARMING_PREPROCESS_TARGET_SIZE_DEFAULT = 10
 # Default limit for the swarming utask main queue.
 SWARMING_UTASK_MAIN_QUEUE_LIMIT_DEFAULT = 25
 
+# Default multiplier giving Swarming non-fuzz tasks headroom above the fuzz cap.
+SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER_DEFAULT = 2.0
+
 PREPROCESS_QUEUE = PubSubTaskQueue(
     name=tasks.PREPROCESS_QUEUE,
     default_target_size=PREPROCESS_TARGET_SIZE_DEFAULT,
@@ -152,3 +155,17 @@ def get_max_size_for_queue(default_size: int,
   if flag.enabled and flag.content is not None:
     return int(flag.content)
   return default_size
+
+
+def get_swarming_non_fuzz_queue_limit(base_limit: int) -> int:
+  """Returns the queue limit for Swarming non-fuzz tasks.
+
+  Scales |base_limit| by SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER (clamped to
+  >= 1.0) so fuzz backlog at |base_limit| still leaves headroom for non-fuzz
+  tasks while still capping runaway non-fuzz floods.
+  """
+  flag = FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER
+  multiplier = SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER_DEFAULT
+  if flag.enabled and flag.content is not None:
+    multiplier = max(1.0, float(flag.content))
+  return int(base_limit * multiplier)
