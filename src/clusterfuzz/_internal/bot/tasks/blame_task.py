@@ -141,6 +141,23 @@ def _prepare_component_revisions_dict(revision, job_type, platform_id=None):
   return revisions_dict, revisions_dict['src']['rev']
 
 
+def _normalize_platform_for_predator(platform):
+  """Normalize a job or testcase platform string for Predator."""
+  if not platform:
+    return platform
+
+  platform = environment.base_platform(platform).lower()
+  if environment.is_android(platform.upper()):
+    return 'android'
+  if platform.startswith('linux'):
+    return 'linux'
+  if platform.startswith('windows'):
+    return 'windows'
+  if platform.startswith('mac'):
+    return 'mac'
+  return platform
+
+
 def _set_predator_result_with_error(testcase, error_message):
   """Sets predator result with error."""
   predator_result = {
@@ -247,17 +264,8 @@ def _prepare_predator_message(testcase):
 
   crash_stacktrace = _filter_stacktrace(data_handler.get_stacktrace(testcase))
   job = data_types.Job.query(data_types.Job.name == testcase.job_type).get()
-  platform = job.platform if job and job.platform else testcase.platform
-  if platform:
-    platform = environment.base_platform(platform).lower()
-    if environment.is_android(platform.upper()):
-      platform = 'android'
-    elif platform.startswith('linux'):
-      platform = 'linux'
-    elif platform.startswith('windows'):
-      platform = 'windows'
-    elif platform.startswith('mac'):
-      platform = 'mac'
+  platform = _normalize_platform_for_predator(
+      job.platform if job and job.platform else testcase.platform)
 
   return pubsub.Message(
       data=json.dumps({
