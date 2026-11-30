@@ -495,3 +495,146 @@ class SetupLocalTestcaseTest(unittest.TestCase):
     self.assertIsNone(path)
     self.mock_logs['error'].assert_called_with(
         'Error setting up testcase locally: mock prepare error')
+
+
+class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
+  """Tests for _setup_memory_tools_environment."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.logs.error',
+        'clusterfuzz._internal.system.environment.'
+        'reset_current_memory_tool_options',
+    ])
+    self.testcase = data_types.Testcase()
+
+  def test_no_env(self):
+    """Test that the default options are used without env metadata."""
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_memory_tool_options(self):
+    """Test that memory tool options are set or removed."""
+    os.environ['UBSAN_OPTIONS'] = 'halt_on_error=1'
+    self.testcase.set_metadata(
+        'env', {
+            'ASAN_OPTIONS': {
+                'redzone': 64,
+                'symbolize': 1
+            },
+            'UBSAN_OPTIONS': {},
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('redzone=64:symbolize=1', os.environ['ASAN_OPTIONS'])
+    self.assertNotIn('UBSAN_OPTIONS', os.environ)
+    self.mock.error.assert_not_called()
+    self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_unexpected_variables(self):
+    """Test that variables other than memory tool options are neither set nor
+    removed."""
+    os.environ['CF_TRIAGE_MARKER'] = 'marker=1'
+    self.testcase.set_metadata(
+        'env', {
+            'CF_TRIAGE_MARKER': {},
+            'CF_TRIAGE_MARKER_2': {
+                'marker': 1
+            },
+            'ASAN_OPTIONS': {
+                'redzone': 64
+            },
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('marker=1', os.environ['CF_TRIAGE_MARKER'])
+    self.assertNotIn('CF_TRIAGE_MARKER_2', os.environ)
+    self.assertEqual('redzone=64', os.environ['ASAN_OPTIONS'])
+    self.assertEqual(2, self.mock.error.call_count)
+    self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_only_unexpected_variables(self):
+    """Test that the default options are used if the env metadata only has
+    unexpected variables."""
+    self.testcase.redzone = 64
+    self.testcase.disable_ubsan = True
+    self.testcase.set_metadata(
+        'env', {'CF_TRIAGE_MARKER': {
+            'marker': 1
+        }}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('CF_TRIAGE_MARKER', os.environ)
+    self.mock.reset_current_memory_tool_options.assert_called_once_with(
+        redzone_size=64, disable_ubsan=True)
+
+  def test_env_not_a_dict(self):
+    """Test that env metadata that is not a dict is ignored without raising,
+    and that the default options are used."""
+    for env in ('ASAN_OPTIONS=redzone=64', ['ASAN_OPTIONS'], 1):
+      with self.subTest(env=env):
+        self.mock.reset_current_memory_tool_options.reset_mock()
+        self.testcase.set_metadata('env', env, update_testcase=False)
+        setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+        self.assertNotIn('ASAN_OPTIONS', os.environ)
+        self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_options_not_a_dict(self):
+    """Test that options that are not a dict neither set nor remove the
+    variable, and that the default options are used."""
+    os.environ['UBSAN_OPTIONS'] = 'halt_on_error=1'
+    self.testcase.set_metadata(
+        'env', {
+            'ASAN_OPTIONS': 'redzone=64',
+            'UBSAN_OPTIONS': None,
+            'MSAN_OPTIONS': ['x'],
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.assertNotIn('MSAN_OPTIONS', os.environ)
+    self.assertEqual('halt_on_error=1', os.environ['UBSAN_OPTIONS'])
+    self.assertEqual(3, self.mock.error.call_count)
+    self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_options_cannot_be_set(self):
+    """Test that options that cannot be set in the environment are ignored
+    without raising, and that the default options are used."""
+    self.testcase.set_metadata(
+        'env', {'ASAN_OPTIONS': {
+            'a': 'b\x00c'
+        }}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.mock.error.assert_called_once()
+    self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_options_cannot_be_set_with_valid_options(self):
+    """Test that options that cannot be set are ignored while valid options for
+    another variable are applied, without using the default options."""
+    self.testcase.set_metadata(
+        'env', {
+            'ASAN_OPTIONS': {
+                'a': 'b\x00c'
+            },
+            'UBSAN_OPTIONS': {
+                'halt_on_error': 1
+            },
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.assertEqual('halt_on_error=1', os.environ['UBSAN_OPTIONS'])
+    self.mock.error.assert_called_once()
+    self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_empty_options(self):
+    """Test that empty options remove the variable without using the default
+    options."""
+    os.environ['ASAN_OPTIONS'] = 'redzone=64'
+    self.testcase.set_metadata(
+        'env', {'ASAN_OPTIONS': {}}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.mock.error.assert_not_called()
+    self.mock.reset_current_memory_tool_options.assert_not_called()

@@ -1584,11 +1584,20 @@ def _skip_minimization(testcase: data_types.Testcase,
 
 def _update_testcase_memory_tool_options(testcase: data_types.Testcase,
                                          memory_tool_options: Dict[str, str]):
-  """Updates the testcase metadata env with the values set during utask_main."""
+  """Updates the testcase metadata env with the values set during utask_main.
+
+  utask_main is untrusted, so only memory tool options variables are accepted,
+  and they are parsed without writing to this process' environment."""
   env = {}
   for key, value in memory_tool_options.items():
-    environment.set_value(key, value)
-    env[key] = environment.get_memory_tool_options(key)
+    if not environment.is_memory_tool_options_variable(key):
+      logs.error(f'Ignoring unexpected memory tool options variable {key!r}.')
+      continue
+
+    try:
+      env[key] = environment.parse_memory_tool_options(value)
+    except (TypeError, ValueError):
+      logs.error(f'Ignoring malformed value for {key}.')
 
   if env:
     testcase.set_metadata('env', env, False)

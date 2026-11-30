@@ -74,6 +74,11 @@ NUMERIC_METADATA_KEYS = frozenset({
     'last_tested_revision',
 })
 
+# Testcase metadata that issue metadata, which comes from an untrusted worker,
+# must never set. The env metadata holds the memory tool options that later
+# tasks apply to their environment.
+_BLOCKED_ISSUE_METADATA_KEYS = frozenset({'env'})
+
 # Value and dimension map for some crash types (timeout, ooms).
 CRASH_TYPE_VALUE_REGEX_MAP = {
     'Timeout': r'.*-timeout=(\d+)',
@@ -405,19 +410,23 @@ def get_arguments(testcase):
 def _get_memory_tool_options(testcase):
   """Return memory tool options as a string to pass on command line."""
   env = testcase.get_metadata('env')
-  if not env:
+  if not isinstance(env, dict):
     return []
 
   result = []
   for options_name, options_value in sorted(env.items()):
+    # The env metadata is derived from the output of an untrusted worker.
+    if (not environment.is_memory_tool_options_variable(options_name) or
+        not isinstance(options_value, dict)):
+      continue
+
     # Strip symbolize flag, use default symbolize=1.
     options_value.pop('symbolize', None)
     if not options_value:
       continue
 
     options_string = environment.join_memory_tool_options(options_value)
-    result.append('{options_name}="{options_string}"'.format(
-        options_name=options_name, options_string=shlex.quote(options_string)))
+    result.append(f'{options_name}={shlex.quote(options_string)}')
 
   return result
 
@@ -1947,12 +1956,16 @@ def clear_progression_pending(testcase):
 
 def sanitize_issue_metadata(metadata):
   """Return |metadata| with entries an untrusted worker must not control
-  dropped. Revision keys are coerced to int, and entries that cannot be coerced
-  are dropped."""
+  (e.g. env) dropped. Revision keys are coerced to int, and entries that cannot
+  be coerced are dropped."""
   sanitized = {}
   for key, value in metadata.items():
     if not isinstance(key, str):
       logs.warning(f'Ignoring non-string issue metadata key: {key!r}')
+      continue
+
+    if key in _BLOCKED_ISSUE_METADATA_KEYS:
+      logs.warning(f'Ignoring issue metadata that must not be set: {key}')
       continue
 
     if key in NUMERIC_METADATA_KEYS:

@@ -265,6 +265,120 @@ class ParseMemoryToolOptionsTest(unittest.TestCase):
     self._helper(self.windows_options_str, self.windows_expected)
 
 
+class PublicParseMemoryToolOptionsTest(unittest.TestCase):
+  """Tests for parse_memory_tool_options."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+
+  def test_parse(self):
+    """Test that an options string is parsed."""
+    self.assertEqual({
+        'redzone': 64,
+        'marker': 'value'
+    }, environment.parse_memory_tool_options('redzone=64:marker=value'))
+
+  def test_empty(self):
+    """Test that an empty options string is parsed to an empty dict."""
+    self.assertEqual({}, environment.parse_memory_tool_options(''))
+
+  def test_malformed(self):
+    """Test that a malformed options string raises ValueError."""
+    with self.assertRaises(ValueError):
+      environment.parse_memory_tool_options('marker')
+
+  def test_does_not_use_environment(self):
+    """Test that parsing neither reads nor changes the environment."""
+    os.environ['ASAN_OPTIONS'] = 'redzone=128'
+    environ_before = dict(os.environ)
+    self.assertEqual({
+        'redzone': 64
+    }, environment.parse_memory_tool_options('redzone=64'))
+    self.assertEqual(environ_before, dict(os.environ))
+
+  @parameterized.parameterized.expand([
+      ('null_byte', 'a=b\x00c'),
+      ('line_feed', 'a=1\nb=2'),
+      ('carriage_return', 'a=1\r'),
+  ])
+  def test_invalid_character(self, _, options_str):
+    """Test that a null byte, a carriage return or a line feed raises
+    ValueError."""
+    with self.assertRaises(ValueError):
+      environment.parse_memory_tool_options(options_str)
+
+  @parameterized.parameterized.expand([
+      ('only_option', '=1'),
+      ('second_option', 'a=1:=2'),
+      ('blank_name', ' =1'),
+      ('json_type_marker', '__type__=date:year=2020:month=1:day=1'),
+      ('leading_underscore', '_a=1'),
+      ('leading_digit', '1a=1'),
+      ('space', 'a b=1'),
+      ('quoted', "'a=1'"),
+      ('dot', 'a.b=1'),
+      ('hyphen', 'a-b=1'),
+      ('padded_json_type_marker', ' __type__=date:year=2020:month=1:day=1'),
+      ('padded_empty', ' \t=1'),
+  ])
+  def test_invalid_option_name(self, _, options_str):
+    """Test that an option name that is not a plain identifier raises
+    ValueError."""
+    with self.assertRaises(ValueError):
+      environment.parse_memory_tool_options(options_str)
+
+  @parameterized.parameterized.expand([
+      ('empty', '', {}),
+      ('space', 'a=1 b=2', {
+          'a': '1 b=2'
+      }),
+      ('comma', 'a=1,b=2', {
+          'a': '1,b=2'
+      }),
+      ('identifiers', 'detect_leaks=0:max_uar_stack_size_log=16:A1_b=x', {
+          'detect_leaks': 0,
+          'max_uar_stack_size_log': 16,
+          'A1_b': 'x'
+      }),
+      ('padded_name', 'detect_stack_use_after_return=0: fast_unwind_on_fatal=0',
+       {
+           'detect_stack_use_after_return': 0,
+           ' fast_unwind_on_fatal': 0
+       }),
+      ('tab_padded_name', '\ta\t=1', {
+          '\ta\t': 1
+      }),
+  ])
+  def test_still_accepted(self, _, options_str, expected):
+    """Test that strings without invalid characters, whose option names are
+    plain identifiers, are still parsed."""
+    self.assertEqual(expected,
+                     environment.parse_memory_tool_options(options_str))
+
+
+class IsMemoryToolOptionsVariableTest(unittest.TestCase):
+  """Tests for is_memory_tool_options_variable."""
+
+  @parameterized.parameterized.expand([
+      ('ASAN_OPTIONS', True),
+      ('HWASAN_OPTIONS', True),
+      ('MSAN_OPTIONS', True),
+      ('UBSAN_OPTIONS', True),
+      ('NOSANITIZER_OPTIONS', True),
+      ('MTE_OPTIONS', True),
+      ('LSAN_OPTIONS', False),
+      ('asan_options', False),
+      ('ASAN_OPTIONS_', False),
+      ('ASAN', False),
+      ('CF_TRIAGE_MARKER', False),
+      ('', False),
+  ])
+  def test_is_memory_tool_options_variable(self, name, expected_result):
+    """Test that only memory tool options variables are accepted."""
+    self.assertEqual(expected_result,
+                     environment.is_memory_tool_options_variable(name))
+
+
 class EvalValueTest(unittest.TestCase):
   """Tests for _eval_value."""
 

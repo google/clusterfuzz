@@ -16,6 +16,7 @@
 import datetime
 import json
 import os
+import shlex
 from typing import Generator
 import unittest
 from unittest import mock
@@ -727,6 +728,14 @@ class SanitizeIssueMetadataTest(unittest.TestCase):
     """Ensure non-string keys are dropped."""
     self.assertEqual({}, data_handler.sanitize_issue_metadata({1: 'a'}))
 
+  def test_env_dropped(self):
+    """Ensure env, which holds the memory tool options later tasks apply to
+    their environment, is dropped."""
+    metadata = {'env': {'ASAN_OPTIONS': {'redzone': 64}}, 'issue_labels': 'a'}
+    self.assertEqual({
+        'issue_labels': 'a'
+    }, data_handler.sanitize_issue_metadata(metadata))
+
 
 @test_utils.with_cloud_emulators('datastore')
 class AddBuildMetadataTest(unittest.TestCase):
@@ -995,9 +1004,8 @@ class GetFormattedReproductionHelpTest(unittest.TestCase):
         data_handler.get_formatted_reproduction_help(testcase),
         ('-{id}\n-simple_fuzzer\n-NA\n-test_project\n-1337\n'
          '-NA\n-UBSAN\n--disable-logging --disable-experiments\n'
-         'ASAN_OPTIONS="handle_abort=1:redzone=512" '
-         'UBSAN_OPTIONS="halt_on_error=1" ./binary'
-        ).format(id=testcase.key.id()))
+         'ASAN_OPTIONS=handle_abort=1:redzone=512 '
+         'UBSAN_OPTIONS=halt_on_error=1 ./binary').format(id=testcase.key.id()))
 
   def test_bazel_test_args(self):
     """Test bazel test args with a libFuzzer test case"""
@@ -1030,8 +1038,8 @@ class GetFormattedReproductionHelpTest(unittest.TestCase):
 
     self.assertEqual(
         data_handler.get_formatted_reproduction_help(testcase), 'bazel test '
-        '--test_env=ASAN_OPTIONS="handle_abort=1:redzone=512" '
-        '--test_env=UBSAN_OPTIONS="halt_on_error=1" '
+        '--test_env=ASAN_OPTIONS=handle_abort=1:redzone=512 '
+        '--test_env=UBSAN_OPTIONS=halt_on_error=1 '
         '--test_arg=-arg1=val1 '
         '--test_arg=\'-arg2=val2 val3\'')
 
@@ -1062,6 +1070,62 @@ class GetFormattedReproductionHelpTest(unittest.TestCase):
     testcase.put()
     self.assertEqual('https://source.corp.google.com/file:google3/a/b/c',
                      data_handler.get_formatted_reproduction_help(testcase))
+
+  def _get_help_with_env(self, env, help_format):
+    """Return the formatted reproduction help for a testcase with |env| as
+    its env metadata."""
+    environment.set_value('HELP_FORMAT', help_format)
+    testcase = data_types.Testcase()
+    testcase.fuzzer_name = 'simple_fuzzer'
+    testcase.job_type = 'ubsan_job_without_help_format'
+    testcase.crash_revision = 1337
+    testcase.minimized_arguments = '%TESTCASE%'
+    testcase.put()
+    testcase.set_metadata('env', env)
+    return data_handler.get_formatted_reproduction_help(testcase)
+
+  def test_unexpected_env_variable_not_shown(self):
+    """Test that env metadata variables other than memory tool options are
+    not shown."""
+    self.assertEqual(
+        'ASAN_OPTIONS=redzone=64',
+        self._get_help_with_env({
+            'CF_TRIAGE_MARKER': {
+                'marker': 1
+            },
+            'ASAN_OPTIONS': {
+                'redzone': 64
+            },
+        }, '%SANITIZER_OPTIONS%'))
+
+  def test_env_not_a_dict_not_shown(self):
+    """Test that env metadata that is not a dict does not raise and shows
+    nothing."""
+    self.assertEqual(
+        '',
+        self._get_help_with_env('ASAN_OPTIONS=redzone=64',
+                                '%SANITIZER_OPTIONS%'))
+
+  def test_options_not_a_dict_not_shown(self):
+    """Test that options that are not a dict do not raise and are not
+    shown."""
+    self.assertEqual(
+        '',
+        self._get_help_with_env({
+            'ASAN_OPTIONS': 'redzone=64',
+            'UBSAN_OPTIONS': None,
+        }, '%SANITIZER_OPTIONS%'))
+
+  def test_options_shell_quoted(self):
+    """Test that options with shell characters are emitted exactly as
+    shlex.quote gives them."""
+    env = {'ASAN_OPTIONS': {'marker': "a b$(c)`d`'e"}}
+    quoted = shlex.quote("marker=a b$(c)`d`'e")
+    self.assertEqual(f'ASAN_OPTIONS={quoted}',
+                     self._get_help_with_env(env, '%SANITIZER_OPTIONS%'))
+    self.assertEqual(
+        f'bazel test --test_env=ASAN_OPTIONS={quoted}',
+        self._get_help_with_env(env, 'bazel test %BAZEL_TEST_ARGS%'))
 
 
 @test_utils.with_cloud_emulators('datastore')
