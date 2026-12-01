@@ -36,27 +36,29 @@ class BuildInfo:
     self.revision = revision
 
 
+_CHROMIUMDASH_PLATFORMS = {
+    'ANDROID': 'Android',
+    'LINUX': 'Linux',
+    'MAC': 'Mac',
+    'WINDOWS': 'Win32',
+}
+
+
 def _convert_platform_to_chromiumdash_platform(platform):
   """Converts platform to Chromium Dash platform.
   Note that Windows in Chromium Dash is win64 and we only want win32."""
   base_platform = environment.base_platform(platform).upper()
-  if base_platform.startswith('ANDROID'):
-    return 'Android'
-  if base_platform.startswith('LINUX'):
-    return 'Linux'
-  if base_platform.startswith('WINDOWS'):
-    return 'Win32'
-  if base_platform.startswith('MAC'):
-    return 'Mac'
-  if base_platform.startswith('IOS'):
-    return 'iOS'
-  return base_platform.lower().capitalize()
+  platform_family = base_platform.split('_', 1)[0]
+  return _CHROMIUMDASH_PLATFORMS.get(platform_family)
 
 
 def _fetch_releases_from_chromiumdash(platform, channel=None):
   """Makes a Call to chromiumdash's fetch_releases api,
   and returns its json array response."""
   chromiumdash_platform = _convert_platform_to_chromiumdash_platform(platform)
+  if not chromiumdash_platform:
+    logs.warning(f'Unsupported ChromiumDash platform: {platform}')
+    return []
   query_url = BUILD_INFO_URL_CD.format(platform=chromiumdash_platform)
   if channel:
     query_url = query_url + '&channel=' + channel

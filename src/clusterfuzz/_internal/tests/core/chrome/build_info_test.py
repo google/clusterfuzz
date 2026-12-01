@@ -100,6 +100,7 @@ class BuildInfoTest(unittest.TestCase):
     """Tests if an invalid platform results in the correct (empty) list."""
     self._validate_build_info_list(
         build_info.get_production_builds_info_from_cd('foo'), [])
+    self.mock.fetch_url.assert_not_called()
 
   def test_get_milestone_for_release_cd(self):
     """Tests get_milestone_for_release."""
@@ -167,15 +168,52 @@ class BuildInfoTest(unittest.TestCase):
     """Tests if an invalid platform results in the correct (empty) dict."""
     result = build_info.get_build_to_revision_mappings('foo')
     self.assertEqual(result, {})
+    self.mock.fetch_url.assert_not_called()
+
+  def test_convert_platform_to_chromiumdash_platform(self):
+    """Tests platform normalization and unmapped platform handling."""
+    cases = [
+        ('ANDROID', 'Android'),
+        ('ANDROID_EMULATOR', 'Android'),
+        ('LINUX:WITH_GPU', 'Linux'),
+        ('LINUX_WITH_GPU', 'Linux'),
+        ('WINDOWS_WITH_GPU', 'Win32'),
+        ('MAC_ARM64', 'Mac'),
+        ('CHROMEOS', None),
+        ('FUCHSIA', None),
+        ('IOS', None),
+        ('MACOS', None),
+        ('foo', None),
+    ]
+    for platform, expected in cases:
+      self.assertEqual(
+          build_info._convert_platform_to_chromiumdash_platform(platform),  # pylint: disable=protected-access
+          expected)
 
   def test_get_build_to_revision_mappings_normalizes_variants(self):
-    """Tests Android/Linux platform variants normalize for ChromiumDash."""
-    android_result = build_info.get_build_to_revision_mappings(
-        'ANDROID_EMULATOR')
-    self.assertEqual(android_result,
-                     build_info.get_build_to_revision_mappings('ANDROID'))
+    """Tests platform variants normalize for ChromiumDash and unmapped skip."""
+    for variant, base in (
+        ('ANDROID_EMULATOR', 'ANDROID'),
+        ('LINUX:WITH_GPU', 'LINUX'),
+        ('LINUX_WITH_GPU', 'LINUX'),
+        ('WINDOWS_WITH_GPU', 'WINDOWS'),
+        ('MAC_ARM64', 'MAC'),
+    ):
+      result = build_info.get_build_to_revision_mappings(variant)
+      self.assertTrue(result, f'Expected non-empty mappings for {variant}')
+      self.assertEqual(result, build_info.get_build_to_revision_mappings(base))
 
-    linux_subqueue_result = build_info.get_build_to_revision_mappings(
-        'LINUX:WITH_GPU')
-    self.assertEqual(linux_subqueue_result,
-                     build_info.get_build_to_revision_mappings('LINUX'))
+    self.mock.fetch_url.reset_mock()
+    for unmapped in ('CHROMEOS', 'FUCHSIA'):
+      self.assertEqual(build_info.get_build_to_revision_mappings(unmapped), {})
+    self.mock.fetch_url.assert_not_called()
+
+  def test_get_production_builds_info_from_cd_normalizes_linux_variants(self):
+    """Tests Linux variants include Extended Stable from ChromiumDash."""
+    for variant in ('LINUX:WITH_GPU', 'LINUX_WITH_GPU'):
+      result = build_info.get_production_builds_info_from_cd(variant)
+      self.assertIn(
+          (variant, 'extended_stable', '91.0.4472.114',
+           'c1e1dff6f551c4aab8578ec695825cc9b27d51e6'),
+          [(info.platform, info.build_type, info.version, info.revision)
+           for info in result])
