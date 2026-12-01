@@ -1984,11 +1984,13 @@ class FuzzingSession:
     # Run the fuzzer to generate testcases. If error occurred while trying
     # to run the fuzzer, bail out.
     testcase_generation_start = time.time()
-    generate_result = self.generate_blackbox_testcases(
-        fuzzer, job_type, fuzzer_directory, testcase_count)
+    with self.steps_time_tracker.track('testcase_generation') as step:
+      generate_result = self.generate_blackbox_testcases(
+          fuzzer, job_type, fuzzer_directory, testcase_count)
 
-    if not generate_result.success:
-      return None, None, None, None
+      if not generate_result.success:
+        step.fail()
+        return None, None, None, None
 
     generation_time = datetime.timedelta(seconds=time.time() -
                                          testcase_generation_start)

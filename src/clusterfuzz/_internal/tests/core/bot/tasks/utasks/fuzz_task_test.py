@@ -1667,6 +1667,30 @@ class DoBlackboxFuzzingTest(fake_filesystem_unittest.TestCase):
         .total_seconds(),
         places=5)
 
+    self.assertGreater(
+        actual.fuzz_task_output.steps_duration['testcase_generation']
+        .ToTimedelta().total_seconds(), 0)
+    gen_dist = monitoring_metrics.FUZZ_TASK_STEPS_DURATION.get({
+        'fuzzer': fuzzer.name,
+        'job': 'asan_test',
+        'platform': environment.platform(),
+        'runtime': environment.get_runtime().value,
+        'step': 'testcase_generation',
+        'success': True,
+    })
+    self.assertEqual(1, gen_dist.count)
+    self.assertGreater(gen_dist.sum, 0)
+    self.assertEqual(
+        0,
+        monitoring_metrics.FUZZ_TASK_STEPS_DURATION.get({
+            'fuzzer': fuzzer.name,
+            'job': 'asan_test',
+            'platform': environment.platform(),
+            'runtime': environment.get_runtime().value,
+            'step': 'testcase_generation',
+            'success': False,
+        }).count)
+
   @mock.patch(
       'clusterfuzz._internal.bot.tasks.utasks.fuzz_task.FuzzingSession.generate_blackbox_testcases'
   )
@@ -1950,6 +1974,39 @@ class DoBlackboxFuzzingTest(fake_filesystem_unittest.TestCase):
         1,
         self._get_fuzz_dist(
             fuzzer.name, success=False, step='fuzz_process_exec').count)
+
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.fuzz_task.FuzzingSession.generate_blackbox_testcases'
+  )
+  def test_utask_main_testcase_generation_failure(
+      self, mock_generate_blackbox_testcases):
+    """Test that failed testcase generation is tracked as a failed step."""
+    self._setup_utask_env()
+    fuzzer = self._create_test_fuzzer()
+    uworker_input = self._create_blackbox_uworker_input(fuzzer)
+    mock_generate_blackbox_testcases.return_value = (
+        fuzz_task.GenerateBlackboxTestcasesResult(False, None, None))
+
+    actual = fuzz_task.utask_main(uworker_input)
+
+    self.assertEqual(uworker_msg_pb2.ErrorType.UNHANDLED, actual.error_type)
+    labels = {
+        'fuzzer': fuzzer.name,
+        'job': 'asan_test',
+        'platform': environment.platform(),
+        'runtime': environment.get_runtime().value,
+        'step': 'testcase_generation',
+    }
+    failed_dist = monitoring_metrics.FUZZ_TASK_STEPS_DURATION.get({
+        **labels, 'success': False
+    })
+    self.assertEqual(1, failed_dist.count)
+    self.assertGreater(failed_dist.sum, 0)
+    self.assertEqual(
+        0,
+        monitoring_metrics.FUZZ_TASK_STEPS_DURATION.get({
+            **labels, 'success': True
+        }).count)
 
 
 class DoBlackboxFuzzingDeferredLoggingTest(fake_filesystem_unittest.TestCase):
