@@ -250,7 +250,6 @@ class RunProcessAndroidTest(unittest.TestCase):
         'clusterfuzz._internal.platforms.android.settings.change_se_linux_to_permissive_mode',
         'clusterfuzz._internal.platforms.android.util.get_latest_pid_for_package',
         'clusterfuzz._internal.platforms.android.util.get_exit_info_for_pid',
-        'clusterfuzz._internal.platforms.android.util.activity_crashed',
         'time.sleep',
     ])
 
@@ -277,41 +276,38 @@ class RunProcessAndroidTest(unittest.TestCase):
         status=constants.ExitStatus.SIGSEGV)
     self.mock.get_latest_pid_for_package.return_value = 1234
     self.mock.get_exit_info_for_pid.return_value = exit_info
-    self.mock.activity_crashed.return_value = True
 
     return_code, _, _ = process_handler.run_process(
         'am start -n com.example.app/.MainActivity')
-    self.mock.activity_crashed.assert_called_once_with(exit_info)
+    self.mock.get_exit_info_for_pid.assert_called_once_with(
+        'com.example.app', 1234)
     self.assertEqual(return_code, 5)
 
   def test_run_process_android_no_crash(self):
-    """Verifies a live process with no exit info returns 0 and skips
-    activity_crashed."""
+    """Verifies a live process with no exit info returns 0 and stops the app."""
     self.mock.get_latest_pid_for_package.return_value = 1234
     self.mock.get_exit_info_for_pid.return_value = None
 
     return_code, _, _ = process_handler.run_process(
         'am start -n com.example.app/.MainActivity')
 
-    self.mock.activity_crashed.assert_not_called()
     self.assertEqual(return_code, 0)
     self.mock.stop.assert_called_once_with()
 
   def test_run_process_android_no_package_name_skips_exit_info(self):
-    """Verifies non-APK runs (no package name) skip exit-info and crash checks
-    and return 0."""
+    """Verifies non-APK runs (no package name) skip exit-info lookups and
+    return 0."""
     self.mock.get_package_name.return_value = None
 
     return_code, _, _ = process_handler.run_process('/data/local/tmp/fuzzer')
 
     self.mock.get_latest_pid_for_package.assert_not_called()
     self.mock.get_exit_info_for_pid.assert_not_called()
-    self.mock.activity_crashed.assert_not_called()
     self.assertEqual(return_code, 0)
 
   def test_run_process_android_no_pid_for_package(self):
-    """Verifies runs with no logged package PID query exit-info with None, skip
-    activity_crashed when empty, and return 0."""
+    """Verifies runs with no logged package PID query exit-info with None and
+    return 0."""
     self.mock.get_latest_pid_for_package.return_value = None
     self.mock.get_exit_info_for_pid.return_value = None
 
@@ -320,7 +316,6 @@ class RunProcessAndroidTest(unittest.TestCase):
 
     self.mock.get_exit_info_for_pid.assert_called_once_with(
         'com.example.app', None)
-    self.mock.activity_crashed.assert_not_called()
     self.assertEqual(return_code, 0)
 
   def test_run_process_android_device_reboot_skips_stale_exit_info(self):
@@ -334,7 +329,6 @@ class RunProcessAndroidTest(unittest.TestCase):
         subreason=0,
         subreason_name='',
         status=constants.ExitStatus.SIGSEGV)
-    self.mock.activity_crashed.return_value = True
     self.mock.log_output_before_last_reboot.return_value = 'pre-reboot log'
 
     return_code, _, output = process_handler.run_process(
@@ -365,8 +359,6 @@ class RunProcessAndroidTest(unittest.TestCase):
   def test_run_process_android_dont_terminate_android_app_true_keeps_app(self):
     """dont_terminate_android_app=True leaves the Android app running after the
     run, so the bad build check can inspect it, and still returns the result."""
-    self.mock.activity_crashed.return_value = False
-
     return_code, _, _ = process_handler.run_process(
         'am start -n com.example.app/.MainActivity',
         dont_terminate_android_app=True)
