@@ -200,11 +200,13 @@ def get_task_requisites(task_name: str,
 
 
 def _set_up_task_environment(task_name: str, task_argument: str,
-                             requisites: TaskRequisites) -> dict:
+                             requisites: TaskRequisites) -> tuple[dict, str]:
   """Sets the environment like a tworker that picked up the task.
 
   Returns:
-    The uworker environment, whose JOB_NAME is the job to run the task with.
+    A (uworker_env, job_name) tuple, where job_name is the effective job to
+    run the task with (only differs from requisites.job.name for minimize job
+    overrides).
   """
   environment.set_bot_environment()
   environment.set_value('TWORKER', True)
@@ -232,8 +234,8 @@ def preprocess_task(task_name: str, task_argument: str, job_name: str,
     or None if preprocessing failed.
   """
   del job_name  # Only used by the decorator, no need to use it now.
-  uworker_env = _set_up_task_environment(task_name, task_argument, requisites)
-  effective_job_name = uworker_env['JOB_NAME']
+  uworker_env, effective_job_name = _set_up_task_environment(
+      task_name, task_argument, requisites)
 
   print('Running %s preprocess for argument: %s, job: %s' %
         (task_name, task_argument, effective_job_name))
