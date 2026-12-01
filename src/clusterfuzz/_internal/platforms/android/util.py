@@ -244,7 +244,7 @@ def activity_crashed(exit_info: ProcessExitInfo | None) -> bool:
     True if exit_info indicates an activity crash, False otherwise.
   """
   if not exit_info:
-    logs.warning('[Android] Exit info empty, not checking for crashes.')
+    logs.debug('[Android] Exit info empty, not checking for crashes.')
     return False
 
   if exit_info.reason in (constants.ExitReason.CRASH_NATIVE,
