@@ -1138,9 +1138,7 @@ def _calculate_per_test_timeout(crash_times: List[float],
   Returns:
     Per-test timeout in seconds.
   """
-  analysis_time = process_handler.CRASH_ANALYSIS_TIME
-  if environment.get_value('LSAN', False):
-    analysis_time += process_handler.LSAN_ANALYSIS_TIME
+  analysis_time = process_handler.get_crash_analysis_time()
 
   return min(max(crash_times) + analysis_time, max_timeout) + 1
 
