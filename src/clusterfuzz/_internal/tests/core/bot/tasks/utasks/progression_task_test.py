@@ -1959,7 +1959,11 @@ class FindFixedRangeBadMinRevisionAndErrorTest(unittest.TestCase):
       tested_revisions.append(revision)
       return True
 
-    def fake_run_process(command, timeout=None, current_working_directory=None):  # pylint: disable=unused-argument
+    def fake_run_process(  # pylint: disable=unused-argument
+        command,
+        timeout=None,
+        current_working_directory=None,
+        dont_terminate_android_app=False):
       if tested_revisions[-1] == 200:
         return (0, 0.1, '')
       return (127, 0.1, '/out/chrome: error while loading shared libraries: '
