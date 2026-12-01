@@ -19,7 +19,10 @@ from unittest import mock
 
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import tasks
+from clusterfuzz._internal.bot.tasks import commands
+from clusterfuzz._internal.bot.tasks import task_types
 from clusterfuzz._internal.bot.tasks.utasks import fuzz_task
+from clusterfuzz._internal.bot.tasks.utasks import minimize_task
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.system import environment
 from clusterfuzz._internal.tests.test_libs import helpers
@@ -31,8 +34,8 @@ from local.butler.scripts import preprocess
 class GetTaskRequisitesTest(unittest.TestCase):
   """Tests retrieving what each kind of task needs to be preprocessed."""
 
-  def test_fuzz_returns_job_and_fuzzer(self):
-    """Fuzz returns the given job and the fuzzer named by its argument."""
+  def test_fuzz_returns_job(self):
+    """Fuzz validates the fuzzer exists and returns the given job."""
     data_types.Job(name='linux_asan_d8').put()
     data_types.Fuzzer(name='js_fuzzer').put()
 
@@ -40,7 +43,7 @@ class GetTaskRequisitesTest(unittest.TestCase):
                                                 'linux_asan_d8')
 
     self.assertEqual('linux_asan_d8', requisites.job.name)
-    self.assertEqual('js_fuzzer', requisites.fuzzer.name)
+    self.assertIsNone(requisites.testcase)
 
   def test_fuzz_with_unknown_fuzzer_raises(self):
     """Fuzz is rejected when no fuzzer has the name given as argument."""
@@ -49,7 +52,7 @@ class GetTaskRequisitesTest(unittest.TestCase):
     with self.assertRaises(preprocess.PreprocessError):
       preprocess.get_task_requisites('fuzz', 'js_fuzzer', 'linux_asan_d8')
 
-  def test_corpus_pruning_returns_fuzz_target(self):
+  def test_corpus_pruning_returns_job(self):
     """Corpus pruning looks its argument up as a fuzz target, not a fuzzer."""
     data_types.Job(name='libfuzzer_asan_v8').put()
     data_types.FuzzTarget(
@@ -58,8 +61,16 @@ class GetTaskRequisitesTest(unittest.TestCase):
     requisites = preprocess.get_task_requisites(
         'corpus_pruning', 'libFuzzer_v8_json_fuzzer', 'libfuzzer_asan_v8')
 
-    self.assertEqual('json_fuzzer', requisites.fuzz_target.binary)
-    self.assertIsNone(requisites.fuzzer)
+    self.assertEqual('libfuzzer_asan_v8', requisites.job.name)
+    self.assertIsNone(requisites.testcase)
+
+  def test_corpus_pruning_with_unknown_fuzz_target_raises(self):
+    """Corpus pruning is rejected when no fuzz target matches the argument."""
+    data_types.Job(name='libfuzzer_asan_v8').put()
+
+    with self.assertRaises(preprocess.PreprocessError):
+      preprocess.get_task_requisites(
+          'corpus_pruning', 'libFuzzer_v8_json_fuzzer', 'libfuzzer_asan_v8')
 
   def test_fuzzer_based_task_without_job_raises(self):
     """A task with no testcase to take the job from is rejected without one."""
@@ -87,8 +98,8 @@ class GetTaskRequisitesTest(unittest.TestCase):
     self.assertEqual('linux_asan_d8', requisites.job.name)
     self.assertEqual(testcase.key, requisites.testcase.key)
 
-  def test_testcase_task_uses_given_job(self):
-    """A testcase task given a job runs with it, not with its testcase's job."""
+  def test_variant_allows_job_override(self):
+    """Variant given a job runs with it, not with its testcase's job."""
     data_types.Job(name='linux_asan_d8').put()
     data_types.Job(name='linux_msan_d8').put()
     testcase = data_types.Testcase(job_type='linux_asan_d8')
@@ -99,6 +110,33 @@ class GetTaskRequisitesTest(unittest.TestCase):
 
     self.assertEqual('linux_msan_d8', requisites.job.name)
     self.assertEqual(testcase.key, requisites.testcase.key)
+
+  def test_non_variant_testcase_task_with_matching_job_succeeds(self):
+    """A non-variant testcase task accepts --job when it matches the testcase's
+    job."""
+    data_types.Job(name='linux_asan_d8').put()
+    testcase = data_types.Testcase(job_type='linux_asan_d8')
+    testcase.put()
+
+    requisites = preprocess.get_task_requisites('progression',
+                                                str(testcase.key.id()),
+                                                'linux_asan_d8')
+
+    self.assertEqual('linux_asan_d8', requisites.job.name)
+    self.assertEqual(testcase.key, requisites.testcase.key)
+
+  def test_non_variant_testcase_task_with_different_job_raises(self):
+    """A non-variant testcase task rejects a --job that differs from the
+    testcase's job."""
+    data_types.Job(name='linux_asan_d8').put()
+    data_types.Job(name='linux_msan_d8').put()
+    testcase = data_types.Testcase(job_type='linux_asan_d8')
+    testcase.put()
+    data_types.TestcaseUploadMetadata(testcase_id=testcase.key.id()).put()
+
+    with self.assertRaises(preprocess.PreprocessError):
+      preprocess.get_task_requisites('analyze', str(testcase.key.id()),
+                                     'linux_msan_d8')
 
   def test_testcase_task_with_unknown_testcase_raises(self):
     """A testcase task is rejected when no testcase has the id it was given."""
@@ -129,6 +167,30 @@ class GetTaskRequisitesTest(unittest.TestCase):
     with self.assertRaises(preprocess.PreprocessError):
       preprocess.get_task_requisites('analyze', str(testcase.key.id()))
 
+  def test_non_utask_raises(self):
+    """Non-utask commands like blame are rejected instead of looking up a
+    testcase or fuzz target."""
+    data_types.Job(name='linux_asan_d8').put()
+    testcase = data_types.Testcase(job_type='linux_asan_d8')
+    testcase.put()
+
+    with self.assertRaises(preprocess.PreprocessError):
+      preprocess.get_task_requisites('blame', str(testcase.key.id()),
+                                     'linux_asan_d8')
+
+  def test_unknown_task_raises(self):
+    """An unrecognized task name is rejected."""
+    with self.assertRaises(preprocess.PreprocessError):
+      preprocess.get_task_requisites('not_a_task', 'arg', 'linux_asan_d8')
+
+  def test_preprocess_tasks_match_base_utasks_in_command_map(self):
+    """Supported preprocess tasks stay in sync with BaseUTask entries in
+    commands.COMMAND_MAP."""
+    expected = sorted(name for name, task in commands.COMMAND_MAP.items()
+                      if isinstance(task, task_types.BaseUTask))
+
+    self.assertEqual(expected, preprocess.get_preprocess_tasks())
+
 
 @test_utils.with_cloud_emulators('datastore')
 class PreprocessTaskTest(unittest.TestCase):
@@ -142,9 +204,7 @@ class PreprocessTaskTest(unittest.TestCase):
     TASK_PAYLOAD afterwards."""
     job = data_types.Job(name='linux_asan_d8', environment_string='JOB_VAR = 1')
     job.put()
-    fuzzer = data_types.Fuzzer(name='js_fuzzer')
-    fuzzer.put()
-    requisites = preprocess.TaskRequisites(job=job, fuzzer=fuzzer)
+    requisites = preprocess.TaskRequisites(job=job)
     seen_env = {}
 
     def fake_tworker_preprocess(utask_module, task_argument, job_type,
@@ -184,6 +244,50 @@ class PreprocessTaskTest(unittest.TestCase):
     self.assertIsNotNone(seen_env['fail_wait'])
     self.assertEqual('linux_asan_d8', seen_env['job_name'])
     self.assertEqual('1', seen_env['uworker_env']['JOB_VAR'])
+    self.assertIsNone(environment.get_value('TASK_PAYLOAD'))
+
+  def test_minimize_with_job_override_passes_effective_job_to_preprocess(self):
+    """When a minimize job defines MINIMIZE_JOB_OVERRIDE, forwards the override
+    job and its env to tworker_preprocess while keeping the scheduled job in
+    TASK_PAYLOAD."""
+    job = data_types.Job(
+        name='linux_asan_d8',
+        environment_string='MINIMIZE_JOB_OVERRIDE = linux_asan_d8_min')
+    job.put()
+    data_types.Job(
+        name='linux_asan_d8_min', environment_string='MIN_VAR = 2').put()
+    testcase = data_types.Testcase(
+        job_type='linux_asan_d8', fuzzer_name='js_fuzzer')
+    testcase.put()
+    testcase_id = str(testcase.key.id())
+    requisites = preprocess.TaskRequisites(job=job, testcase=testcase)
+    seen = {}
+
+    def fake_tworker_preprocess(utask_module, task_argument, job_type,
+                                uworker_env):
+      seen['module'] = utask_module
+      seen['task_argument'] = task_argument
+      seen['job_type'] = job_type
+      seen['uworker_env'] = uworker_env
+      seen['task_payload'] = environment.get_value('TASK_PAYLOAD')
+      seen['job_name'] = environment.get_value('JOB_NAME')
+      return ('https://input', 'https://output')
+
+    with mock.patch(
+        'clusterfuzz._internal.bot.tasks.utasks.tworker_preprocess',
+        side_effect=fake_tworker_preprocess):
+      result = preprocess.preprocess_task('minimize', testcase_id, job.name,
+                                          requisites)
+
+    self.assertEqual(('https://input', 'https://output'), result)
+    self.assertIs(minimize_task, seen['module'])
+    self.assertEqual(testcase_id, seen['task_argument'])
+    self.assertEqual('linux_asan_d8_min', seen['job_type'])
+    self.assertEqual('minimize %s linux_asan_d8 None' % testcase_id,
+                     seen['task_payload'])
+    self.assertEqual('linux_asan_d8_min', seen['job_name'])
+    self.assertEqual('2', seen['uworker_env']['MIN_VAR'])
+    self.assertEqual('linux_asan_d8', seen['uworker_env']['ORIGINAL_JOB_NAME'])
     self.assertIsNone(environment.get_value('TASK_PAYLOAD'))
 
 
@@ -273,6 +377,7 @@ class ExecuteTest(unittest.TestCase):
   def setUp(self):
     helpers.patch_environ(self)
     helpers.patch(self, [
+        'clusterfuzz._internal.bot.fuzzers.init.run',
         'clusterfuzz._internal.metrics.logs.configure',
         'local.butler.scripts.preprocess.preprocess_task',
     ])
@@ -290,11 +395,14 @@ class ExecuteTest(unittest.TestCase):
 
     preprocess.execute(args)
 
+    self.mock.run.assert_not_called()
     self.mock.preprocess_task.assert_not_called()
 
   def test_non_dry_run_executes_preprocess_task(self):
-    """Runs preprocess_task when --non-dry-run is passed."""
-    data_types.Job(name='linux_asan_d8').put()
+    """Initializes fuzzing engines and forwards parsed args and requisites to
+    preprocess_task when --non-dry-run is passed."""
+    job = data_types.Job(name='linux_asan_d8')
+    job.put()
     data_types.Fuzzer(name='js_fuzzer').put()
     self.mock.preprocess_task.return_value = ('https://in', 'https://out')
     args = argparse.Namespace(
@@ -305,4 +413,31 @@ class ExecuteTest(unittest.TestCase):
 
     preprocess.execute(args)
 
-    self.mock.preprocess_task.assert_called_once()
+    self.mock.run.assert_called_once()
+    self.mock.preprocess_task.assert_called_once_with(
+        'fuzz',
+        'js_fuzzer',
+        'linux_asan_d8',
+        preprocess.TaskRequisites(job=job))
+
+  def test_non_dry_run_raises_when_preprocess_returns_none(self):
+    """Raises PreprocessError when preprocess_task returns None."""
+    job = data_types.Job(name='linux_asan_d8')
+    job.put()
+    data_types.Fuzzer(name='js_fuzzer').put()
+    self.mock.preprocess_task.return_value = None
+    args = argparse.Namespace(
+        non_dry_run=True,
+        script_args=[
+            '--task', 'fuzz', '--fuzzer', 'js_fuzzer', '--job', 'linux_asan_d8'
+        ])
+
+    with self.assertRaises(preprocess.PreprocessError):
+      preprocess.execute(args)
+
+    self.mock.run.assert_called_once()
+    self.mock.preprocess_task.assert_called_once_with(
+        'fuzz',
+        'js_fuzzer',
+        'linux_asan_d8',
+        preprocess.TaskRequisites(job=job))

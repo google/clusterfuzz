@@ -14,8 +14,8 @@
 """preprocess.py runs the preprocess step of a utask locally, as a tworker
 would, and prints the signed URL of the input its uworker_main needs.
 
-Requires the given idenity to have the `roles/secretmanager.secretAccessor`
-role in the target ClusterFuzz instance.
+Requires the identity running this script to have the
+`roles/secretmanager.secretAccessor` role in the target ClusterFuzz instance.
 
 Usage:
   butler.py run preprocess -c <config_dir> --non-dry-run --script_args \
@@ -28,12 +28,12 @@ Usage:
 
 import argparse
 import dataclasses
+import enum
 import uuid
 
 from clusterfuzz._internal.base import tasks
-from clusterfuzz._internal.base.tasks import task_utils
+from clusterfuzz._internal.bot.fuzzers import init as fuzzers_init
 from clusterfuzz._internal.bot.tasks import commands
-from clusterfuzz._internal.bot.tasks import task_types
 from clusterfuzz._internal.bot.tasks import utasks
 from clusterfuzz._internal.common import testcase_utils
 from clusterfuzz._internal.datastore import data_handler
@@ -43,41 +43,79 @@ from clusterfuzz._internal.system import environment
 
 
 class PreprocessError(Exception):
-  """A task is missing something it needs to be preprocessed."""
+  """Raised when a task cannot be preprocessed or returns no result."""
 
 
 @dataclasses.dataclass
 class TaskRequisites:
-  """Datastore entities a task is preprocessed with: its job and the entity
-  its argument identifies."""
+  """Datastore entities needed to set up a task's environment."""
   job: data_types.Job
-  fuzzer: data_types.Fuzzer | None = None
-  fuzz_target: data_types.FuzzTarget | None = None
   testcase: data_types.Testcase | None = None
 
 
-def get_preprocess_tasks() -> list[str]:
-  """Returns the names of the tasks that have a preprocess step."""
-  return sorted(name for name, task in commands.COMMAND_MAP.items()
-                if isinstance(task, task_types.BaseUTask))
+class _TaskTarget(enum.Enum):
+  """The kind of target argument a preprocess task operates on."""
+  FUZZER = 'fuzzer'
+  FUZZ_TARGET = 'fuzz_target'
+  TESTCASE = 'testcase_id'
 
 
-_TASK_TARGET_FLAGS = {
-    'fuzzer': '--fuzzer',
-    'fuzz_target': '--fuzz-target',
-    'testcase_id': '--testcase-id',
+_TARGET_FLAGS = {
+    _TaskTarget.FUZZER: '--fuzzer',
+    _TaskTarget.FUZZ_TARGET: '--fuzz-target',
+    _TaskTarget.TESTCASE: '--testcase-id',
 }
+
+_TASK_TARGETS = {
+    'analyze': _TaskTarget.TESTCASE,
+    'corpus_pruning': _TaskTarget.FUZZ_TARGET,
+    'fuzz': _TaskTarget.FUZZER,
+    'minimize': _TaskTarget.TESTCASE,
+    'progression': _TaskTarget.TESTCASE,
+    'regression': _TaskTarget.TESTCASE,
+    'symbolize': _TaskTarget.TESTCASE,
+    'variant': _TaskTarget.TESTCASE,
+}
+
+
+def get_preprocess_tasks() -> list[str]:
+  """Returns the names of the tasks supported by this script."""
+  return sorted(_TASK_TARGETS)
+
+
+def _get_task_target(task_name: str) -> _TaskTarget:
+  """Returns the target kind for a supported preprocess task.
+
+  Args:
+    task_name: The task's command (e.g. fuzz).
+
+  Returns:
+    The _TaskTarget for the given task.
+
+  Raises:
+    PreprocessError: If task_name is not a supported preprocess task.
+  """
+  target = _TASK_TARGETS.get(task_name)
+  if not target:
+    raise PreprocessError('Unsupported task: %s.' % task_name)
+  return target
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
   """Builds the argument parser with task-specific argument groups."""
   preprocess_tasks = get_preprocess_tasks()
-  testcase_tasks = [
-      t for t in preprocess_tasks if task_utils.is_testcase_based_task(t)
-  ]
+  fuzzer_tasks = ', '.join(
+      t for t in preprocess_tasks if _TASK_TARGETS[t] == _TaskTarget.FUZZER)
+  fuzz_target_tasks = ', '.join(t for t in preprocess_tasks
+                                if _TASK_TARGETS[t] == _TaskTarget.FUZZ_TARGET)
+  testcase_tasks = ', '.join(
+      t for t in preprocess_tasks if _TASK_TARGETS[t] == _TaskTarget.TESTCASE)
+  job_required_tasks = ', '.join(
+      t for t in preprocess_tasks if _TASK_TARGETS[t] != _TaskTarget.TESTCASE)
 
   parser = argparse.ArgumentParser(
-      prog='butler.py run preprocess -c <config_dir> --script_args',
+      prog='butler.py run preprocess -c <config_dir> [--non-dry-run] '
+      '--script_args',
       description='Runs the preprocess step of a task locally.')
   parser.add_argument(
       '--task',
@@ -86,24 +124,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
       help='Name of the task to run the preprocess step of.')
   parser.add_argument(
       '--job',
-      help='Job to run the task with. Required for fuzz and corpus_pruning; '
-      'optional for testcase tasks (defaults to the testcase job).')
+      help='Job to run the task with. Required for %s; '
+      'optional for testcase tasks (defaults to the testcase job; '
+      'only variant may override it).' % job_required_tasks)
 
-  fuzz_group = parser.add_argument_group('fuzz task',
+  fuzz_group = parser.add_argument_group('fuzzer tasks (%s)' % fuzzer_tasks,
                                          'Requires --fuzzer and --job.')
   fuzz_group.add_argument('--fuzzer', help='Name of the fuzzer to run.')
 
-  corpus_pruning_group = parser.add_argument_group(
-      'corpus_pruning task', 'Requires --fuzz-target and --job.')
-  corpus_pruning_group.add_argument(
+  fuzz_target_group = parser.add_argument_group(
+      'fuzz-target tasks (%s)' % fuzz_target_tasks,
+      'Requires --fuzz-target and --job.')
+  fuzz_target_group.add_argument(
       '--fuzz-target',
       help='Full name of the fuzz target to prune '
       '(e.g. libFuzzer_v8_json_fuzzer).')
 
   testcase_group = parser.add_argument_group(
-      'testcase tasks (%s)' % ', '.join(testcase_tasks),
-      'Requires --testcase-id. --job is optional and defaults to the '
-      'testcase job.')
+      'testcase tasks (%s)' % testcase_tasks,
+      'Requires --testcase-id. --job defaults to the testcase job and can only '
+      'override it for variant.')
   testcase_group.add_argument(
       '--testcase-id', help='ID of the testcase to preprocess.')
 
@@ -115,29 +155,22 @@ def _parse_args(script_args: list[str] | None) -> argparse.Namespace:
   parser = _build_arg_parser()
   parsed = parser.parse_args(script_args or [])
 
-  if parsed.task == 'fuzz':
-    task_target = 'fuzzer'
-    requires_job = True
-  elif task_utils.is_testcase_based_task(parsed.task):
-    task_target = 'testcase_id'
-    requires_job = False
-  else:
-    task_target = 'fuzz_target'
-    requires_job = True
+  task_target = _get_task_target(parsed.task)
+  requires_job = task_target != _TaskTarget.TESTCASE
 
   unexpected = [
-      flag for attr, flag in _TASK_TARGET_FLAGS.items()
-      if attr != task_target and getattr(parsed, attr) is not None
+      flag for target, flag in _TARGET_FLAGS.items()
+      if target != task_target and getattr(parsed, target.value) is not None
   ]
   if unexpected:
     parser.error(
         'Task %s does not accept %s; use %s.' %
-        (parsed.task, ', '.join(unexpected), _TASK_TARGET_FLAGS[task_target]))
+        (parsed.task, ', '.join(unexpected), _TARGET_FLAGS[task_target]))
 
-  task_argument = getattr(parsed, task_target)
+  task_argument = getattr(parsed, task_target.value)
   if not task_argument:
     parser.error(
-        'Task %s requires %s.' % (parsed.task, _TASK_TARGET_FLAGS[task_target]))
+        'Task %s requires %s.' % (parsed.task, _TARGET_FLAGS[task_target]))
 
   if requires_job and not parsed.job:
     parser.error('Task %s requires --job.' % parsed.task)
@@ -151,9 +184,10 @@ def get_task_requisites(task_name: str,
                         job_name: str | None = None) -> TaskRequisites:
   """Retrieves what a task needs to be preprocessed.
 
-  Every task needs a job. On top of it, fuzz needs a fuzzer, corpus_pruning
-  needs a fuzz target, and any other task needs a testcase, which for analyze
-  must be one a user uploaded.
+  Fuzz requires a job and a fuzzer, corpus_pruning requires a job and a fuzz
+  target, and testcase tasks require a testcase (defaulting to its job if none
+  is given; only variant may override the testcase's job, and analyze also
+  requires user upload metadata).
 
   Args:
     task_name: The task's command (e.g. fuzz).
@@ -162,22 +196,28 @@ def get_task_requisites(task_name: str,
       of the testcase.
 
   Returns:
-    The job and the fuzzer, fuzz target or testcase the argument identifies.
+    The job and, for testcase tasks, the testcase needed to set up the task
+    environment.
 
   Raises:
     errors.InvalidTestcaseError: If the testcase does not exist.
     PreprocessError: If anything else the task needs is missing.
   """
-  fuzzer = fuzz_target = testcase = None
-  if task_utils.is_testcase_based_task(task_name):
+  target = _get_task_target(task_name)
+  testcase = None
+  if target == _TaskTarget.TESTCASE:
     testcase = data_handler.get_testcase_by_id(task_argument)
+    if (job_name and job_name != testcase.job_type and task_name != 'variant'):
+      raise PreprocessError('Task %s cannot override testcase job %s with %s '
+                            '(only variant supports --job overrides).' %
+                            (task_name, testcase.job_type, job_name))
     job_name = job_name or testcase.job_type
-  elif task_name == 'fuzz':
+  elif target == _TaskTarget.FUZZER:
     fuzzer = data_types.Fuzzer.query(
         data_types.Fuzzer.name == task_argument).get()
     if not fuzzer:
       raise PreprocessError('Fuzzer %s not found.' % task_argument)
-  else:
+  elif target == _TaskTarget.FUZZ_TARGET:
     fuzz_target = data_handler.get_fuzz_target(task_argument)
     if not fuzz_target:
       raise PreprocessError('Fuzz target %s not found.' % task_argument)
@@ -195,8 +235,7 @@ def get_task_requisites(task_name: str,
         'Testcase %s was not uploaded by a user, analyze would delete it.' %
         task_argument)
 
-  return TaskRequisites(
-      job=job, fuzzer=fuzzer, fuzz_target=fuzz_target, testcase=testcase)
+  return TaskRequisites(job=job, testcase=testcase)
 
 
 def _set_up_task_environment(task_name: str, task_argument: str,
@@ -256,16 +295,17 @@ def execute(args):
   requisites = get_task_requisites(task_name, task_argument, script_args.job)
   if not args.non_dry_run:
     print('Dry-run mode: would preprocess %s for argument: %s, job: %s. '
-          'Re-run with --non-dry-run to execute.' % (task_name, task_argument,
-                                                     requisites.job.name))
+          'Re-run with --non-dry-run before --script_args to execute.' %
+          (task_name, task_argument, requisites.job.name))
     return
 
+  fuzzers_init.run()
   result = preprocess_task(task_name, task_argument, requisites.job.name,
                            requisites)
 
-  if result:
-    download_url, _ = result
-    print('\nPreprocess successful!')
-    print('Input Download URL: %s' % download_url)
-  else:
-    print('\nPreprocess failed or returned no result.')
+  if not result:
+    raise PreprocessError('Preprocess failed or returned no result.')
+
+  download_url, _ = result
+  print('\nPreprocess successful!')
+  print('Input Download URL: %s' % download_url)
