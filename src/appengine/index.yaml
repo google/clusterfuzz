@@ -20,6 +20,11 @@ indexes:
   - name: testcase_id
   - name: tool_name
 
+- kind: Blacklist
+  properties:
+  - name: project_name
+  - name: tool_name
+
 - kind: BuildMetadata
   properties:
   - name: bad_build

@@ -264,9 +264,13 @@ def preprocess_setup_testcase(testcase,
   else:
     setup_input = uworker_msg_pb2.SetupInput()  # pylint: disable=no-member
   setup_input.testcase_download_url = get_signed_testcase_download_url(testcase)
-  if environment.get_value('LSAN'):
+  if (environment.get_value('LSAN') and
+      uworker_env.get('TASK_NAME') != 'analyze'):
+    project_name = (
+        testcase.project_name or
+        data_handler.get_project_name(uworker_env['JOB_NAME']))
     setup_input.global_blacklisted_functions.extend(
-        leak_blacklist.get_global_blacklisted_functions())
+        leak_blacklist.get_global_blacklisted_functions(project_name))
   if testcase.uploader_email:
     _set_timeout_value_from_user_upload(testcase_id, uworker_env)
 
@@ -329,11 +333,13 @@ def setup_testcase(testcase: data_types.Testcase, job_type: str,
     from clusterfuzz._internal.bot.untrusted_runner import file_host
     file_host.push_testcases_to_worker()
 
-  # Copy global blacklist into local blacklist.
+  # Copy global blacklist into local blacklist, or clear stale entries.
   if setup_input.global_blacklisted_functions:
     # Get local blacklist without this testcase's entry.
     leak_blacklist.copy_global_to_local_blacklist(
         setup_input.global_blacklisted_functions, excluded_testcase=testcase)
+  elif environment.get_value('LSAN'):
+    leak_blacklist.create_empty_local_blacklist()
 
   prepare_environment_for_testcase(testcase)
 

@@ -638,3 +638,56 @@ class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
     self.assertNotIn('ASAN_OPTIONS', os.environ)
     self.mock.error.assert_not_called()
     self.mock.reset_current_memory_tool_options.assert_not_called()
+
+
+@test_utils.with_cloud_emulators('datastore')
+class SetupLeakBlacklistTest(unittest.TestCase):
+  """Tests project-scoped LSan blacklist handling in setup."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.setup.get_signed_testcase_download_url',
+        'clusterfuzz._internal.bot.tasks.setup.prepare_environment_for_testcase',
+        'clusterfuzz._internal.bot.tasks.setup.set_default_app_args',
+        'clusterfuzz._internal.bot.tasks.setup.unpack_testcase',
+        'clusterfuzz._internal.fuzzing.leak_blacklist.copy_global_to_local_blacklist',
+        'clusterfuzz._internal.fuzzing.leak_blacklist.create_empty_local_blacklist',
+        'clusterfuzz._internal.fuzzing.leak_blacklist.get_global_blacklisted_functions',
+        'clusterfuzz._internal.system.shell.clear_testcase_directories',
+    ])
+    self.mock.get_signed_testcase_download_url.return_value = 'https://signed'
+    self.mock.unpack_testcase.return_value = (['input'], '/tmp/input')
+    self.mock.get_global_blacklisted_functions.return_value = ['proj_a_leak']
+    os.environ['LSAN'] = 'True'
+
+    self.testcase = test_utils.create_generic_testcase()
+    self.testcase.project_name = 'project-a'
+    self.testcase.fuzzer_name = ''
+    self.testcase.put()
+
+  def test_preprocess_scopes_blacklist_by_project(self):
+    """Test preprocess fetches blacklisted functions scoped to project_name."""
+    uworker_env = {'JOB_NAME': 'libfuzzer_asan_a', 'TASK_NAME': 'minimize'}
+    setup_input = setup.preprocess_setup_testcase(
+        self.testcase, uworker_env, with_deps=False)
+    self.mock.get_global_blacklisted_functions.assert_called_once_with(
+        'project-a')
+    self.assertEqual(
+        list(setup_input.global_blacklisted_functions), ['proj_a_leak'])
+
+  def test_preprocess_skips_blacklist_for_analyze_task(self):
+    """Test analyze tasks do not receive project leak blacklists."""
+    uworker_env = {'JOB_NAME': 'libfuzzer_asan_a', 'TASK_NAME': 'analyze'}
+    setup_input = setup.preprocess_setup_testcase(
+        self.testcase, uworker_env, with_deps=False)
+    self.mock.get_global_blacklisted_functions.assert_not_called()
+    self.assertEqual(list(setup_input.global_blacklisted_functions), [])
+
+  def test_setup_testcase_clears_local_blacklist_when_empty(self):
+    """Test empty global blacklist clears stale local lsan_suppressions.txt."""
+    setup_input = uworker_msg_pb2.SetupInput(
+        testcase_download_url='https://signed')
+    setup.setup_testcase(self.testcase, 'libfuzzer_asan_a', setup_input)
+    self.mock.copy_global_to_local_blacklist.assert_not_called()
+    self.mock.create_empty_local_blacklist.assert_called_once_with()

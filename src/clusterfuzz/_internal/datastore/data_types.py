@@ -261,6 +261,9 @@ class Blacklist(Model):
   # Testcase ID.
   testcase_id = ndb.IntegerProperty()
 
+  # Project name.
+  project_name = ndb.StringProperty()
+
 
 class Fuzzer(Model):
   """Represents a fuzzer."""

@@ -2159,12 +2159,14 @@ class FuzzingSession:
     """Run the fuzzing session."""
     start_time = time.time()
     with self.steps_time_tracker.track('fuzzer_setup') as step:
-      # Update LSAN local blacklist with global blacklist.
+      # Update LSAN local blacklist with global blacklist, or clear stale ones.
       global_blacklisted_functions = (
           self.uworker_input.fuzz_task_input.global_blacklisted_functions)
       if global_blacklisted_functions:
         leak_blacklist.copy_global_to_local_blacklist(
             global_blacklisted_functions)
+      elif environment.get_value('LSAN'):
+        leak_blacklist.create_empty_local_blacklist()
 
       # Ensure that that the fuzzer still exists.
       logs.info('Setting up fuzzer and data bundles.')
@@ -2534,8 +2536,9 @@ def _utask_preprocess(fuzzer_name, job_type, uworker_env):
 
   if environment.get_value('LSAN'):
     # Copy global blacklist into local suppressions file if LSan is enabled.
+    project_name = data_handler.get_project_name(job_type)
     fuzz_task_input.global_blacklisted_functions.extend(
-        leak_blacklist.get_global_blacklisted_functions())
+        leak_blacklist.get_global_blacklisted_functions(project_name))
 
   return uworker_msg_pb2.Input(  # pylint: disable=no-member
       fuzz_task_input=fuzz_task_input,

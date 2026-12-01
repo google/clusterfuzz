@@ -632,8 +632,8 @@ def _utask_postprocess(output):
     testcase.timestamp = utils.utcnow()
 
     # Add new leaks to global blacklist to avoid detecting duplicates.
-    # Only add if testcase has a direct leak crash and if it's reproducible.
-    is_lsan_enabled = output.uworker_input.uworker_env.get('LSAN')
+    # Only add if testcase is a trusted, reproducible direct leak.
+    is_lsan_enabled = environment.get_value('LSAN')
     if is_lsan_enabled:
       leak_blacklist.add_crash_to_global_blacklist_if_needed(testcase)
 
