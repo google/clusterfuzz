@@ -281,7 +281,7 @@ def run_process(cmdline,
       process_pid = android.util.get_latest_pid_for_package(app_package)
       exit_info = android.util.get_exit_info_for_pid(app_package, process_pid)
 
-    if exit_info and android.util.activity_crashed(exit_info):
+    if android.util.activity_crashed(exit_info):
       logs.warning(f'Activity Crashed with: {exit_info}')
       return_code = exit_info.reason
 
