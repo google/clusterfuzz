@@ -16,6 +16,7 @@
 
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.build_management import build_manager
+from clusterfuzz._internal.build_management import overrides
 from clusterfuzz._internal.build_management import revisions
 from clusterfuzz._internal.chrome import build_info
 from clusterfuzz._internal.common import testcase_utils
@@ -70,11 +71,21 @@ class Impacts:
             self.head == other.head)
 
 
-def get_chromium_component_start_and_end_revision(start_revision,
-                                                  end_revision,
-                                                  job_type,
-                                                  platform_id=None):
-  """Get revisions from chromium component."""
+def get_chromium_component_start_and_end_revision(
+    start_revision: int,
+    end_revision: int,
+    job_type: str,
+    platform_id: str | None = None) -> tuple[int, int]:
+  """Get revisions from chromium component.
+
+  Args:
+    start_revision: Starting revision of the regression range.
+    end_revision: Ending revision of the regression range.
+    job_type: Job type name used to resolve revision metadata URLs.
+    platform_id: Optional device-specific platform ID from
+      `Testcase.platform_id` (e.g. `'android:pixel'`), used to look up
+      `config.json` revision path overrides.
+  """
   component_rev_list = revisions.get_component_range_list(
       start_revision, end_revision, job_type, platform_id=platform_id)
 
@@ -86,27 +97,51 @@ def get_chromium_component_start_and_end_revision(start_revision,
   return start_revision, end_revision
 
 
-def get_start_and_end_revision(regression_range,
-                               job_type,
-                               platform=None,
-                               platform_id=None):
-  """Get start and end revision."""
+def get_start_and_end_revision(
+    regression_range: str | None,
+    job_type: str,
+    platform: str | None = None,
+    platform_id: str | None = None) -> tuple[int, int]:
+  """Get start and end revision.
+
+  Args:
+    regression_range: Regression range string in `'start:end'` format.
+    job_type: Job type name used to resolve component revisions.
+    platform: Optional coarse job platform from `Job.platform` (e.g.
+      `'ANDROID_EMULATOR'`, `'LINUX:WITH_GPU'`). When omitted or empty after
+      stripping any `:subqueue` suffix, Android component lookup is skipped.
+    platform_id: Optional device-specific platform ID from
+      `Testcase.platform_id` (e.g. `'android:pixel'`), forwarded for
+      `config.json` revision path overrides.
+  """
   start_revision, end_revision = revisions.get_start_and_end_revision(
       regression_range)
 
   # FIXME: Hack to use chromium revision for android builds.
-  if environment.is_android(platform.upper() if platform else None):
+  base_platform = environment.base_platform(
+      platform).strip() if platform else ''
+  if base_platform and environment.is_android(base_platform):
     return get_chromium_component_start_and_end_revision(
         start_revision, end_revision, job_type, platform_id=platform_id)
 
   return start_revision, end_revision
 
 
-def is_valid_regression_range(regression_range,
-                              job_type,
-                              platform=None,
-                              platform_id=None):
-  """Return whether we have a valid regression range."""
+def is_valid_regression_range(regression_range: str | None,
+                              job_type: str,
+                              platform: str | None = None,
+                              platform_id: str | None = None) -> bool:
+  """Return whether we have a valid regression range.
+
+  Args:
+    regression_range: Regression range string in `'start:end'` format.
+    job_type: Job type name used to resolve component revisions.
+    platform: Optional coarse job platform from `Job.platform` (e.g.
+      `'ANDROID_EMULATOR'`, `'LINUX:WITH_GPU'`).
+    platform_id: Optional device-specific platform ID from
+      `Testcase.platform_id` (e.g. `'android:pixel'`), forwarded for
+      `config.json` revision path overrides.
+  """
   start, end = get_start_and_end_revision(
       regression_range, job_type, platform=platform, platform_id=platform_id)
   return start != 0 or end != 0
@@ -131,12 +166,24 @@ def get_component_information_by_name(chromium_revision,
   return None
 
 
-def get_component_impacts_from_url(component_name,
-                                   regression_range,
-                                   job_type,
-                                   platform=None,
-                                   platform_id=None):
-  """Gets component impact string using the build information url."""
+def get_component_impacts_from_url(component_name: str,
+                                   regression_range: str | None,
+                                   job_type: str,
+                                   platform: str | None = None,
+                                   platform_id: str | None = None) -> Impacts:
+  """Gets component impact string using the build information url.
+
+  Args:
+    component_name: Chromium component display name (e.g. `'v8'`).
+    regression_range: Regression range string in `'start:end'` format.
+    job_type: Job type name used to resolve component revisions.
+    platform: Optional coarse job platform from `Job.platform` (e.g.
+      `'ANDROID_EMULATOR'`, `'LINUX:WITH_GPU'`), used for Android component
+      checks and ChromiumDash release lookups.
+    platform_id: Optional device-specific platform ID from
+      `Testcase.platform_id` (e.g. `'android:pixel'`), forwarded for
+      `config.json` revision path overrides.
+  """
   logs.info('Getting component impacts from URL. Component name %s, '
             'regression range %s, job type %s, platform %s.' %
             (component_name, regression_range, str(job_type), str(platform)))
@@ -187,11 +234,22 @@ def get_component_impacts_from_url(component_name,
                  found_impacts['extended_stable'], found_impacts['canary'])
 
 
-def get_impacts_from_url(regression_range,
-                         job_type,
-                         platform=None,
-                         platform_id=None):
-  """Gets impact string using the build information url."""
+def get_impacts_from_url(regression_range: str | None,
+                         job_type: str,
+                         platform: str | None = None,
+                         platform_id: str | None = None) -> Impacts:
+  """Gets impact string using the build information url.
+
+  Args:
+    regression_range: Regression range string in `'start:end'` format.
+    job_type: Job type name used to resolve component name and revisions.
+    platform: Optional coarse job platform from `Job.platform` (e.g.
+      `'ANDROID_EMULATOR'`, `'LINUX:WITH_GPU'`), used for Android component
+      checks and ChromiumDash release lookups.
+    platform_id: Optional device-specific platform ID from
+      `Testcase.platform_id` (e.g. `'android:pixel'`), forwarded for
+      `config.json` revision path overrides.
+  """
   logs.info('Get component impacts from URL: range %s, '
             'job type %s.' % (regression_range, str(job_type)))
   component_name = data_handler.get_component_name(job_type)
@@ -331,6 +389,11 @@ def _execute_task(testcase_id, job_type):
     data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
                                          f'Job {testcase.job_type} not found')
     return
+  if not job.platform or not environment.base_platform(job.platform).strip():
+    data_handler.update_testcase_comment(
+        testcase, data_types.TaskState.ERROR,
+        f'Job {testcase.job_type} has no platform set')
+    return
 
   # Formerly ClusterFuzz had buckets containing builds for stable,
   # beta and dev builds, and attempted reproduction on them. That had
@@ -339,23 +402,31 @@ def _execute_task(testcase_id, job_type):
   # never noticed a difference from a bisection-based approach to determining
   # impacted builds, and those production build buckets disappered, so we have
   # switched to a purely bisection-based approach.
-  if not is_valid_regression_range(
-      testcase.regression,
-      testcase.job_type,
-      platform=job.platform,
-      platform_id=testcase.platform_id):
-    data_handler.update_testcase_comment(
-        testcase, data_types.TaskState.FINISHED,
-        'Cannot run without regression range, will re-run once regression '
-        'task finishes')
-    return
+  try:
+    if not is_valid_regression_range(
+        testcase.regression,
+        testcase.job_type,
+        platform=job.platform,
+        platform_id=testcase.platform_id):
+      data_handler.update_testcase_comment(
+          testcase, data_types.TaskState.FINISHED,
+          'Cannot run without regression range, will re-run once regression '
+          'task finishes')
+      return
 
-  logs.info('Calculating impact from URL.')
-  impacts = get_impacts_from_url(
-      testcase.regression,
-      testcase.job_type,
-      platform=job.platform,
-      platform_id=testcase.platform_id)
+    logs.info('Calculating impact from URL.')
+    impacts = get_impacts_from_url(
+        testcase.regression,
+        testcase.job_type,
+        platform=job.platform,
+        platform_id=testcase.platform_id)
+  # Jobs with config.json overrides raise BuildOverrideError when the config is
+  # missing or lacks testcase.platform_id. Returning with TaskState.ERROR ACKs
+  # instead of looping; transient GCS errors still raise GoogleCloudError.
+  except overrides.BuildOverrideError as e:
+    data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
+                                         str(e))
+    return
   testcase = data_handler.get_testcase_by_id(testcase_id)
   set_testcase_with_impacts(testcase, impacts)
   testcase_utils.emit_testcase_triage_duration_metric(

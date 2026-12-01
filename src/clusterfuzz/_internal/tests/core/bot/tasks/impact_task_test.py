@@ -16,7 +16,9 @@ import unittest
 from unittest import mock
 
 from clusterfuzz._internal.bot.tasks import impact_task
+from clusterfuzz._internal.build_management import overrides
 from clusterfuzz._internal.datastore import data_types
+from clusterfuzz._internal.system import environment
 from clusterfuzz._internal.tests.core.bot.tasks.component_revision_patching_test import \
     ComponentRevisionPatchingTest
 from clusterfuzz._internal.tests.test_libs import helpers
@@ -28,6 +30,7 @@ class ExecuteTaskTest(unittest.TestCase):
   """Test execute_task."""
 
   def setUp(self):
+    helpers.patch_environ(self)
     helpers.patch(self, [
         'clusterfuzz._internal.base.utils.is_chromium',
         'clusterfuzz._internal.bot.tasks.impact_task.get_impacts_from_url',
@@ -139,6 +142,38 @@ class ExecuteTaskTest(unittest.TestCase):
     self.assertIn('errored out: Job job2 not found.', self.testcase.comments)
     self.mock.get_impacts_from_url.assert_not_called()
 
+  def test_bail_out_empty_job_platform(self):
+    """Test bailing out when the testcase's job has no platform set."""
+    for platform in ('', ':subqueue'):
+      self.job.platform = platform
+      self.job.put()
+      self.testcase.comments = ''
+      self.testcase.put()
+      impact_task.execute_task(self.testcase.key.id(), 'job')
+      self.expect_unchanged()
+      self.assertFalse(self.testcase.is_impact_set_flag)
+      self.assertIn('errored out: Job job2 has no platform set.',
+                    self.testcase.comments)
+    self.mock.get_impacts_from_url.assert_not_called()
+
+  def test_bail_out_build_override_error(self):
+    """Test bailing out cleanly when config.json override lookup fails."""
+    environment.set_value('OS_OVERRIDE', 'LINUX')
+    self.job.platform = 'ANDROID'
+    self.job.put()
+    self.testcase.platform_id = 'linux'
+    self.testcase.put()
+    with mock.patch(
+        'clusterfuzz._internal.build_management.revisions.get_component_range_list',
+        side_effect=overrides.BuildOverrideError(
+            'Could not find override path from config')):
+      impact_task.execute_task(self.testcase.key.id(), 'job')
+    self.expect_unchanged()
+    self.assertFalse(self.testcase.is_impact_set_flag)
+    self.assertIn('errored out: Could not find override path from config.',
+                  self.testcase.comments)
+    self.mock.get_impacts_from_url.assert_not_called()
+
   def test_non_prod_build(self):
     """Test getting impact for non-prod build."""
     impact_task.execute_task(self.testcase.key.id(), 'job')
@@ -153,6 +188,7 @@ class ExecuteTaskTest(unittest.TestCase):
 
   def test_uses_job_platform_not_host_platform(self):
     """Test impact passes the job's platform and testcase platform_id."""
+    environment.set_value('OS_OVERRIDE', 'LINUX')
     self.job.platform = 'ANDROID_EMULATOR'
     self.job.put()
     self.testcase.platform_id = 'android_emulator'
@@ -172,6 +208,23 @@ class ExecuteTaskTest(unittest.TestCase):
         self.testcase.job_type,
         platform='ANDROID_EMULATOR',
         platform_id='android_emulator')
+
+  def test_uses_linux_job_platform_on_android_host(self):
+    """Test a LINUX job on an ANDROID host skips Android component lookup."""
+    environment.set_value('OS_OVERRIDE', 'ANDROID')
+    self.job.platform = 'LINUX'
+    self.job.put()
+    with mock.patch(
+        'clusterfuzz._internal.build_management.revisions.get_component_range_list'
+    ) as mock_component_range:
+      impact_task.execute_task(self.testcase.key.id(), 'job')
+    self.expect_changed()
+    mock_component_range.assert_not_called()
+    self.mock.get_impacts_from_url.assert_called_once_with(
+        self.testcase.regression,
+        self.testcase.job_type,
+        platform='LINUX',
+        platform_id=None)
 
 
 class GetImpactsFromUrlTest(ComponentRevisionPatchingTest):
@@ -704,8 +757,27 @@ class GetStartAndEndRevisionTest(unittest.TestCase):
 
     self.assertEqual(9, start)
     self.assertEqual(90, end)
-    self.mock.is_android.assert_called_once_with('ANDROID_EMULATOR')
+    self.mock.is_android.assert_called_once_with('android_emulator')
     self.mock.get_start_and_end_revision.assert_has_calls(
         [mock.call('123:456'), mock.call('somelink')])
     self.mock.get_component_range_list.assert_has_calls(
         [mock.call(1, 100, 'android_job', platform_id='android_emulator')])
+
+  def test_strips_subqueue_and_skips_empty_base_platform(self):
+    """Test :subqueue suffixes are stripped and empty base platforms skip."""
+    self.mock.is_android.return_value = False
+    self.mock.get_start_and_end_revision.return_value = (1, 100)
+
+    start, end = impact_task.get_start_and_end_revision(
+        '123:456', 'linux_job', platform='LINUX:ANDROID')
+    self.assertEqual((1, 100), (start, end))
+    self.mock.is_android.assert_called_once_with('LINUX')
+    self.mock.get_component_range_list.assert_not_called()
+
+    self.mock.is_android.reset_mock()
+    for empty_platform in ('', ':ANDROID'):
+      start, end = impact_task.get_start_and_end_revision(
+          '123:456', 'job', platform=empty_platform)
+      self.assertEqual((1, 100), (start, end))
+    self.mock.is_android.assert_not_called()
+    self.mock.get_component_range_list.assert_not_called()
