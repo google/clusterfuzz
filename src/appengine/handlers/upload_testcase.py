@@ -301,7 +301,8 @@ class PrepareUploadHandler(base_handler.Handler):
 class UploadUrlHandlerOAuth(base_handler.Handler):
   """Handler that creates an upload URL (OAuth)."""
 
-  @handler.oauth
+  @handler.post(handler.FORM, handler.JSON)
+  @handler.oauth_required
   @handler.check_user_access(need_privileged_access=False)
   def post(self):
     """Serves the url."""
@@ -773,7 +774,7 @@ class UploadHandlerOAuth(base_handler.Handler, UploadHandlerCommon):
     return blobs.get_blob_info(key)
 
   @handler.post(handler.FORM, handler.JSON)
-  @handler.oauth
+  @handler.oauth_required
   def post(self, *args):
     return self.do_post()
 

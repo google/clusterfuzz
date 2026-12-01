@@ -269,6 +269,14 @@ def get_email_and_access_token(authorization):
         'Parsing the JSON response body failed: %s' % response.text, 500) from e
 
 
+_BROWSER_REQUEST_HEADERS = ('Sec-Fetch-Site', 'Origin', 'Referer')
+
+
+def _has_browser_request_headers():
+  """Return True if the request carries browser-originated headers."""
+  return any(header in request.headers for header in _BROWSER_REQUEST_HEADERS)
+
+
 def oauth(func):
   """Wrap a handler with OAuth authentication by reading the Authorization
     header and getting user email.
@@ -287,6 +295,47 @@ def oauth(func):
           returned_auth_header)
       response.headers[CLUSTERFUZZ_AUTHORIZATION_IDENTITY] = str(email)
       return response
+
+    return func(self, *args, **kwargs)
+
+  return wrapper
+
+
+def oauth_required(func):
+  """Wrap a handler to require non-cookie programmatic authentication.
+
+  Accepts:
+  - An Authorization header (validated via OAuth tokeninfo),
+  - Local development mode, or
+  - Enabled LOAS / verified IAP proxy authentication, provided the request does
+    not carry browser fetch/origin headers or a Firebase session cookie.
+
+  Never falls back to Firebase session-cookie authentication, preventing CSRF
+  on state-changing programmatic endpoints.
+  """
+  oauth_wrapped = oauth(func)
+
+  @functools.wraps(func)
+  def wrapper(self, *args, **kwargs):
+    """Wrapper."""
+    if request.headers.get('Authorization'):
+      return oauth_wrapped(self, *args, **kwargs)
+
+    if environment.is_local_development():
+      return func(self, *args, **kwargs)
+
+    try:
+      proxy_user = auth.get_proxy_user(request)
+    except auth.AuthError as e:
+      raise helpers.UnauthorizedError('Invalid IAP JWT assertion.') from e
+
+    if not proxy_user:
+      raise helpers.UnauthorizedError(
+          'Programmatic authentication (Authorization header) is required.')
+
+    if _has_browser_request_headers() or auth.get_session_cookie():
+      raise helpers.AccessDeniedError(
+          'Browser or cookie-authenticated requests are not allowed.')
 
     return func(self, *args, **kwargs)
 

@@ -154,12 +154,8 @@ def get_email_from_bearer_token(request):
   return claim.get('email')
 
 
-def get_current_user():
-  """Get the current logged in user, or None."""
-  if environment.is_local_development():
-    return User('user@localhost', email_verified=True)
-
-  current_request = request_cache.get_current_request()
+def get_proxy_user(current_request):
+  """Get the user authenticated via enabled LOAS or Cloud IAP proxy headers."""
   if local_config.AuthConfig().get('enable_loas'):
     loas_user = current_request.headers.get('X-AppEngine-LOAS-Peer-Username')
     if loas_user:
@@ -168,6 +164,19 @@ def get_current_user():
   iap_email = get_iap_email(current_request)
   if iap_email:
     return User(iap_email, email_verified=True)
+
+  return None
+
+
+def get_current_user():
+  """Get the current logged in user, or None."""
+  if environment.is_local_development():
+    return User('user@localhost', email_verified=True)
+
+  current_request = request_cache.get_current_request()
+  proxy_user = get_proxy_user(current_request)
+  if proxy_user:
+    return proxy_user
 
   try:
     bearer_token_email = get_email_from_bearer_token(current_request)

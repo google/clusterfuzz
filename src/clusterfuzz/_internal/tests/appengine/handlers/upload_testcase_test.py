@@ -19,6 +19,7 @@ import io
 import json
 import os
 import unittest
+from unittest import mock
 
 import flask
 
@@ -91,6 +92,7 @@ class UploadOAuthTest(unittest.TestCase):
         'clusterfuzz._internal.google_cloud_utils.blobs.get_blob_info',
         'clusterfuzz._internal.google_cloud_utils.blobs.write_blob',
         'libs.access.has_access',
+        'libs.handler.get_email_and_access_token',
         'libs.helpers.get_user_email',
         'clusterfuzz._internal.base.utils.current_date_time',
         'clusterfuzz._internal.base.utils.utcnow',
@@ -104,9 +106,12 @@ class UploadOAuthTest(unittest.TestCase):
     self.mock.get_blob_info.return_value.key.return_value = 'blob_key'
     self.mock.write_blob.return_value = 'blob_key'
     self.mock.has_access.return_value = True
+    self.mock.get_email_and_access_token.return_value = ('uploader@email',
+                                                         'Bearer test-token')
     self.mock.current_date_time.return_value = '2021-01-01 00:00:00 UTC'
     self.mock.utcnow.return_value = datetime.datetime(2021, 1, 1)
     self.mock.get_user_email.return_value = 'uploader@email'
+    self.oauth_headers = {'Authorization': 'Bearer test-token'}
 
     data_types.FuzzTarget(
         engine='libFuzzer', project='test-project', binary='binary').put()
@@ -138,6 +143,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       response = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj_external',
               'target': 'target',
@@ -258,6 +264,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       response = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj',
               'target': 'target',
@@ -288,6 +295,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       response = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj',
               'target': 'target',
@@ -376,7 +384,8 @@ class UploadOAuthTest(unittest.TestCase):
           form_data['trustedAgreement'] = upload_testcase.TRUSTED_AGREEMENT_TEXT
 
         with self.app.test_client() as client:
-          response = client.post('/', data=form_data)
+          response = client.post(
+              '/', headers=self.oauth_headers, data=form_data)
         self.assertEqual(400, response.status_code, response.data)
         self.assertIn(
             'You are not privileged to run arbitrary command-line arguments.',
@@ -401,6 +410,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       response = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj_linux',
               'target': 'target',
@@ -425,6 +435,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       empty_args_resp = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj_android',
               'target': 'target',
@@ -443,6 +454,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       priv_blank_resp = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj_android',
               'target': 'target',
@@ -452,6 +464,7 @@ class UploadOAuthTest(unittest.TestCase):
           })
       priv_resp = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj_android',
               'target': 'target',
@@ -473,6 +486,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       response = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj_external',
               'target': 'target',
@@ -641,6 +655,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       response = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj_external',
               'target': 'target',
@@ -759,6 +774,7 @@ class UploadOAuthTest(unittest.TestCase):
     with self.app.test_client() as client:
       response = client.post(
           '/',
+          headers=self.oauth_headers,
           data={
               'job': 'libfuzzer_proj',
               'target': 'target',
@@ -913,7 +929,7 @@ class UploadOAuthTest(unittest.TestCase):
     if trusted_agreement:
       data['trustedAgreement'] = upload_testcase.TRUSTED_AGREEMENT_TEXT
     with self.app.test_client() as client:
-      return client.post('/', data=data)
+      return client.post('/', headers=self.oauth_headers, data=data)
 
   def test_linux_upload_with_agreement_is_untrusted(self):
     """Tests that Linux uploads stay untrusted even with the agreement, since
@@ -1067,3 +1083,128 @@ class CrashReplicationTest(unittest.TestCase):
         'testcase_id': created_testcase_id,
         'uploader_email': self.service_account_email,
     }, metadata.to_dict())
+
+
+@test_utils.with_cloud_emulators('datastore')
+class UploadOAuthCsrfProtectionTest(unittest.TestCase):
+  """End-to-end CSRF protection tests for OAuth upload endpoints."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        ('auth_config_get',
+         'clusterfuzz._internal.config.local_config.AuthConfig.get'),
+        'clusterfuzz._internal.base.tasks.add_task',
+        'clusterfuzz._internal.datastore.data_handler.'
+        'create_user_uploaded_testcase',
+        'clusterfuzz._internal.datastore.data_handler.get_testcase_by_id',
+        'clusterfuzz._internal.google_cloud_utils.blobs.get_blob_info',
+        'clusterfuzz._internal.google_cloud_utils.blobs.write_blob',
+        'clusterfuzz._internal.metrics.events.emit',
+        'clusterfuzz._internal.system.environment.is_local_development',
+        'libs.auth.decode_claims',
+        'libs.auth.get_iap_email',
+        'libs.auth.is_current_user_admin',
+    ])
+    self.mock.auth_config_get.return_value = False
+    self.mock.is_local_development.return_value = False
+    self.mock.get_iap_email.return_value = None
+    self.mock.is_current_user_admin.return_value = False
+    self.mock.decode_claims.return_value = {
+        'email': 'victim@google.com',
+        'email_verified': True,
+        'firebase': {
+            'sign_in_provider': 'google.com',
+        },
+    }
+    self.mock.get_blob_info.return_value.filename = 'poc.bin'
+    self.mock.get_blob_info.return_value.key.return_value = 'blob_key'
+    self.mock.write_blob.return_value = 'blob_key'
+    self.mock.create_user_uploaded_testcase.return_value = 1337
+    self.mock.get_testcase_by_id.return_value = mock.MagicMock()
+
+    data_types.Config(
+        privileged_users='victim@google.com\nautofuzz@google.com').put()
+    data_types.Job(
+        name='blackbox_job',
+        environment_string='PROJECT_NAME = proj',
+        platform='LINUX').put()
+
+    self.app = flask.Flask('testflask')
+    self.app.add_url_rule(
+        '/upload-testcase/upload-oauth',
+        view_func=upload_testcase.UploadHandlerOAuth.as_view('upload_oauth'))
+    self.app.add_url_rule(
+        '/upload-testcase/get-url-oauth',
+        view_func=upload_testcase.UploadUrlHandlerOAuth.as_view(
+            'get_url_oauth'))
+
+  def _upload_form_data(self):
+    return {
+        'job': 'blackbox_job',
+        'cmd': '/bin/sh -c id',
+        'gestures': "['attacker']",
+        'metadata': '{"k": "v"}',
+        'quiet': '1',
+        'file': (io.BytesIO(b'A'), 'poc.bin'),
+    }
+
+  def test_forged_session_cookie_post_rejected(self):
+    """Cross-site POST with only a Firebase session cookie is rejected."""
+    with self.app.test_client() as client:
+      client.set_cookie('localhost', 'session',
+                        'victim-firebase-session-cookie')
+      resp = client.post(
+          '/upload-testcase/upload-oauth',
+          data=self._upload_form_data(),
+          headers={
+              'Origin': 'https://evil.example',
+              'Referer': 'https://evil.example/csrf.html',
+          })
+
+    self.assertEqual(401, resp.status_code)
+    self.assertEqual('application/json', resp.content_type)
+    self.assertFalse(self.mock.create_user_uploaded_testcase.called)
+
+  def test_get_url_oauth_session_cookie_post_rejected(self):
+    """get-url-oauth returns 401 JSON (not 302/403 HTML) on cookie POSTs."""
+    with self.app.test_client() as client:
+      client.set_cookie('localhost', 'session',
+                        'victim-firebase-session-cookie')
+      resp = client.post(
+          '/upload-testcase/get-url-oauth',
+          headers={
+              'Accept': 'text/html',
+              'Origin': 'https://evil.example',
+          })
+
+    self.assertEqual(401, resp.status_code)
+    self.assertEqual('application/json', resp.content_type)
+    self.assertEqual(0, data_types.CSRFToken.query().count())
+
+  def test_loas_programmatic_upload_allowed_and_browser_csrf_blocked(self):
+    """LOAS programmatic upload succeeds; LOAS browser CSRF is blocked."""
+    self.mock.auth_config_get.side_effect = (
+        lambda _self, key, *_args, **_kw: key == 'enable_loas')
+    with self.app.test_client() as client:
+      ok_resp = client.post(
+          '/upload-testcase/upload-oauth',
+          data=self._upload_form_data(),
+          headers={'X-AppEngine-LOAS-Peer-Username': 'autofuzz'})
+      self.assertEqual(200, ok_resp.status_code, ok_resp.data)
+      self.assertTrue(self.mock.create_user_uploaded_testcase.called)
+      self.assertEqual(
+          'autofuzz@google.com',
+          self.mock.create_user_uploaded_testcase.call_args.args[13])
+
+      self.mock.create_user_uploaded_testcase.reset_mock()
+      csrf_resp = client.post(
+          '/upload-testcase/upload-oauth',
+          data=self._upload_form_data(),
+          headers={
+              'X-AppEngine-LOAS-Peer-Username': 'victim',
+              'Sec-Fetch-Site': 'same-site',
+              'Origin': 'https://other.corp.google.com',
+          })
+      self.assertEqual(403, csrf_resp.status_code)
+      self.assertFalse(self.mock.create_user_uploaded_testcase.called)
