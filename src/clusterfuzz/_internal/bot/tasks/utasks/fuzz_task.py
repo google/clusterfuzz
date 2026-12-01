@@ -1217,10 +1217,13 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       update=True)
 
   if group.context.fuzzer_metadata:
-    for key, value in group.context.fuzzer_metadata.items():
-      testcase.set_metadata(key, value, update_testcase=False)
+    sanitized_metadata = data_handler.sanitize_issue_metadata(
+        group.context.fuzzer_metadata)
+    if sanitized_metadata:
+      for key, value in sanitized_metadata.items():
+        testcase.set_metadata(key, value, update_testcase=False)
 
-    testcase.put()
+      testcase.put()
 
   if crash.fuzzing_strategies:
     testcase.set_metadata(

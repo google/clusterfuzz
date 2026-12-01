@@ -633,6 +633,45 @@ class GetTestcaseTest(unittest.TestCase):
         'lines': [show.Line(1, 'crash_stacktrace', False)]
     }, result['last_tested_crash_stacktrace'])
 
+  def test_build_url_rendering_and_sanitization(self):
+    """Ensure valid build URLs render safely and unsafe schemes are dropped."""
+    self.mock.can_user_access_testcase.return_value = True
+    self.mock.get_issue_url.return_value = 'issue_url'
+    self.mock.get_stacktrace.return_value = 'crash_stacktrace'
+    self.mock.filter_stacktrace.return_value = 'crash_stacktrace'
+    self.mock.generate_csrf_token.return_value = 'csrf'
+
+    job = data_types.Job()
+    job.name = 'linux_asan_chrome'
+    job.put()
+
+    cases = [
+        ('gs://bucket/build.zip',
+         'https://storage.cloud.google.com/bucket/build.zip'),
+        ('https://storage.googleapis.com/bucket/build.zip',
+         'https://storage.googleapis.com/bucket/build.zip'),
+        ('javascript:alert(1)', None),
+        ('javascript:alert("gs://")', None),
+        ('data:text/html,<script>alert(1)</script>', None),
+        (12345, None),
+    ]
+    for raw_build_url, expected_url in cases:
+      testcase = data_types.Testcase()
+      testcase.job_type = 'linux_asan_chrome'
+      testcase.crash_type = 'Heap-use-after-free'
+      testcase.crash_address = '0x0'
+      testcase.crash_state = 'crash_state'
+      testcase.crash_revision = 123
+      testcase.timestamp = datetime.datetime(1970, 1, 1)
+      testcase.project_name = 'chromium'
+      testcase.one_time_crasher_flag = False
+      testcase.fuzzer_name = 'fuzzer1'
+      testcase.set_metadata('build_url', raw_build_url, update_testcase=False)
+      testcase.put()
+
+      result = show.get_testcase_detail_by_id(testcase.key.id())
+      self.assertEqual(expected_url, result['metadata'].get('build_url'))
+
 
 @test_utils.with_cloud_emulators('datastore')
 class TaskLogHandlerTest(unittest.TestCase):

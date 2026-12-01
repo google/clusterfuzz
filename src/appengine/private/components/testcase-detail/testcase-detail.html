@@ -556,11 +556,11 @@
                 </div>
               </template>
 
-              <template is="dom-if" if="[[info.metadata.build_url]]">
+              <template is="dom-if" if="[[computeSafeBuildUrl(info.metadata.build_url)]]">
                 <div>
                   <span class="title">Build:</span>
                   <span class="content">
-                    <a href="[[info.metadata.build_url]]"><iron-icon icon="icons:cloud-download"></iron-icon></a>
+                    <a href="[[computeSafeBuildUrl(info.metadata.build_url)]]"><iron-icon icon="icons:cloud-download"></iron-icon></a>
                   </span>
                 </div>
               </template>
@@ -780,6 +780,20 @@
           return JSON.stringify(info.testcase.gestures);
         } else {
           return null;
+        }
+      },
+      computeSafeBuildUrl(buildUrl) {
+        if (typeof buildUrl !== 'string') {
+          return '';
+        }
+        try {
+          let parsed = new URL(buildUrl.trim());
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            return '';
+          }
+          return parsed.href;
+        } catch (e) {
+          return '';
         }
       },
       computeUploadUrl(info) {

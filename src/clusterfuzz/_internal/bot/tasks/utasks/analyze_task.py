@@ -43,21 +43,19 @@ from clusterfuzz._internal.system import environment
 def _add_default_issue_metadata(testcase: data_types.Testcase,
                                 fuzz_target_metadata: Dict):
   """Adds the default issue metadata (e.g. components, labels) to testcase."""
-  if fuzz_target_metadata is None:
+  if not isinstance(fuzz_target_metadata, dict):
     return
 
+  sanitized_metadata = data_handler.sanitize_issue_metadata(
+      fuzz_target_metadata)
   testcase_metadata = testcase.get_metadata()
-  for key, default_value in fuzz_target_metadata.items():
-    # Only string metadata are supported.
+  for key, default_value in sanitized_metadata.items():
     if not isinstance(default_value, str):
       continue
 
-    # Add the default issue metadata first. This gives preference to uploader
-    # specified issue metadata.
     new_value_list = utils.parse_delimited(
         default_value, delimiter=',', strip=True, remove_empty=True)
 
-    # Append uploader specified testcase metadata value to end (for preference).
     uploader_value = testcase_metadata.get(key, '')
     uploader_value_list = utils.parse_delimited(
         uploader_value, delimiter=',', strip=True, remove_empty=True)
@@ -568,8 +566,8 @@ def _update_testcase(output):
     testcase.set_metadata(
         'build_key', analyze_task_output.build_key, update_testcase=False)
   if analyze_task_output.build_url:
-    testcase.set_metadata(
-        'build_url', analyze_task_output.build_url, update_testcase=False)
+    data_handler.set_testcase_build_url(
+        testcase, analyze_task_output.build_url, update_testcase=False)
   if analyze_task_output.gn_args:
     testcase.set_metadata(
         'gn_args', analyze_task_output.gn_args, update_testcase=False)

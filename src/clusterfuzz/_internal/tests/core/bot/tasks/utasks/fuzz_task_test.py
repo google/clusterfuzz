@@ -38,6 +38,7 @@ from clusterfuzz._internal.bot.tasks.utasks import fuzz_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.bot.untrusted_runner import file_host
 from clusterfuzz._internal.build_management import build_manager
+from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.fuzzing import corpus_manager
 from clusterfuzz._internal.google_cloud_utils import big_query
@@ -3075,6 +3076,69 @@ class EmitTestcaseCreationEventTest(unittest.TestCase):
     self.mock.store_testcase.assert_called_once()
     kwargs = self.mock.store_testcase.call_args[1]
     self.assertFalse(kwargs.get('trusted'))
+
+  def test_create_testcase_sanitizes_build_url_and_fuzzer_metadata(self):
+    """Test create_testcase validates build_url and strips disallowed metadata."""
+    self.mock.store_testcase.side_effect = _store_generic_testcase
+
+    malicious_group = uworker_msg_pb2.FuzzTaskCrashGroup(
+        main_crash=uworker_msg_pb2.FuzzTaskCrash(
+            crash_type='Heap-use-after-free',
+            crash_state='crash_state',
+            security_flag=True,
+            absolute_path='/path/testcase',
+            crash_time=1),
+        context=uworker_msg_pb2.FuzzContext(
+            timeout_multiplier=1.0,
+            test_timeout=99,
+            fuzzer_metadata={
+                'build_url': 'javascript:alert(1)',
+                'build_key': 'spoofed-key',
+                'gn_args': 'spoofed-args',
+                'fuzzer_binary_name': 'my_target',
+                'issue_labels': 'Found-By-Fuzzer',
+            }),
+        one_time_crasher_flag=False)
+    malicious_output = uworker_msg_pb2.Output(
+        fuzz_task_output=uworker_msg_pb2.FuzzTaskOutput(
+            crash_revision='1', build_url='javascript:alert(1)'))
+
+    testcase = fuzz_task.create_testcase(
+        group=malicious_group,
+        uworker_input=self.uworker_input,
+        uworker_output=malicious_output,
+        fully_qualified_fuzzer_name='engine')
+    testcase = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertIsNone(testcase.get_metadata('build_url'))
+    self.assertIsNone(testcase.get_metadata('build_key'))
+    self.assertIsNone(testcase.get_metadata('gn_args'))
+    self.assertEqual('my_target', testcase.get_metadata('fuzzer_binary_name'))
+    self.assertEqual('Found-By-Fuzzer', testcase.get_metadata('issue_labels'))
+
+    valid_output = uworker_msg_pb2.Output(
+        fuzz_task_output=uworker_msg_pb2.FuzzTaskOutput(
+            crash_revision='1', build_url='gs://bucket/valid-build.zip'))
+    valid_group = uworker_msg_pb2.FuzzTaskCrashGroup(
+        main_crash=malicious_group.main_crash,
+        context=uworker_msg_pb2.FuzzContext(
+            timeout_multiplier=1.0,
+            test_timeout=99,
+            fuzzer_metadata={
+                'build_url': 'https://evil.example/hijack.zip',
+                'fuzzer_binary_name': 'my_target',
+            }),
+        one_time_crasher_flag=False)
+
+    valid_testcase = fuzz_task.create_testcase(
+        group=valid_group,
+        uworker_input=self.uworker_input,
+        uworker_output=valid_output,
+        fully_qualified_fuzzer_name='engine')
+    valid_testcase = data_handler.get_testcase_by_id(valid_testcase.key.id())
+    self.assertEqual('gs://bucket/valid-build.zip',
+                     valid_testcase.get_metadata('build_url'))
+    self.assertEqual('my_target',
+                     valid_testcase.get_metadata('fuzzer_binary_name'))
 
 
 def _store_generic_testcase(*args, **kwargs):  # pylint: disable=unused-argument

@@ -24,6 +24,7 @@ from typing import Mapping
 from typing import Sequence
 from typing import Type
 from typing import TypeAlias
+from urllib import parse
 
 from google.cloud import ndb
 
@@ -74,10 +75,18 @@ NUMERIC_METADATA_KEYS = frozenset({
     'last_tested_revision',
 })
 
-# Testcase metadata that issue metadata, which comes from an untrusted worker,
-# must never set. The env metadata holds the memory tool options that later
-# tasks apply to their environment.
-_BLOCKED_ISSUE_METADATA_KEYS = frozenset({'env'})
+BUILD_URL_METADATA_KEY = 'build_url'
+ALLOWED_BUILD_URL_SCHEMES = frozenset({'gs', 'http', 'https'})
+FORBIDDEN_BUILD_URL_CHARS = frozenset('"\'<>`{}|^\\\ufeff')
+MIN_PRINTABLE_ASCII = 0x20
+ASCII_DEL = 0x7f
+
+_BLOCKED_ISSUE_METADATA_KEYS = frozenset({
+    BUILD_URL_METADATA_KEY,
+    'build_key',
+    'env',
+    'gn_args',
+})
 
 # Value and dimension map for some crash types (timeout, ooms).
 CRASH_TYPE_VALUE_REGEX_MAP = {
@@ -882,6 +891,75 @@ def get_filtered_gn_args() -> str | None:
   return None
 
 
+def _has_control_character(value: str) -> bool:
+  """Returns whether |value| contains an ASCII control character."""
+  return any(
+      ord(ch) < MIN_PRINTABLE_ASCII or ord(ch) == ASCII_DEL for ch in value)
+
+
+def sanitize_build_url(build_url: object) -> str | None:
+  """Validates and normalizes a build URL to an allowed scheme.
+
+  Accepts only gs://, http://, and https:// URLs with a non-empty hostname and
+  rejects control characters, embedded whitespace, and forbidden URI characters.
+  """
+  if not isinstance(build_url, str) or _has_control_character(build_url):
+    return None
+
+  cleaned = build_url.strip()
+  if (not cleaned or
+      any(ch.isspace() or ch in FORBIDDEN_BUILD_URL_CHARS for ch in cleaned)):
+    return None
+
+  try:
+    parsed = parse.urlsplit(cleaned)
+    hostname = parsed.hostname
+    _ = parsed.port
+  except ValueError:
+    return None
+
+  scheme = parsed.scheme.lower()
+  if scheme not in ALLOWED_BUILD_URL_SCHEMES:
+    return None
+
+  if not parsed.netloc or not hostname:
+    return None
+
+  scheme_prefix = f'{scheme}://'
+  return f'{scheme_prefix}{cleaned[len(scheme_prefix):]}'
+
+
+def get_build_url_for_display(build_url: object) -> str:
+  """Returns a safe http(s) build URL for UI rendering, or an empty string."""
+  sanitized = sanitize_build_url(build_url)
+  if not sanitized:
+    return ''
+
+  if sanitized.startswith(f'{storage.GS_PREFIX}/'):
+    return sanitized.replace(storage.GS_PREFIX, storage.OBJECT_URL, 1)
+
+  return sanitized
+
+
+def set_testcase_build_url(testcase: data_types.Testcase,
+                           build_url: object,
+                           update_testcase: bool = False) -> bool:
+  """Validates and stores |build_url| on |testcase| metadata if valid."""
+  if not build_url:
+    return False
+
+  sanitized_build_url = sanitize_build_url(build_url)
+  if not sanitized_build_url:
+    logs.warning(f'Ignoring invalid build_url: {build_url!r}')
+    return False
+
+  testcase.set_metadata(
+      BUILD_URL_METADATA_KEY,
+      sanitized_build_url,
+      update_testcase=update_testcase)
+  return True
+
+
 def set_build_metadata_to_testcase(testcase: data_types.Testcase,
                                    build_key: str | None = None,
                                    build_url: str | None = None,
@@ -897,9 +975,9 @@ def set_build_metadata_to_testcase(testcase: data_types.Testcase,
 
   build_url = (
       environment.get_value('BUILD_URL') if build_url is None else build_url)
-  if build_url and not testcase.get_metadata('build_url'):
-    dirty_flag = True
-    testcase.set_metadata('build_url', build_url, update_testcase=False)
+  if build_url and not testcase.get_metadata(BUILD_URL_METADATA_KEY):
+    if set_testcase_build_url(testcase, build_url, update_testcase=False):
+      dirty_flag = True
 
   gn_args = get_filtered_gn_args() if gn_args is None else gn_args
   if gn_args and not testcase.get_metadata('gn_args'):
@@ -1486,7 +1564,11 @@ def create_user_uploaded_testcase(key,
 
   if additional_metadata:
     for metadata_key, metadata_value in additional_metadata.items():
-      testcase.set_metadata(metadata_key, metadata_value, update_testcase=False)
+      if metadata_key == BUILD_URL_METADATA_KEY:
+        set_testcase_build_url(testcase, metadata_value, update_testcase=False)
+      else:
+        testcase.set_metadata(
+            metadata_key, metadata_value, update_testcase=False)
 
   testcase.timestamp = utils.utcnow()
   testcase.created = testcase.timestamp

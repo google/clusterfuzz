@@ -46,7 +46,7 @@ class SetInitialTestcaseMetadata(fake_filesystem_unittest.TestCase):
     os.environ['FAIL_RETRIES'] = '3'
     os.environ['FAIL_WAIT'] = '3'
     os.environ['BUILD_KEY'] = 'build_key_value'
-    os.environ['BUILD_URL'] = 'build_url_value'
+    os.environ['BUILD_URL'] = 'https://storage.googleapis.com/bucket/build.zip'
     os.environ['APP_DIR'] = 'app_dir_value'
     os.environ['GN_ARGS_PATH'] = 'app_dir_value/args.gn'
     self.fs.create_file(
@@ -61,7 +61,8 @@ class SetInitialTestcaseMetadata(fake_filesystem_unittest.TestCase):
 
     metadata = json.loads(testcase.additional_metadata)
     self.assertEqual('build_key_value', metadata['build_key'])
-    self.assertEqual('build_url_value', metadata['build_url'])
+    self.assertEqual('https://storage.googleapis.com/bucket/build.zip',
+                     metadata['build_url'])
     self.assertEqual(
         'is_asan = true\nuse_goma = true\nv8_enable_verify_heap = true',
         metadata['gn_args'])
@@ -69,7 +70,7 @@ class SetInitialTestcaseMetadata(fake_filesystem_unittest.TestCase):
   def test_testcase_metadata_from_args(self):
     """Tests that testcase build metadata is set from args."""
     build_key = 'build_key_test'
-    build_url = 'build_url_test'
+    build_url = 'gs://bucket/build_url_test.zip'
     os.environ['GN_ARGS_PATH'] = 'app_dir_value/args.gn'
     self.fs.create_file(
         'app_dir_value/args.gn',
@@ -86,10 +87,23 @@ class SetInitialTestcaseMetadata(fake_filesystem_unittest.TestCase):
     metadata = json.loads(testcase.additional_metadata)
 
     self.assertEqual('build_key_test', metadata['build_key'])
-    self.assertEqual('build_url_test', metadata['build_url'])
+    self.assertEqual('gs://bucket/build_url_test.zip', metadata['build_url'])
     self.assertEqual(
         'is_asan = true\nuse_goma = false\nv8_enable_verify_heap = true',
         metadata['gn_args'])
+
+  def test_testcase_metadata_ignores_invalid_build_url(self):
+    """Tests that invalid build URLs are not stored in testcase metadata."""
+    testcase = data_types.Testcase()
+    data_handler.set_build_metadata_to_testcase(
+        testcase,
+        build_key='build_key_test',
+        build_url='javascript:alert(1)',
+        gn_args='is_asan = true')
+
+    self.assertEqual('build_key_test', testcase.get_metadata('build_key'))
+    self.assertIsNone(testcase.get_metadata('build_url'))
+    self.assertEqual('is_asan = true', testcase.get_metadata('gn_args'))
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -736,6 +750,94 @@ class SanitizeIssueMetadataTest(unittest.TestCase):
         'issue_labels': 'a'
     }, data_handler.sanitize_issue_metadata(metadata))
 
+  def test_disallowed_build_metadata_keys_dropped(self):
+    """Ensure untrusted issue metadata cannot set or hijack build fields."""
+    for key in ('build_url', 'build_key', 'gn_args'):
+      for value in [
+          'gs://bucket/path/build.zip',
+          'https://evil.example/fake-build.zip',
+          'javascript:alert(1)',
+          'JaVaScRiPt:alert("gs://")',
+          'data:text/html,<script>alert(1)</script>',
+          'vbscript:msgbox(1)',
+          'file:///etc/passwd',
+          'some-value',
+          None,
+          123,
+      ]:
+        self.assertEqual({}, data_handler.sanitize_issue_metadata({
+            key: value
+        }), f'{key}={value!r} was not dropped')
+
+
+class SanitizeBuildUrlTest(unittest.TestCase):
+  """Tests for sanitize_build_url and get_build_url_for_display."""
+
+  def test_valid_build_urls(self):
+    """Verify gs, http, and https URLs are accepted and normalized."""
+    cases = [
+        ('gs://bucket/path/build.zip', 'gs://bucket/path/build.zip',
+         'https://storage.cloud.google.com/bucket/path/build.zip'),
+        ('gs://bucket/path/build.zip?generation=1#v2',
+         'gs://bucket/path/build.zip?generation=1#v2',
+         'https://storage.cloud.google.com/bucket/path/build.zip?generation=1#v2'
+        ),
+        ('GS://bucket/path/build.zip', 'gs://bucket/path/build.zip',
+         'https://storage.cloud.google.com/bucket/path/build.zip'),
+        ('https://storage.googleapis.com/bucket/build.zip',
+         'https://storage.googleapis.com/bucket/build.zip',
+         'https://storage.googleapis.com/bucket/build.zip'),
+        ('  HTTPS://Example.com/build.zip  ', 'https://Example.com/build.zip',
+         'https://Example.com/build.zip'),
+        ('http://127.0.0.1:8080/build.zip', 'http://127.0.0.1:8080/build.zip',
+         'http://127.0.0.1:8080/build.zip'),
+    ]
+    for raw_url, expected_sanitized, expected_display in cases:
+      self.assertEqual(expected_sanitized,
+                       data_handler.sanitize_build_url(raw_url))
+      self.assertEqual(expected_display,
+                       data_handler.get_build_url_for_display(raw_url))
+
+  def test_invalid_build_urls_rejected(self):
+    """Verify dangerous schemes, control chars, and malformed URLs fail."""
+    invalid_urls = [
+        None,
+        '',
+        '   ',
+        123,
+        ['https://example.com/build.zip'],
+        'javascript:alert(1)',
+        'JaVaScRiPt:alert(1)',
+        '  javascript:alert(1)  ',
+        'javascript:alert("gs://")',
+        'java\tscript:alert(1)',
+        'java\nscript:alert(1)',
+        '\x01javascript:alert(1)',
+        'data:text/html,<script>alert(1)</script>',
+        'vbscript:msgbox(1)',
+        'file:///etc/passwd',
+        '//evil.com/build.zip',
+        'https://',
+        'gs://',
+        'gs:///bucket/build.zip',
+        'https://:80/build.zip',
+        'https://user@/build.zip',
+        'https://evil.com\\@good.com/build.zip',
+        'https://a"b/build.zip',
+        'https://a<script>alert(1)</script>/build.zip',
+        'https://example.com/\ufeffbuild.zip',
+        'https://[invalid/build.zip',
+        'https://example.com/with space.zip',
+        'https:example.com/build.zip',
+        'relative/path/build.zip',
+    ]
+    for raw_url in invalid_urls:
+      self.assertIsNone(
+          data_handler.sanitize_build_url(raw_url),
+          f'Unexpectedly accepted {raw_url!r}')
+      self.assertEqual('', data_handler.get_build_url_for_display(raw_url),
+                       f'Unexpected display URL for {raw_url!r}')
+
 
 @test_utils.with_cloud_emulators('datastore')
 class AddBuildMetadataTest(unittest.TestCase):
@@ -1272,6 +1374,67 @@ class TestTrustedVsUntrusted(unittest.TestCase):
         None,
         trusted=True)
     self.assertTrue(data_handler.get_testcase_by_id(testcase_id).trusted)
+
+  def test_user_uploaded_sanitizes_build_url(self):
+    """Tests that uploaded additional_metadata validates build_url."""
+    malicious_id = data_handler.create_user_uploaded_testcase(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        self.job,
+        None,
+        None, [],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        additional_metadata={
+            'build_url': 'javascript:alert(1)',
+            'custom_key': 'custom_value',
+        })
+    malicious_tc = data_handler.get_testcase_by_id(malicious_id)
+    self.assertIsNone(malicious_tc.get_metadata('build_url'))
+    self.assertEqual('custom_value', malicious_tc.get_metadata('custom_key'))
+
+    valid_id = data_handler.create_user_uploaded_testcase(
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        self.job,
+        None,
+        None, [],
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        additional_metadata={'build_url': 'GS://bucket/upload.zip'})
+    valid_tc = data_handler.get_testcase_by_id(valid_id)
+    self.assertEqual('gs://bucket/upload.zip',
+                     valid_tc.get_metadata('build_url'))
 
   def test_fuzzer_created(self):
     """Tests that fuzzer created testcases are marked as such."""
