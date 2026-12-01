@@ -118,7 +118,7 @@ def get_issue_for_testcase(testcase):
 
 def get_search_keywords(testcase):
   """Get search keywords for a testcase."""
-  crash_state_lines = testcase.crash_state.splitlines()
+  crash_state_lines = (testcase.crash_state or '').splitlines()
   # Use top 2 frames for searching.
   return crash_state_lines[:2]
 

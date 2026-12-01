@@ -100,3 +100,16 @@ class IssueTrackerUtilsUrlTest(unittest.TestCase):
 
     constructor = issue_tracker_utils.get_issue_tracker()
     self.assertIsNotNone(constructor)
+
+  def test_get_search_keywords_handles_none_and_empty(self):
+    """Test get_search_keywords safely handles None and empty crash_state."""
+    testcase = data_types.Testcase()
+    testcase.crash_state = None
+    self.assertEqual([], issue_tracker_utils.get_search_keywords(testcase))
+
+    testcase.crash_state = ''
+    self.assertEqual([], issue_tracker_utils.get_search_keywords(testcase))
+
+    testcase.crash_state = 'frame1\nframe2\nframe3'
+    self.assertEqual(['frame1', 'frame2'],
+                     issue_tracker_utils.get_search_keywords(testcase))

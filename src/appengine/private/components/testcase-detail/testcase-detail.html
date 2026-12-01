@@ -106,8 +106,10 @@
     <template is="dom-if" if="[[shouldShowIssueFunctions(info)]]">
       <create-issue-dialog id="createIssueDialog" info="{{info}}" opened="{{createIssueDialogOpened}}">
       </create-issue-dialog>
-      <update-issue-dialog id="updateIssueDialog" info="{{info}}" opened="{{updateIssueDialogOpened}}">
-      </update-issue-dialog>
+      <template is="dom-if" if="[[shouldShowUpdateIssue(info)]]">
+        <update-issue-dialog id="updateIssueDialog" info="{{info}}" opened="{{updateIssueDialogOpened}}">
+        </update-issue-dialog>
+      </template>
       <confirm-dialog
           id="removeIssueDialog"
           url="/testcase-detail/remove-issue"
@@ -191,7 +193,7 @@
             <template is="dom-if" if="[[shouldShowIssueFunctions(info)]]">
               <template is="dom-if" if="[[!info.testcase.bug_information]]">
                 <paper-button raised default toggles active="{{createIssueDialogOpened}}">Create issue</paper-button>
-                <template is="dom-if" if="[[info.is_admin_or_not_oss_fuzz]]">
+                <template is="dom-if" if="[[shouldShowUpdateIssue(info)]]">
                   <paper-button raised default toggles active="{{updateIssueDialogOpened}}">Update issue</paper-button>
                 </template>
               </template>
@@ -672,10 +674,15 @@
       shouldShowIssueFunctions(info) {
         return info.has_issue_tracker;
       },
+      shouldShowUpdateIssue(info) {
+        return Boolean(
+            info && info.is_admin_or_not_oss_fuzz && info.privileged_user);
+      },
       shouldShowFindSimilarIssuesPanel(info) {
-        return (this.shouldShowTools(info)
+        return Boolean(this.shouldShowTools(info)
                 && this.shouldShowIssueFunctions(info)
-                && info.is_admin_or_not_oss_fuzz);
+                && info.is_admin_or_not_oss_fuzz
+                && info.privileged_user);
       },
       shouldShowStatus(info) {
         return info.testcase.status != 'Processed' || info.needs_refresh;

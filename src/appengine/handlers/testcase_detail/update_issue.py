@@ -72,6 +72,7 @@ class Handler(base_handler.Handler):
   @handler.post(handler.JSON, handler.JSON)
   @handler.require_csrf_token
   @handler.check_admin_access_if_oss_fuzz
+  @handler.check_user_access(need_privileged_access=True)
   @handler.check_testcase_access
   def post(self, testcase):
     """Update an issue."""
