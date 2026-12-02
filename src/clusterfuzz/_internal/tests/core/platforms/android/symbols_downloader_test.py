@@ -107,7 +107,8 @@ class FilterBinaryPathSafetyTest(unittest.TestCase):
     for device_path in device_paths:
       with self.subTest(device_path=device_path):
         self.mock.execute_command.reset_mock()
-        expected_local = os.path.join(self.symbols_dir, device_path.lstrip('/'))
+        expected_local = os.path.join(self.symbols_dir, 'device',
+                                      device_path.lstrip('/'))
 
         def create_pulled_file(cmd, timeout=None, local_path=expected_local):
           del cmd, timeout
@@ -131,7 +132,8 @@ class FilterBinaryPathSafetyTest(unittest.TestCase):
   def test_ignores_directory_targets(self):
     """Tests that existing directory entries skip adb pull and return empty."""
     os.makedirs(
-        os.path.join(self.symbols_dir, 'data', 'local', 'tmp', 'dir_target'))
+        os.path.join(self.symbols_dir, 'device', 'data', 'local', 'tmp',
+                     'dir_target'))
     os.makedirs(
         os.path.join(self.build_dir, 'data', 'local', 'tmp', 'dir_target'))
 
@@ -159,6 +161,7 @@ class GetBinaryFromBuildOrDeviceTest(unittest.TestCase):
         'clusterfuzz._internal.platforms.android.adb.run_command',
         ('fetch_artifact_get',
          'clusterfuzz._internal.platforms.android.fetch_artifact.get'),
+        'clusterfuzz._internal.platforms.android.settings.get_build_parameters',
         'clusterfuzz._internal.platforms.android.settings.is_google_device',
     ])
     temp_dir = tempfile.TemporaryDirectory()
@@ -188,14 +191,15 @@ class GetBinaryFromBuildOrDeviceTest(unittest.TestCase):
     self.mock.fetch_artifact_get.assert_not_called()
 
   def test_cached_device_library(self):
-    """A library already at its mirrored SYMBOLS_DIR path is reused instead
-    of being pulled from the device again."""
+    """A library already at its mirrored device subdir under SYMBOLS_DIR is
+    reused instead of being pulled from the device again."""
     os.environ['OS_OVERRIDE'] = 'ANDROID'
     os.environ['BUILD_DIR'] = self.build_dir
     os.environ['SYMBOLS_DIR'] = self.symbols_dir
     os.environ['LOCAL_DEVELOPMENT'] = 'True'
 
-    cached_path = os.path.join(self.symbols_dir, 'system/lib64/libfoo.so')
+    cached_path = os.path.join(self.symbols_dir, 'device',
+                               'system/lib64/libfoo.so')
     os.makedirs(os.path.dirname(cached_path), exist_ok=True)
     with open(cached_path, 'wb'):
       pass
@@ -209,7 +213,7 @@ class GetBinaryFromBuildOrDeviceTest(unittest.TestCase):
 
   def test_adb_pulled_libraries(self):
     """Same-named libraries from different device dirs are pulled to separate
-    mirrored paths instead of overwriting each other."""
+    mirrored paths under the device subdir instead of overwriting each other."""
     os.environ['OS_OVERRIDE'] = 'ANDROID'
     os.environ['BUILD_DIR'] = self.build_dir
     os.environ['SYMBOLS_DIR'] = self.symbols_dir
@@ -220,8 +224,10 @@ class GetBinaryFromBuildOrDeviceTest(unittest.TestCase):
         pass
 
     self.mock.run_command.side_effect = create_pulled_file
-    expected_lib32 = os.path.join(self.symbols_dir, 'system/lib/libc.so')
-    expected_lib64 = os.path.join(self.symbols_dir, 'system/lib64/libc.so')
+    expected_lib32 = os.path.join(self.symbols_dir, 'device',
+                                  'system/lib/libc.so')
+    expected_lib64 = os.path.join(self.symbols_dir, 'device',
+                                  'system/lib64/libc.so')
 
     self.assertEqual(
         expected_lib32,
@@ -269,9 +275,102 @@ class GetBinaryFromBuildOrDeviceTest(unittest.TestCase):
         pass
 
     self.mock.run_command.side_effect = create_pulled_file
-    expected_path = os.path.join(self.symbols_dir, 'system/lib64/libfoo..so')
+    expected_path = os.path.join(self.symbols_dir, 'device',
+                                 'system/lib64/libfoo..so')
 
     self.assertEqual(
         expected_path,
         symbols_downloader.filter_binary_path('/system/lib64/libfoo..so'))
     self.mock.run_command.assert_called_once()
+
+  def test_apex_system_symbol_uses_filename_fallback(self):
+    """When an APEX module is under com.google.android.<mod> in the cached
+    system symbols subdir, a /apex/com.android.<mod> lookup resolves to the
+    unstripped symbol via filename fallback instead of running adb pull."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['SYMBOLS_DIR'] = self.symbols_dir
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    build_params = {
+        'build_id': '1234567',
+        'target': 'cheetah',
+        'type': 'userdebug',
+    }
+    self.mock.is_google_device.return_value = True
+    self.mock.get_build_parameters.return_value = build_params
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    apex_symbol_path = os.path.join(
+        downloaded_symbols_dir,
+        'symbols/apex/com.google.android.art/lib64/libart.so')
+    os.makedirs(os.path.dirname(apex_symbol_path), exist_ok=True)
+    with open(apex_symbol_path, 'wb'):
+      pass
+    with open(
+        os.path.join(downloaded_symbols_dir, '.cached_build_params'), 'w') as f:
+      f.write(repr(build_params))
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/apex/com.android.art/lib64/libart.so')
+
+    self.assertEqual(apex_symbol_path, actual_path)
+    self.mock.run_command.assert_not_called()
+    self.mock.fetch_artifact_get.assert_not_called()
+
+  def test_system_symbols_lookup_ignores_pulled_device_binaries(self):
+    """When system symbols are cached without a requested library, an already
+    pulled device binary with the same basename in a different directory is not
+    returned; the requested path is pulled to its own device subdir path."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['SYMBOLS_DIR'] = self.symbols_dir
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    build_params = {
+        'build_id': '1234567',
+        'target': 'cheetah',
+        'type': 'userdebug',
+    }
+    self.mock.is_google_device.return_value = True
+    self.mock.get_build_parameters.return_value = build_params
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    os.makedirs(downloaded_symbols_dir, exist_ok=True)
+    with open(
+        os.path.join(downloaded_symbols_dir, '.cached_build_params'), 'w') as f:
+      f.write(repr(build_params))
+
+    pulled_lib32 = os.path.join(self.symbols_dir, 'device',
+                                'system/lib/libc.so')
+    os.makedirs(os.path.dirname(pulled_lib32), exist_ok=True)
+    with open(pulled_lib32, 'wb'):
+      pass
+
+    def create_pulled_file(cmd):
+      with open(cmd[-1], 'wb'):
+        pass
+
+    self.mock.run_command.side_effect = create_pulled_file
+    expected_lib64 = os.path.join(self.symbols_dir, 'device',
+                                  'system/lib64/libc.so')
+
+    actual_path = symbols_downloader.filter_binary_path('/system/lib64/libc.so')
+
+    self.assertEqual(expected_lib64, actual_path)
+    self.mock.run_command.assert_called_once_with(
+        ['pull', '/system/lib64/libc.so', expected_lib64])
+    self.mock.fetch_artifact_get.assert_not_called()
+
+  def test_missing_symbols_dir_returns_empty(self):
+    """When SYMBOLS_DIR is unset, filter_binary_path returns '' without raising
+    TypeError or invoking adb pull or remote symbol downloads."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ.pop('SYMBOLS_DIR', None)
+    os.environ['LOCAL_DEVELOPMENT'] = 'True'
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/system/lib64/libfoo.so')
+
+    self.assertEqual('', actual_path)
+    self.mock.run_command.assert_not_called()
+    self.mock.fetch_artifact_get.assert_not_called()

@@ -238,6 +238,8 @@ def download_trusty_symbols_if_needed(symbols_directory, app_name, bid):
 
 
 _VALID_DEVICE_BINARY_PATH_REGEX = re.compile(r'^/[A-Za-z0-9._+@~=/!-]+\Z')
+_DOWNLOADED_SYMBOLS_SUBDIR = 'downloaded'
+_DEVICE_FILES_SUBDIR = 'device'
 
 
 def _is_valid_device_binary_path(binary_path):
@@ -261,19 +263,24 @@ def _get_binary_from_build_or_device(binary_path):
     return None
 
   symbols_directory = environment.get_value('SYMBOLS_DIR')
+  if not symbols_directory:
+    return None
   relative_binary_path = binary_path.lstrip('/')
 
   # We didn't find the library locally in the build directory.
   # Try finding the library in the local system library cache.
-  if (ensure_system_symbols(symbols_directory) and
-      (local_binary_path := utils.find_binary_path(symbols_directory,
+  downloaded_symbols_directory = os.path.join(symbols_directory,
+                                              _DOWNLOADED_SYMBOLS_SUBDIR)
+  if (ensure_system_symbols(downloaded_symbols_directory) and
+      (local_binary_path := utils.find_binary_path(downloaded_symbols_directory,
                                                    relative_binary_path)) and
-      os.path.isfile(local_binary_path) and
-      local_binary_path.endswith(os.sep + relative_binary_path)):
+      os.path.isfile(local_binary_path)):
     return local_binary_path
 
-  # Mirror the device path so libraries sharing a basename don't collide.
-  local_binary_path = os.path.join(symbols_directory, relative_binary_path)
+  # Mirror the device path under a separate subdir so pulled files don't
+  # collide with each other or with downloaded symbols lookups.
+  local_binary_path = os.path.join(symbols_directory, _DEVICE_FILES_SUBDIR,
+                                   relative_binary_path)
   if not os.path.exists(local_binary_path):
     shell.create_directory(
         os.path.dirname(local_binary_path), create_intermediates=True)
