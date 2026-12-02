@@ -16,6 +16,7 @@
 from abc import ABC
 from abc import abstractmethod
 import collections
+import json
 import random
 import time
 from typing import Optional
@@ -36,14 +37,21 @@ from clusterfuzz._internal.google_cloud_utils import credentials
 from clusterfuzz._internal.metrics import logs
 
 
+def _format_monitoring_filter_literal(value: str) -> str:
+  """Formats a string literal for Cloud Monitoring filter expressions."""
+  return json.dumps(str(value))
+
+
 @memoize.wrap(memoize.InMemory(60))
 def get_queue_size(creds, project_id, subscription_id):
   """Returns the size of the queue (unacked messages)."""
   # TODO(metzman): Not all of these are fuzz_tasks. Deal with that.
   metric = 'pubsub.googleapis.com/subscription/num_undelivered_messages'
+  project_literal = _format_monitoring_filter_literal(project_id)
+  subscription_literal = _format_monitoring_filter_literal(subscription_id)
   query_filter = (f'metric.type="{metric}" AND '
-                  f'resource.labels.project_id="{project_id}" AND '
-                  f'resource.labels.subscription_id="{subscription_id}"')
+                  f'resource.labels.project_id={project_literal} AND '
+                  f'resource.labels.subscription_id={subscription_literal}')
   time_now = time.time()
   # Get the last 5 minutes.
   time_interval = monitoring_v3.TimeInterval(

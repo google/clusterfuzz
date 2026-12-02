@@ -235,37 +235,48 @@ def default_queue():
   return regular_queue()
 
 
+def _can_use_os_suffixed_subscription(
+    queue_name: Optional[str],
+    base_os_version: Optional[str],
+) -> bool:
+  """Returns True when queue_name and base_os_version allow an OS suffix."""
+  if not queue_name or not base_os_version:
+    return False
+
+  os_suffix = f'-{base_os_version}'
+  if queue_name.endswith(os_suffix):
+    return False
+
+  if _uses_unversioned_subscription(queue_name):
+    return False
+
+  return _supports_os_versioned_job_routing(queue_name)
+
+
 def subscription_name_for_os_version(
     queue_name: Optional[str],
     base_os_version: Optional[str],
 ) -> Optional[str]:
-  """Resolves the Pub/Sub subscription ID for a queue and target OS version."""
-  if not queue_name:
+  """Resolves a configured OS-versioned subscription ID, failing closed."""
+  if not _can_use_os_suffixed_subscription(queue_name, base_os_version):
     return queue_name
 
-  if not base_os_version:
+  if _config_os_version_status(queue_name, base_os_version) is not True:
     return queue_name
 
-  os_suffix = f'-{base_os_version}'
-  if queue_name.endswith(os_suffix):
-    return queue_name
-
-  if _uses_unversioned_subscription(queue_name):
-    return queue_name
-
-  if not _supports_os_versioned_job_routing(queue_name):
-    return queue_name
-
-  if not _config_supports_os_version(queue_name, base_os_version):
-    return queue_name
-
-  return f'{queue_name}{os_suffix}'
+  return f'{queue_name}-{base_os_version}'
 
 
 def subscription_name_for_queue(queue_name: Optional[str]) -> Optional[str]:
   """Resolves the OS-versioned Pub/Sub subscription ID for a queue."""
-  return subscription_name_for_os_version(
-      queue_name, environment.get_value('BASE_OS_VERSION'))
+  base_os_version = environment.get_value('BASE_OS_VERSION')
+  if not _can_use_os_suffixed_subscription(queue_name, base_os_version):
+    return queue_name
+
+  if _config_os_version_status(queue_name, base_os_version) is False:
+    return queue_name
+
+  return f'{queue_name}-{base_os_version}'
 
 
 def _uses_unversioned_subscription(queue_name: str) -> bool:
@@ -298,15 +309,16 @@ def _is_any_job_queue(queue_name: str) -> bool:
                                 f'{ML_JOBS_PREFIX}-'))
 
 
-def _config_supports_os_version(queue_name: str, os_version: str) -> bool:
-  """Checks whether pubsub/queues.yaml enables os_version for queue_name."""
+def _config_os_version_status(queue_name: str,
+                              os_version: str) -> Optional[bool]:
+  """Returns whether queues.yaml enables os_version, or None if unavailable."""
   config_dir = _resolve_config_directory()
   if not config_dir:
-    return True
+    return None
 
   configured_map = _load_configured_os_versions(os.path.abspath(config_dir))
   if configured_map is None:
-    return True
+    return None
 
   return os_version in configured_map.get(queue_name, frozenset())
 
@@ -328,8 +340,8 @@ def _load_configured_os_versions(
   queues_path = os.path.join(config_dir, 'pubsub', 'queues.yaml')
   if not os.path.isfile(queues_path):
     logs.warning(
-        f'Queue config not found at {queues_path}; allowing OS-versioned '
-        'subscriptions by default.')
+        f'Queue config not found at {queues_path}; OS-versioned subscription '
+        'allowlist unavailable.')
     return None
 
   with open(queues_path, encoding='utf-8') as handle:

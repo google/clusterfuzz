@@ -273,6 +273,23 @@ class GetQueueSizeTest(unittest.TestCase):
     self.assertIn('resource.labels.subscription_id="preprocess-swarming"',
                   request['filter'])
 
+  def test_escapes_filter_special_characters(self):
+    """Tests quotes, backslashes, and control chars are escaped safely."""
+    mock_client = self.mock_monitoring.return_value
+    mock_client.list_time_series.return_value = []
+
+    schedule_fuzz.get_queue_size(
+        mock.Mock(),
+        'proj"a\\b',
+        'sub" OR metric.type="evil\\x\n\x00',
+        __memoize_force__=True)
+
+    request = mock_client.list_time_series.call_args[1]['request']
+    self.assertIn(r'resource.labels.project_id="proj\"a\\b"', request['filter'])
+    self.assertIn(
+        r'resource.labels.subscription_id="sub\" OR metric.type=\"evil\\x\n\u0000"',
+        request['filter'])
+
 
 @test_utils.with_cloud_emulators('datastore')
 class ScheduleChromeFuzzTasksSwarmingTest(unittest.TestCase):
@@ -852,3 +869,74 @@ class ScheduleFuzzOsSubscriptionResolutionTest(unittest.TestCase):
     self.assertEqual(
         schedule_fuzz.get_queue_size(creds, project_id, 'preprocess'), 42)
     self.assertEqual(mock_client.list_time_series.call_count, 2)
+
+  @mock.patch('clusterfuzz._internal.base.tasks.bulk_add_tasks')
+  @mock.patch('clusterfuzz._internal.cron.schedule_fuzz.get_queue_size')
+  @mock.patch(
+      'clusterfuzz._internal.google_cloud_utils.credentials.get_default',
+      return_value=(mock.Mock(), 'test-project'))
+  @mock.patch('clusterfuzz._internal.base.utils.is_oss_fuzz', return_value=True)
+  def test_missing_queues_yaml_fails_closed_and_ignores_untrusted_os(
+      self, unused_mock_oss_fuzz, unused_mock_creds, mock_queue_size,
+      mock_bulk_add):
+    """Tests missing queues.yaml fails closed to unsuffixed subscription."""
+    data_types.OssFuzzProject(
+        name='u24_proj', cpu_weight=1.0, base_os_version='ubuntu-24-04').put()
+    data_types.OssFuzzProject(
+        name='malformed_proj',
+        cpu_weight=1.0,
+        base_os_version='bad" OR true\\x').put()
+    data_types.Job(
+        name='u24_job',
+        environment_string='PROJECT_NAME = u24_proj',
+        platform='LINUX').put()
+    data_types.Job(
+        name='malformed_job',
+        environment_string='PROJECT_NAME = malformed_proj',
+        platform='LINUX').put()
+    data_types.FuzzerJob(
+        job='u24_job', platform='LINUX', fuzzer='libFuzzer', weight=1.0).put()
+    data_types.FuzzerJob(
+        job='malformed_job', platform='LINUX', fuzzer='libFuzzer',
+        weight=1.0).put()
+
+    mock_queue_size.return_value = 100
+
+    with tempfile.TemporaryDirectory() as missing_cfg_dir:
+      with mock.patch.dict(os.environ,
+                           {'CONFIG_DIR_OVERRIDE': missing_cfg_dir}):
+        schedule_fuzz.schedule_fuzz_tasks()
+
+    queried_subs = [call.args[2] for call in mock_queue_size.call_args_list]
+    self.assertEqual(queried_subs, ['preprocess'])
+    mock_bulk_add.assert_not_called()
+
+  @mock.patch('clusterfuzz._internal.base.tasks.bulk_add_tasks')
+  @mock.patch('clusterfuzz._internal.cron.schedule_fuzz.get_queue_size')
+  @mock.patch(
+      'clusterfuzz._internal.google_cloud_utils.credentials.get_default',
+      return_value=(mock.Mock(), 'test-project'))
+  def test_unset_config_dir_fails_closed_to_unsuffixed_subscription(
+      self, unused_mock_creds, mock_queue_size, mock_bulk_add):
+    """Tests unset ROOT_DIR and CONFIG_DIR_OVERRIDE fail closed to preprocess."""
+    data_types.Job(
+        name='u24_job',
+        project='chromium',
+        platform='LINUX',
+        base_os_version='ubuntu-24-04').put()
+    data_types.FuzzerJob(
+        job='u24_job', platform='LINUX', fuzzer='libFuzzer', weight=1.0).put()
+    mock_queue_size.return_value = 100
+
+    with mock.patch.dict(
+        os.environ, {
+            'CONFIG_DIR_OVERRIDE': '',
+            'ROOT_DIR': '',
+            'GAE_ENV': '',
+            'SERVER_SOFTWARE': '',
+        }):
+      schedule_fuzz.schedule_chrome_fuzz_tasks()
+
+    queried_subs = [call.args[2] for call in mock_queue_size.call_args_list]
+    self.assertEqual(queried_subs, ['preprocess'])
+    mock_bulk_add.assert_not_called()
