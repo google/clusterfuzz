@@ -1022,7 +1022,8 @@ def parse_manifest_data(file_data: str | None) -> dict[str, str] | None:
 def get_instance_name() -> str:
   """Return the instance name based on the running environment."""
   if environment.is_running_on_swarming():
-    return environment.get_value('BOT_NAME', '')
+    return (environment.get_value('BOT_NAME') or
+            environment.get_value('HOSTNAME', ''))
   if environment.is_running_on_k8s():
     return environment.get_value('HOSTNAME', '')
   if environment.is_running_on_app_engine():
