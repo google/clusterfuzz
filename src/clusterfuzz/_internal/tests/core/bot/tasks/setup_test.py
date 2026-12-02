@@ -19,6 +19,7 @@ import unittest
 from pyfakefs import fake_filesystem_unittest
 
 from clusterfuzz._internal.base import errors
+from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.tasks import setup
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.datastore import data_types
@@ -170,22 +171,59 @@ class ClearOldDataBundlesIfNeededTest(fake_filesystem_unittest.TestCase):
     self.assertEqual([str(i) for i in range(1, 5)],
                      sorted(os.listdir(self.data_bundles_dir), key=int))
 
-  @unittest.mock.patch(
-      'clusterfuzz._internal.bot.tasks.utasks.uworker_io.entity_from_protobuf')
-  @unittest.mock.patch(
-      'clusterfuzz._internal.bot.tasks.setup._prepare_update_data_bundle')
-  @unittest.mock.patch('clusterfuzz._internal.system.environment.is_uworker')
-  def test_update_data_bundle_uworker_empty_urls_returns_false(
-      self, mock_is_uworker, mock_prepare, mock_entity_from_proto):
-    """Tests that update_data_bundle returns False on uworker when gcs_urls is empty."""
-    mock_is_uworker.return_value = True
+
+# pylint: disable=protected-access
+class UpdateDataBundleTest(unittest.TestCase):
+  """Tests update_data_bundle."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.setup._prepare_update_data_bundle',
+        'clusterfuzz._internal.bot.tasks.setup._should_update_data_bundle',
+        ('clusterfuzz._internal.bot.tasks.utasks.uworker_io.'
+         'entity_from_protobuf'),
+        'clusterfuzz._internal.system.environment.is_uworker',
+    ])
+    self.mock._prepare_update_data_bundle.return_value = '/data-bundles/bundle'
+    self.mock._should_update_data_bundle.return_value = False
+
+  def test_uworker_empty_urls_returns_false(self):
+    """Tests that update_data_bundle returns False on uworker when corpus_urls
+    is empty."""
+    self.mock.is_uworker.return_value = True
     fuzzer = data_types.Fuzzer(name='test_fuzzer', data_bundle_name='mybundle')
     bundle = data_types.DataBundle(name='mybundle', sync_to_worker=True)
-    mock_entity_from_proto.return_value = bundle
+    self.mock.entity_from_protobuf.return_value = bundle
     bundle_corpus = uworker_msg_pb2.DataBundleCorpus()
 
     self.assertFalse(setup.update_data_bundle(fuzzer, bundle_corpus))
-    mock_prepare.assert_not_called()
+    self.mock._prepare_update_data_bundle.assert_not_called()
+
+  def test_uworker_search_index_empty_urls_proceeds(self):
+    """Tests that search-index bundles pass through on uworker when corpus_urls
+    is empty."""
+    self.mock.is_uworker.return_value = True
+    bundle_name = f'{testcase_manager.SEARCH_INDEX_BUNDLE_PREFIX}mybundle'
+    fuzzer = data_types.Fuzzer(name='test_fuzzer', data_bundle_name=bundle_name)
+    bundle = data_types.DataBundle(name=bundle_name, sync_to_worker=True)
+    self.mock.entity_from_protobuf.return_value = bundle
+    bundle_corpus = uworker_msg_pb2.DataBundleCorpus()
+
+    self.assertTrue(setup.update_data_bundle(fuzzer, bundle_corpus))
+    self.mock._prepare_update_data_bundle.assert_called_once_with(
+        fuzzer, bundle)
+
+  def test_non_uworker_empty_urls_proceeds(self):
+    """Tests that non-uworkers pass through when corpus_urls is empty."""
+    self.mock.is_uworker.return_value = False
+    fuzzer = data_types.Fuzzer(name='test_fuzzer', data_bundle_name='mybundle')
+    bundle = data_types.DataBundle(name='mybundle', sync_to_worker=True)
+    self.mock.entity_from_protobuf.return_value = bundle
+    bundle_corpus = uworker_msg_pb2.DataBundleCorpus()
+
+    self.assertTrue(setup.update_data_bundle(fuzzer, bundle_corpus))
+    self.mock._prepare_update_data_bundle.assert_called_once_with(
+        fuzzer, bundle)
 
 
 @test_utils.with_cloud_emulators('datastore')
