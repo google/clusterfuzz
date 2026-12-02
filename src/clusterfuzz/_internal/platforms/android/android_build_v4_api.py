@@ -17,9 +17,9 @@ import json
 import os
 from urllib.parse import quote
 
+from google.auth import credentials as auth_credentials
 import google.auth.exceptions
 from google.auth.transport.requests import Request
-from google.oauth2 import service_account
 import requests
 
 from clusterfuzz._internal.base import utils
@@ -50,11 +50,11 @@ class AndroidBuildV4Api:
 
   @staticmethod
   def create_authenticated(
-      credentials: service_account.Credentials) -> 'AndroidBuildV4Api':
+      credentials: auth_credentials.Credentials) -> 'AndroidBuildV4Api':
     """Validates credentials and constructs an authenticated client instance.
 
     Args:
-      credentials: Service account credentials for authenticating requests.
+      credentials: Credentials for authenticating requests.
 
     Returns:
       An instance of AndroidBuildV4Api ready for requests.
@@ -65,6 +65,9 @@ class AndroidBuildV4Api:
     """
     if not credentials.valid:
       credentials.refresh(Request())
+    if not isinstance(credentials.token, str) or not credentials.token:
+      raise google.auth.exceptions.GoogleAuthError(
+          'Credentials did not produce an access token.')
     return AndroidBuildV4Api(credentials.token)
 
   def _get_headers(self) -> dict[str, str]:

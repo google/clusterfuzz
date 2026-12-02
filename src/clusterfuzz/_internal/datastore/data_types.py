@@ -864,6 +864,7 @@ class Config(Model):
   jira_credentials = ndb.TextProperty(default='')
 
   # Build apiary authentication parameters.
+  build_apiary_service_account_email = ndb.StringProperty(default='')
   build_apiary_service_account_private_key = ndb.TextProperty(default='')
 
   # Google test account for login, gms testing, etc.

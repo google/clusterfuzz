@@ -21,10 +21,12 @@ import re
 from typing import List
 from typing import Optional
 
+from google.auth import credentials as auth_credentials
 from google.oauth2 import service_account
 
 from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.config import db_config
+from clusterfuzz._internal.google_cloud_utils import credentials
 from clusterfuzz._internal.google_cloud_utils import storage
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.platforms.android.android_build_v4_api import \
@@ -179,30 +181,93 @@ def _get_artifacts_for_build(client,
   return artifacts
 
 
-def _get_client():
+def _get_client() -> Optional[AndroidBuildV4Api]:
   """Return client with connection to build apiary."""
-  # Connect using build apiary service account credentials.
-  build_apiary_service_account_private_key = db_config.get_value(
-      'build_apiary_service_account_private_key')
-  if not build_apiary_service_account_private_key:
+  logs.debug(
+      'AndroidBuildAPI client initialization started.', api_version=API_VERSION)
+
+  error_type = None
+  try:
+    api_credentials = _get_credentials()
+    if not api_credentials:
+      return None
+    return AndroidBuildV4Api.create_authenticated(api_credentials)
+  except Exception as e:
+    error_type = type(e).__name__
+
+  logs.error(
+      'Failed to initialize AndroidBuildV4Api.',
+      api_version=API_VERSION,
+      error_type=error_type)
+  return None
+
+
+def _get_credentials() -> Optional[auth_credentials.Credentials]:
+  """Returns credentials for authenticating with the Android Build API."""
+  raw_service_account_email = db_config.get_value(
+      'build_apiary_service_account_email')
+  if _is_service_account_email_configured(raw_service_account_email):
+    return _create_impersonated_credentials(raw_service_account_email)
+
+  return _create_private_key_credentials()
+
+
+def _is_service_account_email_configured(value) -> bool:
+  """Returns whether the service account email config entry is set."""
+  if isinstance(value, str):
+    return bool(value.strip())
+  return value is not None
+
+
+def _create_impersonated_credentials(
+    raw_service_account_email) -> Optional[auth_credentials.Credentials]:
+  """Creates impersonated credentials for the configured service account."""
+  if not isinstance(raw_service_account_email, str):
+    logs.error(
+        'Configured Android build service account email must be a string.')
+    return None
+
+  service_account_email = raw_service_account_email.strip()
+  logs.debug(
+      'AndroidBuildAPI using service account impersonation.',
+      api_version=API_VERSION,
+      auth_mode='impersonation')
+  impersonated_creds = credentials.get_impersonated_credentials(
+      service_account_email, ANDROID_BUILD_API_SCOPES)
+  if impersonated_creds is None:
+    logs.error(
+        'Failed to create impersonated credentials for Android Build API.')
+    return None
+
+  return impersonated_creds
+
+
+def _create_private_key_credentials() -> Optional[auth_credentials.Credentials]:
+  """Creates credentials from the deprecated service account private key."""
+  private_key = db_config.get_value('build_apiary_service_account_private_key')
+  if not _is_private_key_configured(private_key):
     logs.warning(
         'Android build apiary credentials are not set, skip artifact fetch.')
     return None
 
-  key_dict = json.loads(build_apiary_service_account_private_key)
-
   logs.debug(
-      'AndroidBuildAPI client initialization started.', api_version=API_VERSION)
+      'AndroidBuildAPI using service account private key.',
+      api_version=API_VERSION,
+      auth_mode='private_key')
+  key_dict = json.loads(private_key)
+  if not isinstance(key_dict, dict):
+    raise ValueError(
+        'Android build service account private key must be a JSON object.')
 
-  try:
-    credentials = service_account.Credentials.from_service_account_info(
-        key_dict, scopes=ANDROID_BUILD_API_SCOPES)
-    client = AndroidBuildV4Api.create_authenticated(credentials)
-  except Exception as e:
-    logs.error(f'Failed to initialize AndroidBuildV4Api: {e}')
-    return None
+  return service_account.Credentials.from_service_account_info(
+      key_dict, scopes=ANDROID_BUILD_API_SCOPES)
 
-  return client
+
+def _is_private_key_configured(value) -> bool:
+  """Returns whether the deprecated private key config entry is set."""
+  if isinstance(value, (str, bytes)):
+    return bool(value.strip())
+  return value is not None
 
 
 def _get_stable_build_info():

@@ -18,6 +18,7 @@ from flask import request
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.config import db_config
 from clusterfuzz._internal.datastore import data_types
+from clusterfuzz._internal.google_cloud_utils import credentials
 from handlers import base_handler
 from libs import form
 from libs import handler
@@ -106,6 +107,14 @@ class Handler(base_handler.Handler):
           'Your change conflicts with another configuration update. '
           'Please refresh and try again.', 500)
 
+    build_apiary_service_account_email = (
+        request.get('build_apiary_service_account_email') or '').strip()
+    if (build_apiary_service_account_email and
+        not credentials.is_valid_service_account_email(
+            build_apiary_service_account_email)):
+      raise helpers.EarlyExitError(
+          'Invalid Android Build service account email.', 400)
+
     build_apiary_service_account_private_key = request.get(
         'build_apiary_service_account_private_key')
     bug_report_url = request.get('bug_report_url')
@@ -133,6 +142,8 @@ class Handler(base_handler.Handler):
     sendgrid_api_key = request.get('sendgrid_api_key')
     sendgrid_sender = request.get('sendgrid_sender')
 
+    config.build_apiary_service_account_email = (
+        build_apiary_service_account_email)
     config.build_apiary_service_account_private_key = (
         build_apiary_service_account_private_key)
     config.bug_report_url = bug_report_url
