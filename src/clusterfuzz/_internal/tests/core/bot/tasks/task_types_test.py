@@ -424,7 +424,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
         'clusterfuzz._internal.base.tasks.add_utask_main',
         'clusterfuzz._internal.base.tasks.get_utask_main_queue_size',
         'clusterfuzz._internal.base.tasks.pub_sub_task_queue.PubSubTaskQueue.get_max_target_size',
-        'clusterfuzz._internal.base.tasks.pub_sub_task_queue.get_swarming_non_fuzz_queue_limit',
+        'clusterfuzz._internal.base.tasks.pub_sub_task_queue.get_swarming_queue_limit',
         'clusterfuzz._internal.base.tasks.task_utils.is_remotely_executing_utasks',
         'clusterfuzz._internal.batch.service.is_remote_task',
         'clusterfuzz._internal.bot.tasks.task_types.BaseUTask.execute_locally',
@@ -438,7 +438,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     self.mock.get_swarming_job_platform.return_value = None
     self.mock.get_utask_main_queue_size.return_value = 0
     self.mock.get_max_target_size.return_value = 1000
-    self.mock.get_swarming_non_fuzz_queue_limit.return_value = 2000
+    self.mock.get_swarming_queue_limit.return_value = 2000
     self.mock.preprocess.return_value = 'https://download-url'
 
   def _execute(self, command):

@@ -184,10 +184,9 @@ class UTask(BaseUTask):
 
     utask_main_queue_size = tasks.get_utask_main_queue_size(queue.name)
     utask_main_queue_limit = queue.get_max_target_size()
-    if swarming_platform is not None and command != 'fuzz':
-      utask_main_queue_limit = (
-          pub_sub_task_queue.get_swarming_non_fuzz_queue_limit(
-              utask_main_queue_limit))
+    if swarming_platform is not None:
+      utask_main_queue_limit = pub_sub_task_queue.get_swarming_queue_limit(
+          utask_main_queue_limit, command)
 
     if utask_main_queue_size > utask_main_queue_limit:
       display_queue_name = tasks.subscription_name_for_queue(queue.name)

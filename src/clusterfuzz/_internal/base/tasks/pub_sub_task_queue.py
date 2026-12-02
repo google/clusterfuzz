@@ -157,13 +157,16 @@ def get_max_size_for_queue(default_size: int,
   return default_size
 
 
-def get_swarming_non_fuzz_queue_limit(base_limit: int) -> int:
-  """Returns the queue limit for Swarming non-fuzz tasks.
+def get_swarming_queue_limit(base_limit: int, command: str) -> int:
+  """Returns the queue limit for a Swarming task of |command|.
 
-  Scales |base_limit| by SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER (clamped to
-  >= 1.0) so fuzz backlog at |base_limit| still leaves headroom for non-fuzz
-  tasks while still capping runaway non-fuzz floods.
+  Fuzz tasks use |base_limit| directly. Non-fuzz tasks scale |base_limit| by
+  SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER (clamped to >= 1.0) so fuzz backlog
+  at |base_limit| still leaves headroom for non-fuzz tasks while still capping
+  runaway non-fuzz floods.
   """
+  if command == 'fuzz':
+    return base_limit
   flag = FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER
   multiplier = SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER_DEFAULT
   if flag.enabled and flag.content is not None:
