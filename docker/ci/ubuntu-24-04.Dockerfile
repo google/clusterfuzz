@@ -16,7 +16,15 @@ RUN apt-get update &&     apt-get install -y         gettext-base         git   
 # Install Bazel as per https://docs.bazel.build/versions/master/install-ubuntu.html#using-bazel-custom-apt-repository.
 RUN echo "deb [arch=amd64] http://storage.googleapis.com/bazel-apt stable jdk1.8" | tee /etc/apt/sources.list.d/bazel.list &&     curl https://storage.googleapis.com/www.bazel.build/bazel-release.pub.gpg | apt-key add - &&     apt-get update &&     apt-get install -y bazel
 
-RUN npm install -g bower polymer-bundler
+# The base image doesn't ship npm, so take the one bundled with the same Node
+# release for bower and polymer-bundler.
+RUN curl -sSL https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz | \
+    tar -xJ --strip-components=1 -C /usr/local/node \
+        node-v22.23.4-linux-x64/lib/node_modules/npm \
+        node-v22.23.4-linux-x64/bin/npm \
+        node-v22.23.4-linux-x64/bin/npx && \
+    npm install -g bower polymer-bundler && \
+    rm -rf /root/.npm
 
 # Install latest Chrome stable, needed for chromedriver testing.
 RUN curl -s https://dl-ssl.google.com/linux/linux_signing_key.pub | apt-key add - &&     echo "deb [arch=amd64] http://dl.google.com/linux/chrome/deb/ stable main" >> /etc/apt/sources.list.d/google.list &&     apt-get update && apt-get install -y google-chrome-stable
