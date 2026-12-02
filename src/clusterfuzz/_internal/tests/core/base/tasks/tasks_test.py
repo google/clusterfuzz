@@ -834,6 +834,65 @@ class QueueNameGenerationTest(unittest.TestCase):
         tasks.subscription_name_for_queue('jobs-linux'),
         'jobs-linux-ubuntu-24-04')
 
+  def test_subscription_name_for_os_version_independent_of_env(
+      self, mock_platform, mock_env_get):
+    """Tests explicit OS version overrides environment BASE_OS_VERSION."""
+    del mock_platform
+    mock_env_get.side_effect = lambda key, default='': {
+        'BASE_OS_VERSION': 'ubuntu-24-04',}.get(key, default)
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('preprocess', None),
+        'preprocess')
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('preprocess', ''), 'preprocess')
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('preprocess', 'ubuntu-24-04'),
+        'preprocess-ubuntu-24-04')
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('preprocess-ubuntu-24-04',
+                                               'ubuntu-24-04'),
+        'preprocess-ubuntu-24-04')
+    self.assertEqual(
+        tasks.subscription_name_for_os_version(
+            'preprocess-swarming', 'ubuntu-24-04'), 'preprocess-swarming')
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('postprocess', 'ubuntu-24-04'),
+        'postprocess')
+
+    mock_env_get.side_effect = lambda key, default='': {}.get(key, default)
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('preprocess', 'ubuntu-24-04'),
+        'preprocess-ubuntu-24-04')
+
+  def test_subscription_name_for_os_version_respects_queues_yaml(
+      self, mock_platform, mock_env_get):
+    """Tests explicit OS version still respects queues.yaml allowlist."""
+    del mock_platform
+    with tempfile.TemporaryDirectory() as tmpdir:
+      os.makedirs(os.path.join(tmpdir, 'pubsub'))
+      with open(
+          os.path.join(tmpdir, 'pubsub', 'queues.yaml'), 'w',
+          encoding='utf-8') as handle:
+        handle.write('resources:\n'
+                     '  - name: preprocess\n'
+                     '    type: queue.jinja\n'
+                     '    properties:\n'
+                     '      supported_os_versions:\n'
+                     '        - ubuntu-24-04\n')
+
+      mock_env_get.side_effect = lambda key, default='': {
+          'BASE_OS_VERSION': 'ubuntu-24-04',
+          'CONFIG_DIR_OVERRIDE': tmpdir,}.get(key, default)
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', 'ubuntu-24-04'),
+          'preprocess-ubuntu-24-04')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', 'ubuntu-20-04'),
+          'preprocess')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', None),
+          'preprocess')
+
   def test_default_queue_suffix_mac_no_os_version(self, mock_platform,
                                                   mock_env_get):
     """Tests queue suffix for Mac without an OS version."""

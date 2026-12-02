@@ -235,12 +235,14 @@ def default_queue():
   return regular_queue()
 
 
-def subscription_name_for_queue(queue_name: Optional[str]) -> Optional[str]:
-  """Resolves the OS-versioned Pub/Sub subscription ID for a queue."""
+def subscription_name_for_os_version(
+    queue_name: Optional[str],
+    base_os_version: Optional[str],
+) -> Optional[str]:
+  """Resolves the Pub/Sub subscription ID for a queue and target OS version."""
   if not queue_name:
     return queue_name
 
-  base_os_version = environment.get_value('BASE_OS_VERSION')
   if not base_os_version:
     return queue_name
 
@@ -258,6 +260,12 @@ def subscription_name_for_queue(queue_name: Optional[str]) -> Optional[str]:
     return queue_name
 
   return f'{queue_name}{os_suffix}'
+
+
+def subscription_name_for_queue(queue_name: Optional[str]) -> Optional[str]:
+  """Resolves the OS-versioned Pub/Sub subscription ID for a queue."""
+  return subscription_name_for_os_version(
+      queue_name, environment.get_value('BASE_OS_VERSION'))
 
 
 def _uses_unversioned_subscription(queue_name: str) -> bool:
@@ -319,6 +327,9 @@ def _load_configured_os_versions(
   """Loads supported_os_versions per queue from pubsub/queues.yaml."""
   queues_path = os.path.join(config_dir, 'pubsub', 'queues.yaml')
   if not os.path.isfile(queues_path):
+    logs.warning(
+        f'Queue config not found at {queues_path}; allowing OS-versioned '
+        'subscriptions by default.')
     return None
 
   with open(queues_path, encoding='utf-8') as handle:
