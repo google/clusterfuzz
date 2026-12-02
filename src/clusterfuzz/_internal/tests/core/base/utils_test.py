@@ -750,10 +750,13 @@ class GetInstanceNameTest(unittest.TestCase):
   """Tests for get_instance_name."""
 
   def setUp(self):
-    helpers.patch_environ(self, {})
+    patcher = mock.patch.dict(os.environ, {}, clear=True)
+    self.addCleanup(patcher.stop)
+    patcher.start()
 
   def test_swarming_with_k8s_env_uses_bot_name(self):
-    """Swarming bots use BOT_NAME even when IS_K8S_ENV=True and HOSTNAME is unset."""
+    """Swarming bots use BOT_NAME even when IS_K8S_ENV=True and HOSTNAME is
+    unset."""
     os.environ['SWARMING_BOT'] = 'True'
     os.environ['IS_K8S_ENV'] = 'True'
     os.environ['BOT_NAME'] = 'mac-103-h527'
@@ -766,6 +769,22 @@ class GetInstanceNameTest(unittest.TestCase):
     os.environ['BOT_NAME'] = 'lin-30-h709'
     os.environ['HOSTNAME'] = 'container-hostname'
     self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+  def test_swarming_falls_back_to_hostname_when_bot_name_unset_or_empty(self):
+    """Swarming bots fall back to HOSTNAME when BOT_NAME is unset or empty."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['HOSTNAME'] = 'lin-30-h709'
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+    os.environ['BOT_NAME'] = ''
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+  def test_swarming_empty_when_bot_name_and_hostname_unset(self):
+    """Swarming bots return empty string when both BOT_NAME and HOSTNAME are
+    unset."""
+    os.environ['SWARMING_BOT'] = 'True'
+    self.assertEqual(utils.get_instance_name(), '')
 
   def test_k8s_uses_hostname(self):
     """Non-Swarming Kubernetes pods use HOSTNAME."""
