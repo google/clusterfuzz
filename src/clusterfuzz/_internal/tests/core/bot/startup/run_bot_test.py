@@ -176,7 +176,8 @@ class TaskLoopTest(unittest.TestCase):
   @mock.patch('clusterfuzz._internal.system.environment.is_uworker')
   def test_uworker_clean_exit_skips_fail_wait(
       self, mock_is_uworker, mock_uworker_bot_main, mock_sleep):
-    """Tests that a clean uworker exit (code 0) breaks without sleeping FAIL_WAIT."""
+    """Tests that a clean uworker exit (code 0) breaks without sleeping
+    FAIL_WAIT."""
     mock_is_uworker.return_value = True
     mock_uworker_bot_main.return_value = 0
 
@@ -201,6 +202,37 @@ class TaskLoopTest(unittest.TestCase):
     self.assertFalse(clean_exit)
     self.assertIsNone(payload)
     mock_uworker_bot_main.assert_called_once()
+    mock_sleep.assert_called_once()
+
+  @mock.patch('time.sleep')
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.uworker_bot_main')
+  @mock.patch('clusterfuzz._internal.system.environment.is_uworker')
+  def test_uworker_exception_waits_fail_wait(self, mock_is_uworker,
+                                             mock_uworker_bot_main, mock_sleep):
+    """Tests that a uworker exception sleeps FAIL_WAIT before breaking."""
+    mock_is_uworker.return_value = True
+    mock_uworker_bot_main.side_effect = RuntimeError('uworker failure')
+
+    exception, clean_exit, payload = run_bot.task_loop()
+
+    self.assertIn('RuntimeError: uworker failure', exception)
+    self.assertFalse(clean_exit)
+    self.assertIsNone(payload)
+    mock_uworker_bot_main.assert_called_once()
+    mock_sleep.assert_called_once()
+
+  @mock.patch('time.sleep')
+  @mock.patch('clusterfuzz._internal.system.environment.is_uworker')
+  def test_non_uworker_system_exit_zero_waits_fail_wait(self, mock_is_uworker,
+                                                        mock_sleep):
+    """Tests that SystemExit(0) on a non-uworker still sleeps FAIL_WAIT."""
+    mock_is_uworker.return_value = False
+    self.mock.run.side_effect = SystemExit(0)
+
+    _, clean_exit, payload = run_bot.task_loop()
+
+    self.assertTrue(clean_exit)
+    self.assertIsNone(payload)
     mock_sleep.assert_called_once()
 
 
