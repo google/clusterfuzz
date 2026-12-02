@@ -31,6 +31,7 @@ from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.google_cloud_utils import blobs
 from clusterfuzz._internal.protos import uworker_msg_pb2
 from clusterfuzz._internal.system import environment
+from clusterfuzz._internal.system import process_handler
 from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
 from clusterfuzz._internal.tests.test_libs import untrusted_runner_helpers
@@ -629,3 +630,45 @@ class UpdateTestcaseMemoryToolOptionsTest(unittest.TestCase):
           expected_environ.pop(key, None)
         expected_environ.update(expected_set)
         self.assertEqual(expected_environ, dict(os.environ))
+
+
+class CalculatePerTestTimeoutTest(unittest.TestCase):
+  """Verifies per-test minimization timeout calculation from warmup crashes."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+
+  def test_adds_crash_analysis_overhead_and_buffer(self):
+    """Verifies the timeout equals the slowest warmup crash plus crash analysis
+    time and a 1s buffer when LSAN is disabled."""
+    environment.set_value('LSAN', False)
+
+    timeout = minimize_task._calculate_per_test_timeout(  # pylint: disable=protected-access
+        crash_times=[3.2, 4.7, 4.1],
+        max_timeout=10.0)
+
+    self.assertEqual(timeout, 4.7 + process_handler.CRASH_ANALYSIS_TIME + 1)
+
+  def test_adds_lsan_overhead_when_lsan_enabled(self):
+    """Verifies the timeout also adds LSAN analysis time on top of standard
+    crash analysis time when LSAN is enabled."""
+    environment.set_value('LSAN', True)
+
+    timeout = minimize_task._calculate_per_test_timeout(  # pylint: disable=protected-access
+        crash_times=[3.2, 4.7],
+        max_timeout=10.0)
+
+    self.assertEqual(
+        timeout, 4.7 + process_handler.CRASH_ANALYSIS_TIME +
+        process_handler.LSAN_ANALYSIS_TIME + 1)
+
+  def test_caps_timeout_at_max_timeout(self):
+    """Verifies slow warmup crashes cap the base timeout at the job limit
+    before adding the 1s buffer."""
+    environment.set_value('LSAN', False)
+
+    timeout = minimize_task._calculate_per_test_timeout(  # pylint: disable=protected-access
+        crash_times=[8.5, 9.2],
+        max_timeout=10.0)
+
+    self.assertEqual(timeout, 10.0 + 1)

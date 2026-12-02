@@ -529,8 +529,7 @@ def utask_main(uworker_input: uworker_msg_pb2.Input):  # pylint: disable=no-memb
     test_runner.set_test_expectations(testcase.security_flag, flaky_stack,
                                       saved_unsymbolized_crash_state)
 
-    # Use the max crash time unless this would be greater than the max timeout.
-    test_timeout = min(max(crash_times), max_timeout) + 1
+    test_timeout = _calculate_per_test_timeout(crash_times, max_timeout)
     logs.info(f'Using per-test timeout {test_timeout} (was {max_timeout})')
     test_runner.timeout = test_timeout
 
@@ -1123,6 +1122,25 @@ def check_deadline_exceeded_and_store_partial_minimized_testcase(
                            minimize_task_input, minimize_task_output)
 
   return time.time() > deadline
+
+
+def _calculate_per_test_timeout(crash_times: List[float],
+                                max_timeout: float) -> float:
+  """Returns the per-test minimization timeout, compensating for analysis time.
+
+  Offsets the analysis overhead subtracted by process_handler.run_process so
+  trials keep a 1s buffer above the slowest warmup crash.
+
+  Args:
+    crash_times: Observed warmup crash durations in seconds.
+    max_timeout: Maximum base timeout in seconds.
+
+  Returns:
+    Per-test timeout in seconds.
+  """
+  analysis_time = process_handler.get_crash_analysis_time()
+
+  return min(max(crash_times) + analysis_time, max_timeout) + 1
 
 
 def check_for_initial_crash(test_runner, crash_retries, testcase):
