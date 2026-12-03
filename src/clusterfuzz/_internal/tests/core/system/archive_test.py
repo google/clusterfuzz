@@ -246,3 +246,112 @@ class ArchiveReaderTest(unittest.TestCase):
         self.assertEqual(reader.root_dir(), 'top/sub')
         with helpers.emulate_host_os(ntpath, (archive,)):
           self.assertEqual(reader.root_dir(), 'top/sub')
+
+
+class GetExtractedRegularFilePathTest(unittest.TestCase):
+  """Tests for archive.get_extracted_regular_file_path."""
+
+  def setUp(self):
+    self.temp_dir = tempfile.mkdtemp(prefix='archive_member_path_')
+    self.addCleanup(shell.remove_directory, self.temp_dir)
+    self.output_dir = os.path.join(self.temp_dir, 'output')
+    os.mkdir(self.output_dir)
+
+  def _make_member(self, name, is_dir=False):
+    return archive.ArchiveMemberInfo(
+        name=name, is_dir=is_dir, size_bytes=0, mode=0o644)
+
+  def test_regular_file_at_root(self):
+    """Regular file at output_dir root returns its resolved path."""
+    file_path = os.path.join(self.output_dir, 'index.html')
+    with open(file_path, 'wb') as f:
+      f.write(b'data')
+
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('index.html'))
+    self.assertEqual(result, os.path.realpath(file_path))
+
+  def test_regular_file_in_subdirectory(self):
+    """Regular file inside a subdirectory returns its resolved path."""
+    subdir = os.path.join(self.output_dir, 'assets')
+    os.mkdir(subdir)
+    file_path = os.path.join(subdir, 'crash.js')
+    with open(file_path, 'wb') as f:
+      f.write(b'data')
+
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('assets/crash.js'))
+    self.assertEqual(result, os.path.realpath(file_path))
+
+  def test_directory_member_returns_none(self):
+    """Member marked as is_dir=True returns None."""
+    subdir = os.path.join(self.output_dir, 'assets')
+    os.mkdir(subdir)
+
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('assets/', is_dir=True))
+    self.assertIsNone(result)
+
+  def test_directory_on_disk_with_is_dir_false_returns_none(self):
+    """Directory on disk returns None even when member.is_dir is False."""
+    subdir = os.path.join(self.output_dir, 'assets')
+    os.mkdir(subdir)
+
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('assets', is_dir=False))
+    self.assertIsNone(result)
+
+  def test_missing_file_returns_none(self):
+    """Unextracted member missing from disk returns None."""
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('missing.js'))
+    self.assertIsNone(result)
+
+  def test_traversal_and_absolute_paths_return_none(self):
+    """Members traversing above or outside output_dir return None."""
+    outside_file = os.path.join(self.temp_dir, 'outside.txt')
+    with open(outside_file, 'wb') as f:
+      f.write(b'secret')
+
+    self.assertIsNone(
+        archive.get_extracted_regular_file_path(
+            self.output_dir, self._make_member('../outside.txt')))
+    self.assertIsNone(
+        archive.get_extracted_regular_file_path(
+            self.output_dir, self._make_member(outside_file)))
+
+  def test_symlink_outside_output_dir_returns_none(self):
+    """Symlink pointing outside output_dir returns None."""
+    outside_file = os.path.join(self.temp_dir, 'outside.txt')
+    with open(outside_file, 'wb') as f:
+      f.write(b'secret')
+    link_path = os.path.join(self.output_dir, 'escape.txt')
+    os.symlink(outside_file, link_path)
+
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('escape.txt'))
+    self.assertIsNone(result)
+
+  def test_symlink_to_regular_file_inside_output_dir(self):
+    """Symlink resolving to a regular file inside output_dir returns its path."""
+    target_path = os.path.join(self.output_dir, 'target.js')
+    with open(target_path, 'wb') as f:
+      f.write(b'data')
+    link_path = os.path.join(self.output_dir, 'alias.js')
+    os.symlink(target_path, link_path)
+
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('alias.js'))
+    self.assertEqual(result, os.path.realpath(target_path))
+
+  def test_hard_link_to_outside_file_returns_none(self):
+    """Hard link with st_nlink > 1 returns None."""
+    outside_file = os.path.join(self.temp_dir, 'outside.txt')
+    with open(outside_file, 'wb') as f:
+      f.write(b'secret')
+    hardlink_path = os.path.join(self.output_dir, 'hardlink.txt')
+    os.link(outside_file, hardlink_path)
+
+    result = archive.get_extracted_regular_file_path(
+        self.output_dir, self._make_member('hardlink.txt'))
+    self.assertIsNone(result)

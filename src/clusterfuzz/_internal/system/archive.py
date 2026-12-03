@@ -18,6 +18,7 @@ import dataclasses
 import io
 import os
 import posixpath
+import stat
 import tarfile
 from typing import BinaryIO
 from typing import Callable
@@ -97,6 +98,48 @@ class ArchiveMemberInfo:
   is_dir: bool
   size_bytes: int
   mode: int
+
+
+def get_extracted_regular_file_path(output_dir: Union[str, os.PathLike],
+                                    member: ArchiveMemberInfo) -> Optional[str]:
+  """Returns the on-disk path of an extracted regular file inside `output_dir`.
+
+  Untrusted archive member names may be absolute, contain `..` components, or
+  refer to directories, symlinks, or hard links outside `output_dir`.
+
+  Args:
+    output_dir: Directory where the archive was extracted.
+    member: Archive member metadata from `ArchiveReader.list_members()`.
+
+  Returns:
+    Resolved path to the extracted regular file, or None if `member` is a
+    directory, was not extracted, resolves outside `output_dir`, is not a
+    regular file, or has multiple hard links.
+  """
+  if member.is_dir:
+    return None
+
+  real_output_dir = os.path.realpath(output_dir)
+  file_path = os.path.realpath(os.path.join(real_output_dir, member.name))
+  if not file_path.startswith(real_output_dir + os.sep):
+    logs.warning(
+        f'Skipping archive member outside of {output_dir}: {member.name}.')
+    return None
+
+  try:
+    file_stat = os.lstat(file_path)
+  except OSError:
+    return None
+
+  if not stat.S_ISREG(file_stat.st_mode):
+    return None
+
+  if file_stat.st_nlink != 1:
+    logs.warning(
+        f'Skipping archive member with multiple hard links: {member.name}.')
+    return None
+
+  return file_path
 
 
 class ArchiveReader(abc.ABC):
