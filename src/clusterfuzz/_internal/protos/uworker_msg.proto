@@ -424,6 +424,7 @@ message Output {
   optional string crash_stacktrace_output = 7;
   optional string bot_name = 18;
   optional string platform_id = 19;
+  optional string platform = 21;
 
   optional AnalyzeTaskOutput analyze_task_output = 8;
   optional FuzzTaskOutput fuzz_task_output = 9;

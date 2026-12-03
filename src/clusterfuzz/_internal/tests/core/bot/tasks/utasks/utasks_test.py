@@ -366,6 +366,10 @@ class UworkerMainTest(unittest.TestCase):
     # Asserts that task events were not emitted from main (as these may cause
     # a permission denied error if running in a untrusted worker).
     self.mock.emit.assert_not_called()
+    uploaded_output = (
+        self.mock.serialize_and_upload_uworker_output.call_args[0][0])
+    self.assertEqual(uploaded_output.platform, 'linux')
+    self.assertEqual(uploaded_output.platform_id, 'linux')
 
   def test_uworker_main_without_preprocess_end_time(self):
     """Tests that uworker_main does not record wait duration when

@@ -1201,7 +1201,9 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       timeout_multiplier=get_testcase_timeout_multiplier(
           group.context.timeout_multiplier, crash, group.context.test_timeout),
       minimized_arguments=crash.arguments,
-      trusted=is_trusted)
+      trusted=is_trusted,
+      platform=uworker_output.platform,
+      platform_id=uworker_output.platform_id)
   testcase = data_handler.get_testcase_by_id(testcase_id)
   events.emit(
       events.TestcaseCreationEvent(
