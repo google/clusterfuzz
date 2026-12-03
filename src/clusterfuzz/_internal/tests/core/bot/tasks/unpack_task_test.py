@@ -225,8 +225,11 @@ class ExecuteTaskIntegrationTest(UnpackTaskTestBase):
     unpack_task.execute_task(metadata_id, JOB_NAME)
     return archive_key
 
-  def _assert_testcases_created(self, archive_filename, archive_key,
-                                expected_testcases):
+  def _assert_testcases_created(self,
+                                archive_filename,
+                                archive_key,
+                                expected_testcases,
+                                expected_trusted=False):
     """Asserts that exactly |expected_testcases| ({filename: contents}) were
     created from the archive, with their metadata and analyze tasks."""
     testcases = list(data_types.Testcase.query())
@@ -241,6 +244,7 @@ class ExecuteTaskIntegrationTest(UnpackTaskTestBase):
       self.assertEqual(archive_filename, testcase.archive_filename)
       self.assertEqual(data_types.ArchiveStatus.NONE, testcase.archive_state)
       self.assertEqual('Pending', testcase.status)
+      self.assertEqual(expected_trusted, testcase.trusted)
 
     # The archive's upload metadata is replaced by one per testcase.
     upload_metadata = list(data_types.TestcaseUploadMetadata.query())
@@ -308,14 +312,38 @@ class ExecuteTaskIntegrationTest(UnpackTaskTestBase):
     })
 
   def test_trusted_bundle_propagates_trusted_flag(self):
-    """Tests that trusted=True on BundledArchiveMetadata propagates to testcases."""
+    """Tests that trusted=True on BundledArchiveMetadata propagates to all
+    unpacked testcases."""
     with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
       zip_file.writestr('testcase1', b'testcase 1')
+      zip_file.writestr('dir/testcase2', b'testcase 2')
 
     archive_key = self._execute('bundle.zip', trusted=True)
 
-    self._assert_testcases_created('bundle.zip', archive_key, {
-        'testcase1': b'testcase 1',
-    })
-    testcases = list(data_types.Testcase.query())
-    self.assertTrue(all(testcase.trusted for testcase in testcases))
+    self._assert_testcases_created(
+        'bundle.zip',
+        archive_key, {
+            'testcase1': b'testcase 1',
+            'testcase2': b'testcase 2',
+        },
+        expected_trusted=True)
+
+  def test_legacy_bundle_metadata_without_trusted_defaults_untrusted(self):
+    """Tests that pre-deploy BundledArchiveMetadata with trusted=None stays
+    untrusted."""
+    with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
+      zip_file.writestr('testcase1', b'testcase 1')
+
+    archive_key = blobs.write_blob(self._archive_path('bundle.zip'))
+    metadata_id = self._create_metadata('bundle.zip', archive_key, trusted=None)
+    self.assertIsNone(
+        data_types.BundledArchiveMetadata.get_by_id(int(metadata_id)).trusted)
+
+    unpack_task.execute_task(metadata_id, JOB_NAME)
+
+    self._assert_testcases_created(
+        'bundle.zip',
+        archive_key, {
+            'testcase1': b'testcase 1',
+        },
+        expected_trusted=False)

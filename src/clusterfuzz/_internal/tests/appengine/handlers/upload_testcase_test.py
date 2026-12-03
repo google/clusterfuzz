@@ -885,7 +885,17 @@ class UploadOAuthTest(unittest.TestCase):
                           multiple=False,
                           filename='input'):
     """Uploads a testcase to a new job on |platform|, in a Chrome deployment
-    where only Linux jobs support untrusted workloads."""
+    where only Linux jobs support untrusted workloads.
+
+    Args:
+      platform: Target job platform name (e.g. 'LINUX', 'MAC', 'WINDOWS').
+      trusted_agreement: Whether to include the signed trusted agreement text.
+      multiple: Whether to mark the upload as a multi-testcase archive bundle.
+      filename: Uploaded filename (e.g. 'input' or 'bundle.zip').
+
+    Returns:
+      The Flask test client response for the upload POST request.
+    """
     test_helpers.patch(self, [
         'clusterfuzz._internal.base.utils.is_chromium',
         'clusterfuzz._internal.base.tasks.task_utils.'
@@ -951,6 +961,29 @@ class UploadOAuthTest(unittest.TestCase):
     metadata = data_types.BundledArchiveMetadata.query().get()
     self.assertIsNotNone(metadata)
     self.assertTrue(metadata.trusted)
+
+  def test_linux_bundled_archive_upload_stays_untrusted(self):
+    """Tests that Linux bundled uploads stay untrusted even with the
+    agreement."""
+    response = self._upload_to_platform(
+        'LINUX', trusted_agreement=True, multiple=True, filename='bundle.zip')
+    self.assertEqual(200, response.status_code, response.data)
+    metadata = data_types.BundledArchiveMetadata.query().get()
+    self.assertIsNotNone(metadata)
+    self.assertFalse(metadata.trusted)
+
+  def test_windows_bundled_archive_upload_without_agreement_is_rejected(self):
+    """Tests that non-Linux bundled uploads without the agreement are rejected
+    before creating metadata or enqueueing unpack."""
+    response = self._upload_to_platform(
+        'WINDOWS',
+        trusted_agreement=False,
+        multiple=True,
+        filename='bundle.zip')
+    self.assertEqual(400, response.status_code, response.data)
+    self.assertIsNone(data_types.BundledArchiveMetadata.query().get())
+    self.assertIsNone(data_types.TestcaseUploadMetadata.query().get())
+    self.mock.add_task.assert_not_called()
 
 
 # pylint: disable=protected-access
