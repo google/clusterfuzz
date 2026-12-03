@@ -74,14 +74,15 @@ class UnpackTaskTestBase(unittest.TestCase):
   def _archive_path(self, archive_filename):
     return os.path.join(self.temp_dir, archive_filename)
 
-  def _create_metadata(self, archive_filename, blobstore_key):
+  def _create_metadata(self, archive_filename, blobstore_key, trusted=False):
     """Creates the bundle and upload metadata, as upload_testcase does."""
     metadata = data_types.BundledArchiveMetadata(
         blobstore_key=blobstore_key,
         job_type=JOB_NAME,
         job_queue='jobs-linux',
         archive_filename=archive_filename,
-        uploader_email=UPLOADER_EMAIL)
+        uploader_email=UPLOADER_EMAIL,
+        trusted=trusted)
     metadata.put()
     data_types.TestcaseUploadMetadata(
         blobstore_key=blobstore_key,
@@ -215,16 +216,20 @@ class ExecuteTaskIntegrationTest(UnpackTaskTestBase):
     os.environ['TEST_BLOBS_BUCKET'] = 'blobs-bucket'
     storage.create_bucket_if_needed('blobs-bucket')
 
-  def _execute(self, archive_filename):
+  def _execute(self, archive_filename, trusted=False):
     """Uploads the archive to blob storage and runs the unpack task, like a
     multiple testcase upload does."""
     archive_key = blobs.write_blob(self._archive_path(archive_filename))
-    metadata_id = self._create_metadata(archive_filename, archive_key)
+    metadata_id = self._create_metadata(
+        archive_filename, archive_key, trusted=trusted)
     unpack_task.execute_task(metadata_id, JOB_NAME)
     return archive_key
 
-  def _assert_testcases_created(self, archive_filename, archive_key,
-                                expected_testcases):
+  def _assert_testcases_created(self,
+                                archive_filename,
+                                archive_key,
+                                expected_testcases,
+                                expected_trusted=False):
     """Asserts that exactly |expected_testcases| ({filename: contents}) were
     created from the archive, with their metadata and analyze tasks."""
     testcases = list(data_types.Testcase.query())
@@ -239,6 +244,7 @@ class ExecuteTaskIntegrationTest(UnpackTaskTestBase):
       self.assertEqual(archive_filename, testcase.archive_filename)
       self.assertEqual(data_types.ArchiveStatus.NONE, testcase.archive_state)
       self.assertEqual('Pending', testcase.status)
+      self.assertEqual(expected_trusted, testcase.trusted)
 
     # The archive's upload metadata is replaced by one per testcase.
     upload_metadata = list(data_types.TestcaseUploadMetadata.query())
@@ -304,3 +310,40 @@ class ExecuteTaskIntegrationTest(UnpackTaskTestBase):
     self._assert_testcases_created('bundle.zip', archive_key, {
         'testcase1': b'testcase 1',
     })
+
+  def test_trusted_bundle_propagates_trusted_flag(self):
+    """Tests that trusted=True on BundledArchiveMetadata propagates to all
+    unpacked testcases."""
+    with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
+      zip_file.writestr('testcase1', b'testcase 1')
+      zip_file.writestr('dir/testcase2', b'testcase 2')
+
+    archive_key = self._execute('bundle.zip', trusted=True)
+
+    self._assert_testcases_created(
+        'bundle.zip',
+        archive_key, {
+            'testcase1': b'testcase 1',
+            'testcase2': b'testcase 2',
+        },
+        expected_trusted=True)
+
+  def test_legacy_bundle_metadata_without_trusted_defaults_untrusted(self):
+    """Tests that pre-deploy BundledArchiveMetadata with trusted=None stays
+    untrusted."""
+    with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
+      zip_file.writestr('testcase1', b'testcase 1')
+
+    archive_key = blobs.write_blob(self._archive_path('bundle.zip'))
+    metadata_id = self._create_metadata('bundle.zip', archive_key, trusted=None)
+    self.assertIsNone(
+        data_types.BundledArchiveMetadata.get_by_id(int(metadata_id)).trusted)
+
+    unpack_task.execute_task(metadata_id, JOB_NAME)
+
+    self._assert_testcases_created(
+        'bundle.zip',
+        archive_key, {
+            'testcase1': b'testcase 1',
+        },
+        expected_trusted=False)

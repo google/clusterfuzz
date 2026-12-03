@@ -895,9 +895,23 @@ class UploadOAuthTest(unittest.TestCase):
                          data_handler.get_fuzz_target('libFuzzer_proj_target')
                          ._to_dict())
 
-  def _upload_to_platform(self, platform, trusted_agreement):
+  def _upload_to_platform(self,
+                          platform,
+                          trusted_agreement,
+                          multiple=False,
+                          filename='input'):
     """Uploads a testcase to a new job on |platform|, in a Chrome deployment
-    where only Linux jobs support untrusted workloads."""
+    where only Linux jobs support untrusted workloads.
+
+    Args:
+      platform: Target job platform name (e.g. 'LINUX', 'MAC', 'WINDOWS').
+      trusted_agreement: Whether to include the signed trusted agreement text.
+      multiple: Whether to mark the upload as a multi-testcase archive bundle.
+      filename: Uploaded filename (e.g. 'input' or 'bundle.zip').
+
+    Returns:
+      The Flask test client response for the upload POST request.
+    """
     test_helpers.patch(self, [
         'clusterfuzz._internal.base.utils.is_chromium',
         'clusterfuzz._internal.base.tasks.task_utils.'
@@ -905,6 +919,7 @@ class UploadOAuthTest(unittest.TestCase):
     ])
     self.mock.is_chromium.return_value = True
     self.mock.is_remotely_executing_utasks.return_value = True
+    self.mock.get_blob_info.return_value.filename = filename
 
     email = 'uploader@email'
     data_types.Config(privileged_users=email).put()
@@ -924,8 +939,10 @@ class UploadOAuthTest(unittest.TestCase):
         'job': job_name,
         'target': 'target',
         'revision': '1337',
-        'file': (io.BytesIO(b'contents'), 'file'),
+        'file': (io.BytesIO(b'contents'), filename),
     }
+    if multiple:
+      data['multiple'] = 'true'
     if trusted_agreement:
       data['trustedAgreement'] = upload_testcase.TRUSTED_AGREEMENT_TEXT
     with self.app.test_client() as client:
@@ -951,6 +968,38 @@ class UploadOAuthTest(unittest.TestCase):
     """Tests that uploads to jobs without uworkers require the agreement."""
     response = self._upload_to_platform('WINDOWS', trusted_agreement=False)
     self.assertEqual(400, response.status_code, response.data)
+
+  def test_bundled_archive_upload_persists_trusted(self):
+    """Tests that bundled archive uploads persist trusted on metadata."""
+    response = self._upload_to_platform(
+        'MAC', trusted_agreement=True, multiple=True, filename='bundle.zip')
+    self.assertEqual(200, response.status_code, response.data)
+    metadata = data_types.BundledArchiveMetadata.query().get()
+    self.assertIsNotNone(metadata)
+    self.assertTrue(metadata.trusted)
+
+  def test_linux_bundled_archive_upload_stays_untrusted(self):
+    """Tests that Linux bundled uploads stay untrusted even with the
+    agreement."""
+    response = self._upload_to_platform(
+        'LINUX', trusted_agreement=True, multiple=True, filename='bundle.zip')
+    self.assertEqual(200, response.status_code, response.data)
+    metadata = data_types.BundledArchiveMetadata.query().get()
+    self.assertIsNotNone(metadata)
+    self.assertFalse(metadata.trusted)
+
+  def test_windows_bundled_archive_upload_without_agreement_is_rejected(self):
+    """Tests that non-Linux bundled uploads without the agreement are rejected
+    before creating metadata or enqueueing unpack."""
+    response = self._upload_to_platform(
+        'WINDOWS',
+        trusted_agreement=False,
+        multiple=True,
+        filename='bundle.zip')
+    self.assertEqual(400, response.status_code, response.data)
+    self.assertIsNone(data_types.BundledArchiveMetadata.query().get())
+    self.assertIsNone(data_types.TestcaseUploadMetadata.query().get())
+    self.mock.add_task.assert_not_called()
 
 
 # pylint: disable=protected-access
