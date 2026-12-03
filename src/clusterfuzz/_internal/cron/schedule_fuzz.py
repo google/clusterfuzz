@@ -16,8 +16,10 @@
 from abc import ABC
 from abc import abstractmethod
 import collections
+import json
 import random
 import time
+from typing import Optional
 
 from google.cloud import monitoring_v3
 
@@ -35,14 +37,21 @@ from clusterfuzz._internal.google_cloud_utils import credentials
 from clusterfuzz._internal.metrics import logs
 
 
+def _format_monitoring_filter_literal(value: str) -> str:
+  """Formats a string literal for Cloud Monitoring filter expressions."""
+  return json.dumps(str(value))
+
+
 @memoize.wrap(memoize.InMemory(60))
 def get_queue_size(creds, project_id, subscription_id):
   """Returns the size of the queue (unacked messages)."""
   # TODO(metzman): Not all of these are fuzz_tasks. Deal with that.
   metric = 'pubsub.googleapis.com/subscription/num_undelivered_messages'
+  project_literal = _format_monitoring_filter_literal(project_id)
+  subscription_literal = _format_monitoring_filter_literal(subscription_id)
   query_filter = (f'metric.type="{metric}" AND '
-                  f'resource.labels.project_id="{project_id}" AND '
-                  f'resource.labels.subscription_id="{subscription_id}"')
+                  f'resource.labels.project_id={project_literal} AND '
+                  f'resource.labels.subscription_id={subscription_literal}')
   time_now = time.time()
   # Get the last 5 minutes.
   time_interval = monitoring_v3.TimeInterval(
@@ -74,6 +83,10 @@ class BaseFuzzTaskProvider(ABC):
   def get_fuzz_tasks(self, num_tasks: int) -> list[tasks.Task]:
     """Returns a list of fuzz tasks."""
 
+  @abstractmethod
+  def get_active_os_versions(self) -> set[Optional[str]]:
+    """Returns distinct base OS versions across positive-weight candidates."""
+
 
 class FuzzTaskCandidate:
   """Data class that holds more info about FuzzerJobs than the ndb.Models do.
@@ -101,76 +114,136 @@ class FuzzTaskCandidate:
         base_os_version=self.base_os_version)
 
 
+def _positive_weight_candidates(
+    candidates: list[FuzzTaskCandidate]) -> list[FuzzTaskCandidate]:
+  """Returns candidates with strictly positive numeric weights."""
+  return [
+      candidate for candidate in candidates
+      if candidate.weight and candidate.weight > 0
+  ]
+
+
+def _active_os_versions_for_candidates(
+    candidates: list[FuzzTaskCandidate]) -> set[Optional[str]]:
+  """Returns distinct base OS versions for candidates with positive weight."""
+  return {
+      candidate.base_os_version
+      for candidate in _positive_weight_candidates(candidates)
+  }
+
+
+def _select_weighted_candidates(
+    candidates: list[FuzzTaskCandidate],
+    num_tasks: int,
+) -> list[FuzzTaskCandidate]:
+  """Samples weighted fuzz task candidates with strictly positive weights."""
+  positive_candidates = _positive_weight_candidates(candidates)
+  if not positive_candidates or num_tasks <= 0:
+    return []
+  weights = [candidate.weight for candidate in positive_candidates]
+  return random.choices(positive_candidates, weights=weights, k=num_tasks)
+
+
+def _resolve_ossfuzz_base_os_version(
+    project: Optional[data_types.OssFuzzProject],
+    job: data_types.Job,
+) -> Optional[str]:
+  """Resolves an OSS-Fuzz candidate base OS version, prioritizing project."""
+  if project and project.base_os_version:
+    return project.base_os_version
+  if job.base_os_version:
+    return job.base_os_version
+  return None
+
+
 class OssfuzzFuzzTaskProvider(BaseFuzzTaskProvider):
   """Fuzz task provider for OSS-Fuzz."""
 
-  def get_fuzz_tasks(self, num_tasks: int) -> list[tasks.Task]:
-    # TODO(metzman): Handle high end.
-    # A job's weight is determined by its own weight and the weight of the
-    # project is a part of. First get project weights.
+  def __init__(self):
+    self._candidates: Optional[list[FuzzTaskCandidate]] = None
+
+  def _get_candidates(self) -> list[FuzzTaskCandidate]:
+    """Returns cached weighted fuzz task candidates, loading once on demand."""
+    if self._candidates is None:
+      self._candidates = self._load_candidates()
+    return self._candidates
+
+  def get_active_os_versions(self) -> set[Optional[str]]:
+    """Returns distinct base OS versions across positive-weight candidates."""
+    return _active_os_versions_for_candidates(self._get_candidates())
+
+  def _load_candidates(self) -> list[FuzzTaskCandidate]:
+    """Loads and weights OSS-Fuzz fuzz task candidates from Datastore."""
     projects = list(
         ndb_utils.get_all_from_query(data_types.OssFuzzProject.query()))
 
     logs.info(f'Got {len(projects)} projects.')
-    total_cpu_weight = sum(project.cpu_weight for project in projects)
-    project_weights = {}
-    for project in projects:
-      project_weight = project.cpu_weight / total_cpu_weight
-      project_weights[project.name] = project_weight
+    project_cpu_weights = {
+        project.name: max(0.0, project.cpu_weight or 0.0)
+        for project in projects
+    }
+    total_cpu_weight = sum(project_cpu_weights.values())
+    if total_cpu_weight <= 0:
+      return []
 
+    project_weights = {
+        name: cpu_weight / total_cpu_weight
+        for name, cpu_weight in project_cpu_weights.items()
+    }
     projects_by_name = {project.name: project for project in projects}
 
-    # Then get FuzzTaskCandidate weights.
     logs.info('Getting jobs.')
-    # TODO(metzman): Handle cases where jobs are fuzzed by multiple fuzzers.
     candidates_by_job = {}
     for job in ndb_utils.get_all_from_query(data_types.Job.query()):
       project = projects_by_name.get(job.project)
-      base_os_version = None
-      if project and project.base_os_version:
-        base_os_version = project.base_os_version
-      elif job.base_os_version:
-        base_os_version = job.base_os_version
-
+      base_os_version = _resolve_ossfuzz_base_os_version(project, job)
       candidates_by_job[job.name] = FuzzTaskCandidate(
           job=job.name, project=job.project, base_os_version=base_os_version)
 
-    fuzzer_job_weight_by_project = collections.defaultdict(int)
+    fuzzer_job_weight_by_project = collections.defaultdict(float)
     fuzz_task_candidates = []
     fuzzer_job_query = ndb_utils.get_all_from_query(
         data_types.FuzzerJob.query())
 
-    # TODO(metzman): Refactor this to use richer types and less primitives.
     for fuzzer_job in fuzzer_job_query:
-      fuzz_task_candidate = candidates_by_job[fuzzer_job.job].copy()
+      candidate_template = candidates_by_job.get(fuzzer_job.job)
+      if candidate_template is None:
+        logs.warning(f'Skipping FuzzerJob for unknown job {fuzzer_job.job}.')
+        continue
+      actual_weight = max(0.0, fuzzer_job.actual_weight or 0.0)
+      fuzz_task_candidate = candidate_template.copy()
       fuzz_task_candidate.fuzzer = fuzzer_job.fuzzer
-      fuzz_task_candidate.weight = fuzzer_job.actual_weight
+      fuzz_task_candidate.weight = actual_weight
       fuzz_task_candidates.append(fuzz_task_candidate)
 
-      fuzzer_job_weight_by_project[fuzz_task_candidate.project] += (
-          fuzzer_job.actual_weight)
+      fuzzer_job_weight_by_project[fuzz_task_candidate.project] += actual_weight
 
     for fuzz_task_candidate in fuzz_task_candidates:
-      project_weight = project_weights.get(fuzz_task_candidate.project, None)
+      project_weight = project_weights.get(fuzz_task_candidate.project)
       if project_weight is None:
-        logs.info(f'No project weight for {fuzz_task_candidate.project}.'
+        logs.info(f'No project weight for {fuzz_task_candidate.project}. '
                   'Not scheduling.')
         fuzz_task_candidate.weight = 0
         continue
       total_project_weight = fuzzer_job_weight_by_project[
           fuzz_task_candidate.project]
+      if total_project_weight <= 0:
+        fuzz_task_candidate.weight = 0
+        continue
       fuzz_task_candidate.weight = (
           fuzz_task_candidate.weight / total_project_weight) * project_weight
 
-    # Prepare lists for random.choice
-    weights = []
-    for fuzz_task_candidate in fuzz_task_candidates:
-      weights.append(fuzz_task_candidate.weight)
+    return fuzz_task_candidates
+
+  def get_fuzz_tasks(self, num_tasks: int) -> list[tasks.Task]:
+    """Returns weighted fuzz tasks for OSS-Fuzz."""
+    choices = _select_weighted_candidates(self._get_candidates(), num_tasks)
+    if not choices:
+      return []
 
     logs.info(f'Scheduling {num_tasks} fuzz tasks for OSS-Fuzz.')
 
-    choices = random.choices(fuzz_task_candidates, weights=weights, k=num_tasks)
-    fuzz_tasks = [
+    return [
         tasks.Task(
             'fuzz',
             fuzz_task_candidate.fuzzer,
@@ -178,10 +251,6 @@ class OssfuzzFuzzTaskProvider(BaseFuzzTaskProvider):
             extra_info={'base_os_version': fuzz_task_candidate.base_os_version})
         for fuzz_task_candidate in choices
     ]
-    # TODO(metzman): Use number of targets even though weight
-    # implicitly includes this often.
-    # TODO(metzman): Remove the queue stuff if it's uneeded for Chrome.
-    return fuzz_tasks
 
 
 class ChromeFuzzTaskProvider(BaseFuzzTaskProvider):
@@ -192,17 +261,19 @@ class ChromeFuzzTaskProvider(BaseFuzzTaskProvider):
   def __init__(self, jobs: list[data_types.Job]):
     self._candidates = _create_candidates_from_jobs(jobs)
 
+  def get_active_os_versions(self) -> set[Optional[str]]:
+    """Returns distinct base OS versions across positive-weight candidates."""
+    return _active_os_versions_for_candidates(self._candidates)
+
   def get_fuzz_tasks(self, num_tasks: int) -> list[tasks.Task]:
     """Returns fuzz tasks for chrome, weighted by job weight."""
     logs.info('Getting jobs for Chrome.')
-
-    weights = [candidate.weight for candidate in self._candidates]
     logs.info(f'Scheduling {num_tasks} fuzz tasks for Chrome.')
 
-    if not self._candidates:
+    choices = _select_weighted_candidates(self._candidates, num_tasks)
+    if not choices:
       return []
 
-    choices = random.choices(self._candidates, weights=weights, k=num_tasks)
     fuzz_tasks = [
         tasks.Task(
             'fuzz',
@@ -231,16 +302,47 @@ def _get_swarming_jobs():
   ]
 
 
-def _remaining_queue_capacity(queue: PubSubTaskQueue) -> int:
+def _resolve_subscriptions_for_queue(
+    queue_name: str,
+    active_os_versions: set[Optional[str]],
+) -> tuple[str, ...]:
+  """Resolves deduplicated Pub/Sub subscription IDs for candidate OSes."""
+  if not active_os_versions:
+    return (queue_name,) if queue_name else ()
+
+  subscriptions = {
+      tasks.subscription_name_for_os_version(queue_name, os_version)
+      for os_version in active_os_versions
+  }
+  return tuple(sorted(sub for sub in subscriptions if sub))
+
+
+def _remaining_queue_capacity(
+    queue: PubSubTaskQueue,
+    provider: BaseFuzzTaskProvider,
+) -> int:
   """Returns the remaining capacity of the given queue."""
+  target_size = queue.get_max_target_size()
+  if target_size <= 0:
+    logs.info(f'Queue {queue.name} target size is {target_size}. '
+              'Skipping capacity check.')
+    return 0
+
   project = utils.get_application_id()
   creds = credentials.get_default()[0]
-  preprocess_queue_size = get_queue_size(creds, project, queue.name)
-
-  target_size = queue.get_max_target_size()
+  subscriptions = _resolve_subscriptions_for_queue(
+      queue.name, provider.get_active_os_versions())
+  sizes_by_subscription = {
+      subscription_id: get_queue_size(creds, project, subscription_id)
+      for subscription_id in subscriptions
+  }
+  preprocess_queue_size = max(sizes_by_subscription.values(), default=0)
 
   num_tasks = target_size - preprocess_queue_size
-  logs.info(f'Queue {queue.name} size: {preprocess_queue_size}. '
+  subscriptions_display = ', '.join(
+      f'{sub}={size}' for sub, size in sizes_by_subscription.items())
+  logs.info(f'Queue {queue.name} size: {preprocess_queue_size} '
+            f'(subscriptions: {subscriptions_display}). '
             f'Target: {target_size}. Needed: {num_tasks}.')
 
   return num_tasks
@@ -249,7 +351,7 @@ def _remaining_queue_capacity(queue: PubSubTaskQueue) -> int:
 def _fill_queue(queue: PubSubTaskQueue, provider: BaseFuzzTaskProvider):
   """Fills the given queue with tasks from the provider."""
   start = time.time()
-  num_tasks = _remaining_queue_capacity(queue)
+  num_tasks = _remaining_queue_capacity(queue, provider)
 
   if num_tasks <= 0:
     logs.info('Queue size met or exceeded. Not scheduling tasks.')
