@@ -1105,9 +1105,11 @@ def _utask_main(uworker_input):
       uworker_input.corpus_pruning_task_input.cross_pollinate_fuzzers)
   context = Context(uworker_input, fuzz_target, cross_pollinate_fuzzers)
 
-  if uworker_input.global_blacklisted_functions:
+  if uworker_input.setup_input.global_blacklisted_functions:
     leak_blacklist.copy_global_to_local_blacklist(
-        uworker_input.corpus_task_input.global_blacklisted_functions)
+        uworker_input.setup_input.global_blacklisted_functions)
+  elif environment.get_value('LSAN'):
+    leak_blacklist.create_empty_local_blacklist()
 
   uworker_output = None
   try:
@@ -1268,8 +1270,9 @@ def _utask_preprocess(fuzzer_name, job_type, uworker_env):
 
   if environment.get_value('LSAN'):
     # Copy global blacklist into local suppressions file if LSan is enabled.
+    project_name = data_handler.get_project_name(job_type)
     setup_input.global_blacklisted_functions.extend(
-        leak_blacklist.get_global_blacklisted_functions())
+        leak_blacklist.get_global_blacklisted_functions(project_name))
 
   if uworker_env is None:
     uworker_env = {}

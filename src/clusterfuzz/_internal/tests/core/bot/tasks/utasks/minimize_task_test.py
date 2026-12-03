@@ -23,6 +23,7 @@ from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.bot.fuzzers import init as fuzzers_init
 from clusterfuzz._internal.bot.minimizer import errors as minimizer_errors
+from clusterfuzz._internal.bot.tasks import setup
 from clusterfuzz._internal.bot.tasks.utasks import minimize_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.datastore import data_handler
@@ -30,6 +31,7 @@ from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.google_cloud_utils import blobs
 from clusterfuzz._internal.protos import uworker_msg_pb2
 from clusterfuzz._internal.system import environment
+from clusterfuzz._internal.system import process_handler
 from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
 from clusterfuzz._internal.tests.test_libs import untrusted_runner_helpers
@@ -473,3 +475,200 @@ class UpdateTestcaseTest(unittest.TestCase):
     minimize_task.update_testcase(output)
     testcase = testcase.key.get()
     self.assertEqual(gestures, testcase.gestures)
+
+
+class UpdateTestcaseMemoryToolOptionsTest(unittest.TestCase):
+  """Tests for _update_testcase_memory_tool_options."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, ['clusterfuzz._internal.metrics.logs.error'])
+    self.testcase = data_types.Testcase()
+    self.environ_before = dict(os.environ)
+
+  def _update(self, memory_tool_options):
+    minimize_task._update_testcase_memory_tool_options(  # pylint: disable=protected-access
+        self.testcase, memory_tool_options)
+
+  def test_memory_tool_options(self):
+    """Test that memory tool options are stored as before, without changing the
+    environment."""
+    self._update({
+        'ASAN_OPTIONS': 'redzone=64:symbolize=1',
+        'UBSAN_OPTIONS': '',
+    })
+    self.assertEqual({
+        'ASAN_OPTIONS': {
+            'redzone': 64,
+            'symbolize': 1
+        },
+        'UBSAN_OPTIONS': {},
+    }, self.testcase.get_metadata('env'))
+    self.assertEqual(self.environ_before, dict(os.environ))
+    self.mock.error.assert_not_called()
+
+  def test_unexpected_variable(self):
+    """Test that variables other than memory tool options are dropped and that
+    the environment is not changed."""
+    self._update({
+        'CF_TRIAGE_MARKER': 'marker=1',
+        'ASAN_OPTIONS': 'redzone=64',
+    })
+    self.assertEqual({
+        'ASAN_OPTIONS': {
+            'redzone': 64
+        }
+    }, self.testcase.get_metadata('env'))
+    self.assertNotIn('CF_TRIAGE_MARKER', os.environ)
+    self.assertEqual(self.environ_before, dict(os.environ))
+    self.mock.error.assert_called_once()
+
+  def test_only_unexpected_variables(self):
+    """Test that no env metadata is stored if only unexpected variables are
+    passed."""
+    self._update({'CF_TRIAGE_MARKER': 'marker=1'})
+    self.assertIsNone(self.testcase.get_metadata('env'))
+    self.assertEqual(self.environ_before, dict(os.environ))
+
+  def test_malformed_value(self):
+    """Test that a malformed value does not raise and is not stored."""
+    self._update({
+        'ASAN_OPTIONS': 'marker',
+        'UBSAN_OPTIONS': 'halt_on_error=1',
+    })
+    self.assertEqual({
+        'UBSAN_OPTIONS': {
+            'halt_on_error': 1
+        }
+    }, self.testcase.get_metadata('env'))
+    self.assertEqual(self.environ_before, dict(os.environ))
+    self.mock.error.assert_called_once()
+
+  def test_non_string_value(self):
+    """Test that a value that is not a string does not raise and is not
+    stored."""
+    self._update({
+        'ASAN_OPTIONS': b'\xff',
+        'UBSAN_OPTIONS': 'halt_on_error=1',
+    })
+    self.assertEqual({
+        'UBSAN_OPTIONS': {
+            'halt_on_error': 1
+        }
+    }, self.testcase.get_metadata('env'))
+    self.assertEqual(self.environ_before, dict(os.environ))
+    self.mock.error.assert_called_once()
+
+  def test_rejected_value(self):
+    """Test that a value with an invalid character or an invalid option name
+    is dropped, without changing the environment."""
+    for value in ('a=b\x00c', 'a=1\nb=2', '=1',
+                  '__type__=date:year=2020:month=1:day=1'):
+      with self.subTest(value=value):
+        self.testcase = data_types.Testcase()
+        self.mock.error.reset_mock()
+        self._update({
+            'ASAN_OPTIONS': value,
+            'UBSAN_OPTIONS': 'halt_on_error=1',
+        })
+        self.assertEqual({
+            'UBSAN_OPTIONS': {
+                'halt_on_error': 1
+            }
+        }, self.testcase.get_metadata('env'))
+        self.assertEqual(self.environ_before, dict(os.environ))
+        self.mock.error.assert_called_once()
+
+  def test_round_trip_with_setup(self):
+    """Test that whatever is stored can be applied by setup without raising,
+    that only the stored memory tool options change the environment, and that
+    the default options are used exactly when nothing valid was stored."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.system.environment.'
+        'reset_current_memory_tool_options',
+    ])
+    cases = [
+        ('valid', {
+            'ASAN_OPTIONS': 'redzone=64',
+            'UBSAN_OPTIONS': '',
+        }, False, {
+            'ASAN_OPTIONS': 'redzone=64'
+        }, ['UBSAN_OPTIONS']),
+        ('mixed', {
+            'CF_TRIAGE_MARKER': 'marker=1',
+            'ASAN_OPTIONS': 'a=b\x00c',
+            'UBSAN_OPTIONS': 'halt_on_error=1',
+        }, False, {
+            'UBSAN_OPTIONS': 'halt_on_error=1'
+        }, ['ASAN_OPTIONS', 'CF_TRIAGE_MARKER']),
+        ('only_invalid', {
+            'CF_TRIAGE_MARKER': 'marker=1',
+            'ASAN_OPTIONS': '=1',
+            'MSAN_OPTIONS': 'a=1\nb=2',
+        }, True, {}, ['ASAN_OPTIONS', 'MSAN_OPTIONS', 'CF_TRIAGE_MARKER']),
+    ]
+    for (name, memory_tool_options, expect_reset, expected_set,
+         expected_absent) in cases:
+      with self.subTest(name=name):
+        os.environ.clear()
+        os.environ.update(self.environ_before)
+        self.testcase = data_types.Testcase()
+        self.mock.reset_current_memory_tool_options.reset_mock()
+        self._update(memory_tool_options)
+        setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+        self.assertEqual(expect_reset,
+                         self.mock.reset_current_memory_tool_options.called)
+        if expect_reset:
+          self.mock.reset_current_memory_tool_options.assert_called_once()
+
+        for key, value in expected_set.items():
+          self.assertEqual(value, os.environ.get(key))
+        for key in expected_absent:
+          self.assertNotIn(key, os.environ)
+        expected_environ = dict(self.environ_before)
+        for key in expected_absent:
+          expected_environ.pop(key, None)
+        expected_environ.update(expected_set)
+        self.assertEqual(expected_environ, dict(os.environ))
+
+
+class CalculatePerTestTimeoutTest(unittest.TestCase):
+  """Verifies per-test minimization timeout calculation from warmup crashes."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+
+  def test_adds_crash_analysis_overhead_and_buffer(self):
+    """Verifies the timeout equals the slowest warmup crash plus crash analysis
+    time and a 1s buffer when LSAN is disabled."""
+    environment.set_value('LSAN', False)
+
+    timeout = minimize_task._calculate_per_test_timeout(  # pylint: disable=protected-access
+        crash_times=[3.2, 4.7, 4.1],
+        max_timeout=10.0)
+
+    self.assertEqual(timeout, 4.7 + process_handler.CRASH_ANALYSIS_TIME + 1)
+
+  def test_adds_lsan_overhead_when_lsan_enabled(self):
+    """Verifies the timeout also adds LSAN analysis time on top of standard
+    crash analysis time when LSAN is enabled."""
+    environment.set_value('LSAN', True)
+
+    timeout = minimize_task._calculate_per_test_timeout(  # pylint: disable=protected-access
+        crash_times=[3.2, 4.7],
+        max_timeout=10.0)
+
+    self.assertEqual(
+        timeout, 4.7 + process_handler.CRASH_ANALYSIS_TIME +
+        process_handler.LSAN_ANALYSIS_TIME + 1)
+
+  def test_caps_timeout_at_max_timeout(self):
+    """Verifies slow warmup crashes cap the base timeout at the job limit
+    before adding the 1s buffer."""
+    environment.set_value('LSAN', False)
+
+    timeout = minimize_task._calculate_per_test_timeout(  # pylint: disable=protected-access
+        crash_times=[8.5, 9.2],
+        max_timeout=10.0)
+
+    self.assertEqual(timeout, 10.0 + 1)

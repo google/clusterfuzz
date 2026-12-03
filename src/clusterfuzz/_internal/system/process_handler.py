@@ -151,12 +151,7 @@ def run_process(cmdline,
   is_android = environment.is_android(plt)
 
   # Lower down testcase timeout slightly to account for time for crash analysis.
-  timeout -= CRASH_ANALYSIS_TIME
-
-  # LeakSanitizer hack - give time for stdout/stderr processing.
-  lsan = environment.get_value('LSAN', False)
-  if lsan:
-    timeout -= LSAN_ANALYSIS_TIME
+  timeout -= get_crash_analysis_time()
 
   # Initialize variables.
   adb_output = None
@@ -338,7 +333,7 @@ def run_process(cmdline,
         except:
           pass
 
-    if lsan:
+    if environment.get_value('LSAN', False):
       time.sleep(LSAN_ANALYSIS_TIME)
 
     output = b'\n'.join(process_output.output)
@@ -704,3 +699,13 @@ def scripts_are_running(expected_scripts):
         if not scripts_left:
           return True
   return False
+
+
+def get_crash_analysis_time() -> float:
+  """Returns the time given to wait for a crash analysis."""
+  analysis_time = CRASH_ANALYSIS_TIME
+
+  # LeakSanitizer hack - give time for stdout/stderr processing.
+  if environment.get_value('LSAN', False):
+    analysis_time += LSAN_ANALYSIS_TIME
+  return analysis_time

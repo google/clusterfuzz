@@ -127,3 +127,23 @@ class AddScopeTest(unittest.TestCase):
     fuzzer_query.filter_in.assert_has_calls([
         mock.call('fuzzer_name', ['fuzzer']),
     ])
+
+  def test_build_scope_subqueries(self):
+    """Test build_scope_subqueries for empty, job-only, and fuzzer-only."""
+    empty_scope = crash_access.Scope(False, False, [], [], None)
+    self.assertEqual([],
+                     crash_access.build_scope_subqueries(
+                         base.Query(), empty_scope, 'job_type', 'fuzzer_name'))
+
+    job_only_scope = crash_access.Scope(False, False, ['job1'], [], None)
+    job_subqueries = crash_access.build_scope_subqueries(
+        base.Query(), job_only_scope, 'job_type', 'fuzzer_name')
+    self.assertEqual(1, len(job_subqueries))
+    job_subqueries[0].filter_in.assert_called_once_with('job_type', ['job1'])
+
+    fuzzer_only_scope = crash_access.Scope(False, False, [], ['fuzzer1'], None)
+    fuzzer_subqueries = crash_access.build_scope_subqueries(
+        base.Query(), fuzzer_only_scope, 'job_type', 'fuzzer_name')
+    self.assertEqual(1, len(fuzzer_subqueries))
+    fuzzer_subqueries[0].filter_in.assert_called_once_with(
+        'fuzzer_name', ['fuzzer1'])

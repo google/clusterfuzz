@@ -262,33 +262,88 @@ class ScheduleUtaskMainsTest(unittest.TestCase):
     self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.assert_called_once(
     )
 
-  def test_schedule_tasks_both_queues(self):
-    """Test that schedule_utask_mains picks up tasks from both queues."""
+  def test_schedule_tasks_all_queues(self):
+    """Test that schedule_utask_mains picks up and dispatches tasks from
+    utask_main and all platform Swarming utask_main queues independently."""
     regular_task = mock.MagicMock(
         command='command1', job='job1', argument='argument1')
     swarming_task = mock.MagicMock(
         command='command2', job='job2', argument='argument2')
+    mac_arm64_task = mock.MagicMock(
+        command='fuzz', job='mac_arm64_job', argument='argument3')
     data_types.FeatureFlag(
         id=feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.value,
         enabled=True).put()
 
-    self.mock.get_utask_mains.side_effect = [[regular_task], [swarming_task]]
+    self.mock.get_utask_mains.side_effect = [
+        [regular_task],
+        [swarming_task],
+        [mac_arm64_task],
+    ]
     self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.return_value = []
 
     run_bot.schedule_utask_mains()
 
     self.mock.get_utask_mains.assert_has_calls([
         mock.call(pub_sub_task_queue.UTASK_MAIN_QUEUE.name),
-        mock.call(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE.name),
+        mock.call(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name),
+        mock.call(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_MAC_ARM64.name),
     ])
-    self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.assert_called_once(
+    self.assertEqual(self.mock.get_utask_mains.call_count, 3)
+    self.mock.RemoteTaskGate.assert_called_once()
+    create_calls = (
+        self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.
+        call_args_list)
+    self.assertEqual(len(create_calls), 3)
+    self.assertEqual(create_calls[0].args[0][0].pubsub_task, regular_task)
+    self.assertEqual(create_calls[1].args[0][0].pubsub_task, swarming_task)
+    self.assertEqual(create_calls[2].args[0][0].pubsub_task, mac_arm64_task)
+
+  def test_schedule_tasks_empty_queues_skips_gate_init(self):
+    """Test that RemoteTaskGate is not instantiated when all queues are empty."""
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.value,
+        enabled=True).put()
+    self.mock.get_utask_mains.return_value = []
+
+    run_bot.schedule_utask_mains()
+
+    self.assertEqual(self.mock.get_utask_mains.call_count, 3)
+    self.mock.RemoteTaskGate.assert_not_called()
+
+  def test_schedule_tasks_filters_by_supported_platforms(self):
+    """Test that only deduplicated Swarming queues for configured platforms are
+    polled, skipping unmapped platforms (e.g. legacy MAC) and unconfigured ones
+    (e.g. MAC_ARM64 before swarming.yaml enables it)."""
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.value,
+        enabled=True).put()
+    self.mock.get_utask_mains.return_value = []
+
+    with mock.patch(
+        'clusterfuzz._internal.swarming.get_supported_platforms',
+        return_value=['LINUX', 'ANDROID_EMULATOR', 'MAC']):
+      run_bot.schedule_utask_mains()
+
+    self.assertEqual(
+        self.mock.get_utask_mains.call_args_list,
+        [
+            mock.call(pub_sub_task_queue.UTASK_MAIN_QUEUE.name),
+            mock.call(
+                pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name),
+        ],
     )
 
-    args, _ = self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.call_args
-    called_batch_tasks = args[0]
-    self.assertEqual(len(called_batch_tasks), 2)
-    self.assertEqual(called_batch_tasks[0].pubsub_task, regular_task)
-    self.assertEqual(called_batch_tasks[1].pubsub_task, swarming_task)
+    self.mock.get_utask_mains.reset_mock()
+    with mock.patch(
+        'clusterfuzz._internal.swarming.get_supported_platforms',
+        return_value=[]):
+      run_bot.schedule_utask_mains()
+
+    self.assertEqual(
+        self.mock.get_utask_mains.call_args_list,
+        [mock.call(pub_sub_task_queue.UTASK_MAIN_QUEUE.name)],
+    )
 
 
 class TworkerGetTaskTest(unittest.TestCase):

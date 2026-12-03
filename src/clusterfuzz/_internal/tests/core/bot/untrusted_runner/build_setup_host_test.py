@@ -91,3 +91,19 @@ class BuildSetupHostTest(unittest.TestCase):
     self.assertEqual(os.getenv('BUILD_DIR'), '/release')
     self.assertEqual(os.getenv('BUILD_URL'), 'https://build/url.zip')
     self.assertEqual(os.getenv('APP_REVISION'), '1337')
+
+  def test_malicious_build_url_sanitized(self):
+    """Test that untrusted responses with unsafe build URLs clear BUILD_URL."""
+    self.mock.stub().SetupRegularBuild.return_value = (
+        untrusted_runner_pb2.SetupBuildResponse(
+            result=True,
+            app_path='/release/bin/app',
+            app_path_debug='',
+            app_dir='/release/bin',
+            build_dir='/release',
+            build_url='javascript:alert(1)'))
+
+    build = build_setup_host.RemoteRegularBuild('/', 1337,
+                                                'https://build/url.zip')
+    self.assertTrue(build.setup())
+    self.assertEqual(os.environ['BUILD_URL'], '')

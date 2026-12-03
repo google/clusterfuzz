@@ -38,6 +38,7 @@ from clusterfuzz._internal.bot.tasks.utasks import fuzz_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.bot.untrusted_runner import file_host
 from clusterfuzz._internal.build_management import build_manager
+from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.fuzzing import corpus_manager
 from clusterfuzz._internal.google_cloud_utils import big_query
@@ -1839,29 +1840,32 @@ class DoBlackboxFuzzingTest(fake_filesystem_unittest.TestCase):
         setup_input=setup_input,
         uworker_env={'FUZZ_TEST_TIMEOUT': '10'})
 
-  def _get_fuzz_dist(self, fuzzer_name, success):
+  def _get_fuzz_dist(self, fuzzer_name, success, step='fuzz'):
     return monitoring_metrics.FUZZ_TASK_STEPS_DURATION.get({
         'fuzzer': fuzzer_name,
         'job': 'asan_test',
         'platform': environment.platform(),
         'runtime': environment.get_runtime().value,
-        'step': 'fuzz',
+        'step': step,
         'success': success,
     })
 
+  @mock.patch('clusterfuzz._internal.metrics.monitor.logs')
   @mock.patch('clusterfuzz._internal.metrics.monitor.time')
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.fuzz_task.time.sleep')
   @mock.patch('clusterfuzz._internal.base.utils.wait_until_timeout')
   @mock.patch(
       'clusterfuzz._internal.bot.tasks.utasks.fuzz_task.FuzzingSession.generate_blackbox_testcases'
   )
   def test_utask_main_blackbox_fuzz_accumulated(
       self, mock_generate_blackbox_testcases, mock_wait_until_timeout,
-      mock_monitor_time):
-    """Test that the fuzz step is accumulated over all testcase batches."""
+      mock_sleep, mock_monitor_time, mock_monitor_logs):
+    """Test that fuzz and fuzz_process_exec are accumulated over all batches."""
     self._setup_utask_env()
     fuzzer = self._create_test_fuzzer()
     mock_time = helpers.MockTime(start_time=100.0)
     mock_monitor_time.time.side_effect = mock_time.time
+    mock_sleep.side_effect = lambda _: mock_time.advance(0.5)
 
     def wait_until_timeout(threads, _):
       mock_time.advance(2.0)
@@ -1887,14 +1891,65 @@ class DoBlackboxFuzzingTest(fake_filesystem_unittest.TestCase):
 
     actual = fuzz_task.utask_main(uworker_input)
 
-    # 3 batches of 2 seconds each.
+    # 3 batches: each has 0.5s thread delay + 2.0s wait_until_timeout.
     self.assertEqual(3, mock_wait_until_timeout.call_count)
     self.assertEqual(
-        datetime.timedelta(seconds=6),
+        datetime.timedelta(seconds=7.5),
         actual.fuzz_task_output.steps_duration['fuzz'].ToTimedelta())
     fuzz_dist = self._get_fuzz_dist(fuzzer.name, success=True)
     self.assertEqual(3, fuzz_dist.count)
-    self.assertAlmostEqual(6.0, fuzz_dist.sum)
+    self.assertAlmostEqual(7.5, fuzz_dist.sum)
+
+    self.assertEqual(
+        datetime.timedelta(seconds=6.0),
+        actual.fuzz_task_output.steps_duration['fuzz_process_exec']
+        .ToTimedelta())
+    exec_dist = self._get_fuzz_dist(
+        fuzzer.name, success=True, step='fuzz_process_exec')
+    self.assertEqual(3, exec_dist.count)
+    self.assertAlmostEqual(6.0, exec_dist.sum)
+    mock_monitor_logs.error.assert_not_called()
+
+  @mock.patch('clusterfuzz._internal.system.process_handler.get_process')
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.fuzz_task.FuzzingSession.generate_blackbox_testcases'
+  )
+  def test_utask_main_blackbox_fuzz_thread_start_failure(
+      self, mock_generate_blackbox_testcases, mock_get_process):
+    """Test that thread start failure fails both fuzz and fuzz_process_exec."""
+    self._setup_utask_env()
+    fuzzer = self._create_test_fuzzer()
+
+    mock_thread = mock.MagicMock()
+    mock_thread.start.side_effect = RuntimeError('cannot start thread')
+    mock_get_process.return_value = mock.MagicMock(return_value=mock_thread)
+
+    fuzz_task_input = uworker_msg_pb2.FuzzTaskInput()
+    setup_input = uworker_msg_pb2.SetupInput(
+        fuzzer_name=fuzzer.name, fuzzer=uworker_io.entity_to_protobuf(fuzzer))
+    uworker_input = uworker_msg_pb2.Input(
+        fuzzer_name=fuzzer.name,
+        job_type='asan_test',
+        fuzz_task_input=fuzz_task_input,
+        setup_input=setup_input,
+        uworker_env={'FUZZ_TEST_TIMEOUT': '10'})
+    mock_generate_blackbox_testcases.return_value = (
+        fuzz_task.GenerateBlackboxTestcasesResult(
+            True, ['/tests/0', '/tests/1'],
+            {'fuzzer_binary_name': fuzzer.name}))
+
+    fuzz_task.utask_main(uworker_input)
+
+    self.assertEqual(0, self._get_fuzz_dist(fuzzer.name, success=True).count)
+    self.assertEqual(1, self._get_fuzz_dist(fuzzer.name, success=False).count)
+    self.assertEqual(
+        0,
+        self._get_fuzz_dist(
+            fuzzer.name, success=True, step='fuzz_process_exec').count)
+    self.assertEqual(
+        1,
+        self._get_fuzz_dist(
+            fuzzer.name, success=False, step='fuzz_process_exec').count)
 
 
 class DoBlackboxFuzzingDeferredLoggingTest(fake_filesystem_unittest.TestCase):
@@ -2355,19 +2410,21 @@ class DoEngineFuzzingTest(fake_filesystem_unittest.TestCase):
     self.assertEqual(2, self._get_cleanup_dist(success=False).count)
     self.assertEqual(0, self._get_cleanup_dist(success=True).count)
 
-  def _get_fuzz_dist(self, success):
+  def _get_fuzz_dist(self, success, step='fuzz'):
     return monitoring_metrics.FUZZ_TASK_STEPS_DURATION.get({
         'fuzzer': 'libFuzzer_fuzz',
         'job': 'libfuzzer_asan_test',
         'platform': environment.platform(),
         'runtime': environment.get_runtime().value,
-        'step': 'fuzz',
+        'step': step,
         'success': success,
     })
 
+  @mock.patch('clusterfuzz._internal.metrics.monitor.logs')
   @mock.patch('clusterfuzz._internal.metrics.monitor.time')
-  def test_fuzz_accumulated_over_rounds(self, mock_monitor_time):
-    """Test that the engine fuzz call is tracked per round and accumulated."""
+  def test_fuzz_accumulated_over_rounds(self, mock_monitor_time,
+                                        mock_monitor_logs):
+    """Test that fuzz and fuzz_process_exec are tracked per round and accumulated."""
     mock_time = helpers.MockTime(start_time=100.0)
     mock_monitor_time.time.side_effect = mock_time.time
     session = self._create_engine_fuzzing_session()
@@ -2375,13 +2432,13 @@ class DoEngineFuzzingTest(fake_filesystem_unittest.TestCase):
 
     def fuzz(*_):
       mock_time.advance(10.0)
-      return engine.FuzzResult('logs', ['cmd'], [], {'stat': 1}, 10.0)
+      return engine.FuzzResult('logs', ['cmd'], [], {'stat': 1}, 7.5)
 
     engine_impl.fuzz.side_effect = fuzz
 
     session.do_engine_fuzzing(engine_impl)
 
-    # MAX_TESTCASES is 2, so there are two rounds of 10 seconds each.
+    # MAX_TESTCASES is 2, so there are two rounds of 10s wall time (7.5s exec).
     self.assertEqual(2, engine_impl.fuzz.call_count)
     self.assertEqual(
         datetime.timedelta(seconds=20),
@@ -2390,6 +2447,17 @@ class DoEngineFuzzingTest(fake_filesystem_unittest.TestCase):
     self.assertEqual(2, dist.count)
     self.assertAlmostEqual(20.0, dist.sum)
     self.assertEqual(0, self._get_fuzz_dist(success=False).count)
+
+    self.assertEqual(
+        datetime.timedelta(seconds=15),
+        session.steps_time_tracker.stats['fuzz_process_exec'])
+    exec_dist = self._get_fuzz_dist(success=True, step='fuzz_process_exec')
+    self.assertEqual(2, exec_dist.count)
+    self.assertAlmostEqual(15.0, exec_dist.sum)
+    self.assertEqual(
+        0,
+        self._get_fuzz_dist(success=False, step='fuzz_process_exec').count)
+    mock_monitor_logs.error.assert_not_called()
 
   def test_fuzz_exception(self):
     """Test that an exception in the engine fuzz call is tracked as a
@@ -2405,6 +2473,35 @@ class DoEngineFuzzingTest(fake_filesystem_unittest.TestCase):
     # The task stops at the first failing round.
     self.assertEqual(1, self._get_fuzz_dist(success=False).count)
     self.assertEqual(0, self._get_fuzz_dist(success=True).count)
+    self.assertNotIn('fuzz_process_exec', session.steps_time_tracker.stats)
+    self.assertEqual(
+        0,
+        self._get_fuzz_dist(success=True, step='fuzz_process_exec').count)
+    self.assertEqual(
+        0,
+        self._get_fuzz_dist(success=False, step='fuzz_process_exec').count)
+
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.fuzz_task.logs')
+  def test_fuzz_missing_time_executed(self, mock_logs):
+    """Test that None time_executed logs an error and skips fuzz_process_exec."""
+    session = self._create_engine_fuzzing_session()
+    engine_impl = self._create_engine_impl()
+    engine_impl.fuzz.side_effect = (
+        lambda *_: engine.FuzzResult('logs', ['cmd'], [], {'stat': 1}, None))
+
+    session.do_engine_fuzzing(engine_impl)
+
+    self.assertEqual(2, engine_impl.fuzz.call_count)
+    self.assertIn('fuzz', session.steps_time_tracker.stats)
+    self.assertEqual(2, self._get_fuzz_dist(success=True).count)
+    self.assertNotIn('fuzz_process_exec', session.steps_time_tracker.stats)
+    self.assertEqual(
+        0,
+        self._get_fuzz_dist(success=True, step='fuzz_process_exec').count)
+    self.assertEqual(
+        0,
+        self._get_fuzz_dist(success=False, step='fuzz_process_exec').count)
+    self.assertEqual(2, mock_logs.error.call_count)
 
   def test_basic(self):
     """Test basic fuzzing session."""
@@ -2979,6 +3076,69 @@ class EmitTestcaseCreationEventTest(unittest.TestCase):
     self.mock.store_testcase.assert_called_once()
     kwargs = self.mock.store_testcase.call_args[1]
     self.assertFalse(kwargs.get('trusted'))
+
+  def test_create_testcase_sanitizes_build_url_and_fuzzer_metadata(self):
+    """Test create_testcase validates build_url and strips disallowed metadata."""
+    self.mock.store_testcase.side_effect = _store_generic_testcase
+
+    malicious_group = uworker_msg_pb2.FuzzTaskCrashGroup(
+        main_crash=uworker_msg_pb2.FuzzTaskCrash(
+            crash_type='Heap-use-after-free',
+            crash_state='crash_state',
+            security_flag=True,
+            absolute_path='/path/testcase',
+            crash_time=1),
+        context=uworker_msg_pb2.FuzzContext(
+            timeout_multiplier=1.0,
+            test_timeout=99,
+            fuzzer_metadata={
+                'build_url': 'javascript:alert(1)',
+                'build_key': 'spoofed-key',
+                'gn_args': 'spoofed-args',
+                'fuzzer_binary_name': 'my_target',
+                'issue_labels': 'Found-By-Fuzzer',
+            }),
+        one_time_crasher_flag=False)
+    malicious_output = uworker_msg_pb2.Output(
+        fuzz_task_output=uworker_msg_pb2.FuzzTaskOutput(
+            crash_revision='1', build_url='javascript:alert(1)'))
+
+    testcase = fuzz_task.create_testcase(
+        group=malicious_group,
+        uworker_input=self.uworker_input,
+        uworker_output=malicious_output,
+        fully_qualified_fuzzer_name='engine')
+    testcase = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertIsNone(testcase.get_metadata('build_url'))
+    self.assertIsNone(testcase.get_metadata('build_key'))
+    self.assertIsNone(testcase.get_metadata('gn_args'))
+    self.assertEqual('my_target', testcase.get_metadata('fuzzer_binary_name'))
+    self.assertEqual('Found-By-Fuzzer', testcase.get_metadata('issue_labels'))
+
+    valid_output = uworker_msg_pb2.Output(
+        fuzz_task_output=uworker_msg_pb2.FuzzTaskOutput(
+            crash_revision='1', build_url='gs://bucket/valid-build.zip'))
+    valid_group = uworker_msg_pb2.FuzzTaskCrashGroup(
+        main_crash=malicious_group.main_crash,
+        context=uworker_msg_pb2.FuzzContext(
+            timeout_multiplier=1.0,
+            test_timeout=99,
+            fuzzer_metadata={
+                'build_url': 'https://evil.example/hijack.zip',
+                'fuzzer_binary_name': 'my_target',
+            }),
+        one_time_crasher_flag=False)
+
+    valid_testcase = fuzz_task.create_testcase(
+        group=valid_group,
+        uworker_input=self.uworker_input,
+        uworker_output=valid_output,
+        fully_qualified_fuzzer_name='engine')
+    valid_testcase = data_handler.get_testcase_by_id(valid_testcase.key.id())
+    self.assertEqual('gs://bucket/valid-build.zip',
+                     valid_testcase.get_metadata('build_url'))
+    self.assertEqual('my_target',
+                     valid_testcase.get_metadata('fuzzer_binary_name'))
 
 
 def _store_generic_testcase(*args, **kwargs):  # pylint: disable=unused-argument

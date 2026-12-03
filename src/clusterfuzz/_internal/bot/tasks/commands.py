@@ -39,6 +39,7 @@ from clusterfuzz._internal.bot.tasks.utasks import variant_task
 from clusterfuzz._internal.bot.webserver import http_server
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
+from clusterfuzz._internal.fuzzing import leak_blacklist
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.metrics import monitoring_metrics
 from clusterfuzz._internal.system import environment
@@ -93,7 +94,8 @@ def cleanup_task_state():
   shell.clear_system_temp_directory()
   shell.clear_device_temp_directories()
 
-  # Reset memory tool environment variables.
+  # Reset local LSan blacklist and memory tool environment variables.
+  leak_blacklist.clear_local_blacklist_if_exists()
   environment.reset_current_memory_tool_options()
 
   # Call python's garbage collector.

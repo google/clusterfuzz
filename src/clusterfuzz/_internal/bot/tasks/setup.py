@@ -141,18 +141,46 @@ def _get_application_arguments(testcase, job_type, task_name):
 
 
 def _setup_memory_tools_environment(testcase):
-  """Set up environment for various memory tools used."""
-  env = testcase.get_metadata('env')
-  if not env:
-    environment.reset_current_memory_tool_options(
-        redzone_size=testcase.redzone, disable_ubsan=testcase.disable_ubsan)
-    return
+  """Sets up the environment for the memory tools used.
 
+  The testcase env metadata is derived from the output of an untrusted worker.
+  Only memory tool options are applied from it, where empty options remove the
+  variable. It must never set or remove any other environment variable. If
+  nothing in it can be applied, the default options are used."""
+  env = testcase.get_metadata('env') or {}
+  if not isinstance(env, dict):
+    logs.error('Ignoring testcase env metadata that is not a dict.')
+    env = {}
+
+  options_applied = False
   for options_name, options_value in env.items():
+    if not environment.is_memory_tool_options_variable(options_name):
+      logs.error('Ignoring unexpected variable in testcase env metadata: '
+                 f'{options_name!r}.')
+      continue
+
+    if not isinstance(options_value, dict):
+      logs.error(f'Ignoring {options_name} in testcase env metadata: the '
+                 'options are not a dict.')
+      continue
+
     if not options_value:
       environment.remove_key(options_name)
+      options_applied = True
       continue
-    environment.set_memory_tool_options(options_name, options_value)
+
+    try:
+      environment.set_memory_tool_options(options_name, options_value)
+    except ValueError:
+      logs.error(f'Ignoring {options_name} in testcase env metadata: the '
+                 'options cannot be set in the environment.')
+      continue
+
+    options_applied = True
+
+  if not options_applied:
+    environment.reset_current_memory_tool_options(
+        redzone_size=testcase.redzone, disable_ubsan=testcase.disable_ubsan)
 
 
 def prepare_environment_for_testcase(testcase):
@@ -236,9 +264,13 @@ def preprocess_setup_testcase(testcase,
   else:
     setup_input = uworker_msg_pb2.SetupInput()  # pylint: disable=no-member
   setup_input.testcase_download_url = get_signed_testcase_download_url(testcase)
-  if environment.get_value('LSAN'):
+  if (environment.get_value('LSAN') and
+      uworker_env.get('TASK_NAME') != 'analyze'):
+    project_name = (
+        testcase.project_name or
+        data_handler.get_project_name(uworker_env['JOB_NAME']))
     setup_input.global_blacklisted_functions.extend(
-        leak_blacklist.get_global_blacklisted_functions())
+        leak_blacklist.get_global_blacklisted_functions(project_name))
   if testcase.uploader_email:
     _set_timeout_value_from_user_upload(testcase_id, uworker_env)
 
@@ -301,11 +333,13 @@ def setup_testcase(testcase: data_types.Testcase, job_type: str,
     from clusterfuzz._internal.bot.untrusted_runner import file_host
     file_host.push_testcases_to_worker()
 
-  # Copy global blacklist into local blacklist.
+  # Copy global blacklist into local blacklist, or clear stale entries.
   if setup_input.global_blacklisted_functions:
     # Get local blacklist without this testcase's entry.
     leak_blacklist.copy_global_to_local_blacklist(
         setup_input.global_blacklisted_functions, excluded_testcase=testcase)
+  elif environment.get_value('LSAN'):
+    leak_blacklist.create_empty_local_blacklist()
 
   prepare_environment_for_testcase(testcase)
 

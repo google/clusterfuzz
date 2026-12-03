@@ -30,6 +30,7 @@ import traceback
 import requests
 from requests import exceptions
 
+from clusterfuzz._internal import swarming
 from clusterfuzz._internal.base import dates
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import feature_flags
@@ -93,23 +94,16 @@ def lease_all_tasks(task_list):
     yield
 
 
-def schedule_utask_mains():
-  """Schedules utask_mains from preprocessed utasks on remote backends."""
+def _dispatch_utask_mains(queue_name: str, utask_mains: list[tasks.PubSubTask],
+                          gate: remote_task_gate.RemoteTaskGate) -> None:
+  """Leases and schedules utask_mains from a single Pub/Sub queue.
 
-  logs.info('Attempting to combine batch tasks.')
-  utask_mains = tasks.get_utask_mains(pub_sub_task_queue.UTASK_MAIN_QUEUE.name)
-
-  if feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.enabled:
-    swarming_utask_mains = tasks.get_utask_mains(
-        pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE.name)
-    logs.info(f'Found {len(swarming_utask_mains)} swarming utask mains.')
-    utask_mains.extend(swarming_utask_mains)
-
-  if not utask_mains:
-    logs.info('No utask mains.')
-    return
-
-  logs.info(f'Combining {len(utask_mains)} batch tasks.')
+  Args:
+    queue_name: Name of the Pub/Sub queue the tasks were pulled from.
+    utask_mains: Non-empty list of PubSubTask objects to schedule.
+    gate: RemoteTaskGate instance used to schedule jobs on the remote backend.
+  """
+  logs.info(f'Combining {len(utask_mains)} batch tasks from {queue_name}.')
 
   with lease_all_tasks(utask_mains):
     batch_tasks = [
@@ -117,13 +111,40 @@ def schedule_utask_mains():
             task.command, task.job, task.argument, pubsub_task=task)
         for task in utask_mains
     ]
-    uncreated_tasks = remote_task_gate.RemoteTaskGate().create_utask_main_jobs(
-        batch_tasks)
-    logs.info(f'Not acking {len(uncreated_tasks)} uncreated tasks.')
-    # Tasks that couldn't be scheduled shoulnd't be acked.
+    uncreated_tasks = gate.create_utask_main_jobs(batch_tasks)
+    logs.info(
+        f'Not acking {len(uncreated_tasks)} uncreated tasks from {queue_name}.')
+    # Tasks that couldn't be scheduled shouldn't be acked.
     for task in uncreated_tasks:
       if task.pubsub_task:
         task.pubsub_task.cancel_lease_ack()
+
+
+def schedule_utask_mains():
+  """Schedules utask_mains from preprocessed utasks on remote backends."""
+  logs.info('Attempting to combine batch tasks.')
+  queue_names = [pub_sub_task_queue.UTASK_MAIN_QUEUE.name]
+  # TODO(b/591905081): Derive Swarming queues dynamically without the static
+  # SWARMING_UTASK_MAIN_QUEUES_BY_PLATFORM map and isolate per-queue pull
+  # errors.
+  if feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.enabled:
+    queues_by_platform = (
+        pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES_BY_PLATFORM)
+    queue_names.extend(
+        dict.fromkeys(queues_by_platform[p].name
+                      for p in swarming.get_supported_platforms()
+                      if p in queues_by_platform))
+
+  gate = None
+  for queue_name in queue_names:
+    utask_mains = tasks.get_utask_mains(queue_name)
+    if not utask_mains:
+      logs.info(f'No utask mains in {queue_name}.')
+      continue
+
+    if gate is None:
+      gate = remote_task_gate.RemoteTaskGate()
+    _dispatch_utask_mains(queue_name, utask_mains, gate)
 
 
 def _get_max_task_executions():  # pylint: disable=inconsistent-return-statements

@@ -158,6 +158,18 @@ class OAuthHandler(base_handler.Handler):
     return self.render_json({'data': email})
 
 
+class OAuthRequiredHandler(base_handler.Handler):
+  """Handler requiring non-cookie programmatic authentication."""
+
+  @handler.post(handler.JSON, handler.JSON)
+  @handler.oauth_required
+  def post(self):
+    email = ''
+    if auth.get_current_user():
+      email = auth.get_current_user().email
+    return self.render_json({'data': email})
+
+
 class AllowedCorsHandler(base_handler.Handler):
   """Handler for allowed cors requests."""
 
@@ -178,7 +190,8 @@ class CronTest(unittest.TestCase):
     ])
     self.mock.generate_csrf_token.return_value = 'csrf_token'
     self.mock.is_current_user_admin.return_value = False
-    self.mock.get_current_user.return_value = auth.User('test@test.com')
+    self.mock.get_current_user.return_value = auth.User(
+        'test@test.com', email_verified=True)
 
     flaskapp = flask.Flask('testflask')
     flaskapp.add_url_rule('/', view_func=CronHandler.as_view('/'))
@@ -494,6 +507,151 @@ class AllowOAuthTest(unittest.TestCase):
     self.assertEqual(0, self.mock.get_email_and_access_token.call_count)
 
 
+class OAuthRequiredTest(unittest.TestCase):
+  """Test oauth_required."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    os.environ['AUTH_DOMAIN'] = 'localhost'
+    test_helpers.patch(self, [
+        ('auth_config_get',
+         'clusterfuzz._internal.config.local_config.AuthConfig.get'),
+        'clusterfuzz._internal.system.environment.is_local_development',
+        'libs.auth.get_iap_email',
+        'libs.handler.get_email_and_access_token',
+    ])
+    self.mock.auth_config_get.return_value = False
+    self.mock.is_local_development.return_value = False
+    self.mock.get_iap_email.return_value = None
+    self.mock.get_email_and_access_token.return_value = ('oauth@test.com',
+                                                         'Bearer AccessToken')
+
+    flaskapp = flask.Flask('testflask')
+    flaskapp.add_url_rule('/', view_func=OAuthRequiredHandler.as_view('/'))
+    self.app = webtest.TestApp(flaskapp)
+
+  def test_valid_authorization_header_allowed(self):
+    """Valid Authorization header authenticates via OAuth."""
+    resp = self.app.post_json(
+        '/', {}, headers={'Authorization': 'Bearer AccessToken'})
+    self.assertEqual(200, resp.status_int)
+    self.assertEqual('oauth@test.com', resp.json['data'])
+    self.assertEqual('Bearer AccessToken',
+                     resp.headers[handler.CLUSTERFUZZ_AUTHORIZATION_HEADER])
+    self.assertEqual('oauth@test.com',
+                     resp.headers[handler.CLUSTERFUZZ_AUTHORIZATION_IDENTITY])
+
+  def test_invalid_authorization_header_rejected(self):
+    """Invalid Authorization header raises 401."""
+    self.mock.get_email_and_access_token.side_effect = (
+        helpers.UnauthorizedError('Invalid token.'))
+    resp = self.app.post_json(
+        '/', {}, headers={'Authorization': 'Bearer bad'}, expect_errors=True)
+    self.assertEqual(401, resp.status_int)
+
+  def test_missing_authorization_and_session_cookie_rejected(self):
+    """Requests with no Authorization header or only a session cookie fail."""
+    resp = self.app.post_json('/', {}, expect_errors=True)
+    self.assertEqual(401, resp.status_int)
+
+    resp = self.app.post_json(
+        '/', {},
+        headers={'Cookie': 'session=victim-cookie'},
+        expect_errors=True)
+    self.assertEqual(401, resp.status_int)
+
+  def test_local_development_allowed(self):
+    """Local development mode is allowed without Authorization."""
+    self.mock.is_local_development.return_value = True
+    resp = self.app.post_json('/', {})
+    self.assertEqual(200, resp.status_int)
+    self.assertEqual('user@localhost', resp.json['data'])
+
+  def test_loas_programmatic_request_allowed(self):
+    """Enabled LOAS requests without browser headers or cookies succeed."""
+    self.mock.auth_config_get.side_effect = (
+        lambda _self, key, *_args, **_kw: key == 'enable_loas')
+    resp = self.app.post_json(
+        '/', {}, headers={'X-AppEngine-LOAS-Peer-Username': 'autofuzz'})
+    self.assertEqual(200, resp.status_int)
+    self.assertEqual('autofuzz@google.com', resp.json['data'])
+
+  def test_loas_header_ignored_when_disabled(self):
+    """LOAS header is rejected when enable_loas is false."""
+    resp = self.app.post_json(
+        '/', {},
+        headers={'X-AppEngine-LOAS-Peer-Username': 'autofuzz'},
+        expect_errors=True)
+    self.assertEqual(401, resp.status_int)
+
+  def test_loas_browser_and_cookie_requests_rejected(self):
+    """LOAS requests with browser headers or a session cookie fail."""
+    self.mock.auth_config_get.side_effect = (
+        lambda _self, key, *_args, **_kw: key == 'enable_loas')
+    rejected_header_sets = [
+        {
+            'Sec-Fetch-Site': 'cross-site'
+        },
+        {
+            'Sec-Fetch-Site': 'same-site'
+        },
+        {
+            'Sec-Fetch-Site': 'same-origin'
+        },
+        {
+            'Sec-Fetch-Site': ''
+        },
+        {
+            'Origin': 'https://evil.example'
+        },
+        {
+            'Origin': 'null'
+        },
+        {
+            'Origin': 'http://localhost'
+        },
+        {
+            'Origin': ''
+        },
+        {
+            'Referer': 'https://evil.example/csrf.html'
+        },
+        {
+            'Referer': 'http://localhost/upload-testcase'
+        },
+        {
+            'Cookie': 'session=victim-cookie'
+        },
+    ]
+    for extra_headers in rejected_header_sets:
+      with self.subTest(extra_headers=extra_headers):
+        headers = {'X-AppEngine-LOAS-Peer-Username': 'victim'}
+        headers.update(extra_headers)
+        resp = self.app.post_json('/', {}, headers=headers, expect_errors=True)
+        self.assertEqual(403, resp.status_int)
+
+  def test_iap_programmatic_allowed_and_browser_rejected(self):
+    """Verified IAP succeeds programmatically, rejects invalid JWT and CSRF."""
+    self.mock.get_iap_email.return_value = 'iap-client@example.com'
+    resp = self.app.post_json('/', {})
+    self.assertEqual(200, resp.status_int)
+    self.assertEqual('iap-client@example.com', resp.json['data'])
+
+    resp = self.app.post_json(
+        '/', {}, headers={'Origin': 'https://evil.example'}, expect_errors=True)
+    self.assertEqual(403, resp.status_int)
+
+    resp = self.app.post_json(
+        '/', {},
+        headers={'Cookie': 'session=victim-cookie'},
+        expect_errors=True)
+    self.assertEqual(403, resp.status_int)
+
+    self.mock.get_iap_email.side_effect = auth.AuthError('bad jwt')
+    resp = self.app.post_json('/', {}, expect_errors=True)
+    self.assertEqual(401, resp.status_int)
+
+
 class TestValidateToken(unittest.TestCase):
   """Test the ability to get an access token from either an id or acces JWT."""
 
@@ -641,19 +799,126 @@ class TestGetEmailAndAccessToken(unittest.TestCase):
 
   def test_unverified_email(self):
     """Test unverified email."""
-    mocked_response = mock.Mock(
+    for verified_value in (False, 'false', 'False', '', None, 1, '1', 'yes'):
+      mocked_response = mock.Mock(
+          status_code=200,
+          text=json.dumps({
+              'aud': 'test-cf-tools.apps.googleusercontent.com',
+              'email': 'test@test.com',
+              'email_verified': verified_value
+          }))
+      self.mock.validate_token.return_value = mocked_response
+      with self.assertRaises(helpers.UnauthorizedError) as cm:
+        handler.get_email_and_access_token('Bearer AccessToken')
+      self.assertEqual(401, cm.exception.status)
+      self.assertIn('The email (test@test.com) is not verified',
+                    str(cm.exception))
+
+  def test_allowed_bearer_with_string_email_verified(self):
+    """Test allowing Bearer when tokeninfo returns string 'true'."""
+    for aud in self.test_whitelisted_oauth_client_ids:
+      for verified_value in ('true', 'True'):
+        mocked_response = mock.Mock(
+            status_code=200,
+            text=json.dumps({
+                'aud': aud,
+                'email': 'test@test.com',
+                'email_verified': verified_value
+            }))
+        self.mock.validate_token.return_value = mocked_response
+        email, token = handler.get_email_and_access_token('Bearer AccessToken')
+        self.assertEqual('test@test.com', email)
+        self.assertEqual('Bearer AccessToken', token)
+
+  def test_whitelisted_account_with_string_email_verified(self):
+    """Test whitelisted OAuth email accepts 'true' and rejects 'false'."""
+    email = self.test_whitelisted_oauth_emails[0]
+
+    self.mock.validate_token.return_value = mock.Mock(
         status_code=200,
         text=json.dumps({
-            'aud': 'test-cf-tools.apps.googleusercontent.com',
-            'email': 'test@test.com',
-            'email_verified': False
+            'email_verified': 'true',
+            'email': email
         }))
-    self.mock.validate_token.return_value = mocked_response
+    returned_email, token = handler.get_email_and_access_token(
+        'Bearer AccessToken')
+    self.assertEqual(email, returned_email)
+    self.assertEqual('Bearer AccessToken', token)
+
+    for verified_value in (False, 'false', 'False', None):
+      self.mock.validate_token.return_value = mock.Mock(
+          status_code=200,
+          text=json.dumps({
+              'email_verified': verified_value,
+              'email': email
+          }))
+      with self.assertRaises(helpers.UnauthorizedError) as cm:
+        handler.get_email_and_access_token('Bearer AccessToken')
+      self.assertEqual(401, cm.exception.status)
+
+  def test_missing_or_empty_email_rejected(self):
+    """Test tokens with missing, empty, or whitespace-only email are rejected."""
+    for payload in ({
+        'aud': self.test_whitelisted_oauth_client_ids[0],
+        'email_verified': 'true',
+    }, {
+        'aud': self.test_whitelisted_oauth_client_ids[0],
+        'email': '',
+        'email_verified': 'true',
+    }, {
+        'aud': self.test_whitelisted_oauth_client_ids[0],
+        'email': '   ',
+        'email_verified': 'true',
+    }):
+      self.mock.validate_token.return_value = mock.Mock(
+          status_code=200, text=json.dumps(payload))
+      with self.assertRaises(helpers.UnauthorizedError) as cm:
+        handler.get_email_and_access_token('Bearer AccessToken')
+      self.assertEqual(401, cm.exception.status)
+
+  def test_non_object_json_rejected(self):
+    """Test non-object JSON tokeninfo responses raise 500."""
+    self.mock.validate_token.return_value = mock.Mock(
+        status_code=200, text=json.dumps(['not', 'a', 'dict']))
     with self.assertRaises(helpers.EarlyExitError) as cm:
       handler.get_email_and_access_token('Bearer AccessToken')
-    self.assertEqual(401, cm.exception.status)
-    self.assertIn('The email (test@test.com) is not verified',
-                  str(cm.exception))
+    self.assertEqual(500, cm.exception.status)
+
+  def test_null_whitelists_in_config(self):
+    """Test empty/null YAML whitelist keys fail closed with 401."""
+    self.mock._load_yaml_file.side_effect = None  # pylint: disable=protected-access
+    self.mock._load_yaml_file.return_value = {  # pylint: disable=protected-access
+        'whitelisted_oauth_emails': None,
+        'whitelisted_oauth_client_ids': None,
+    }
+    payloads = (
+        {
+            'aud': self.test_whitelisted_oauth_client_ids[0],
+            'email': 'test@test.com',
+            'email_verified': 'true',
+        },
+        {
+            'email': self.test_whitelisted_oauth_emails[0],
+            'email_verified': 'true',
+        },
+    )
+    with mock.patch.object(handler, '_auth_config_obj', None):
+      for payload in payloads:
+        self.mock.validate_token.return_value = mock.Mock(
+            status_code=200, text=json.dumps(payload))
+        with self.assertRaises(helpers.UnauthorizedError) as cm:
+          handler.get_email_and_access_token('Bearer AccessToken')
+        self.assertEqual(401, cm.exception.status)
+
+    null_config = mock.Mock()
+    null_config.get.return_value = None
+    with mock.patch.object(handler, '_auth_config', return_value=null_config):
+      for payload in payloads:
+        self.mock.validate_token.return_value = mock.Mock(
+            status_code=200, text=json.dumps(payload))
+        with self.assertRaises(helpers.UnauthorizedError) as cm:
+          handler.get_email_and_access_token('Bearer AccessToken')
+        self.assertEqual(401, cm.exception.status)
 
 
 class AllowedCorsHandlerTest(unittest.TestCase):

@@ -130,9 +130,13 @@
         <div class="body">
           <div class="response-table">
             <div class="title">
-              Results from the keywords <a href="[[response.queryUrl]]">[[response.queryString]]</a>
+              Results
+              <template is="dom-if" if="[[response.queryUrl]]">
+                from the keywords <a href="[[response.queryUrl]]">[[response.queryString]]</a>
+              </template>
               <template is="dom-if" if="[[info.testcase.group_id]]">
-                and from its group <a href="/testcases?q=group_id:[[info.testcase.group_id]]">[[info.testcase.group_id]]</a>
+                <template is="dom-if" if="[[response.queryUrl]]">and</template>
+                from its group <a href="/testcases?q=group_id:[[info.testcase.group_id]]">[[info.testcase.group_id]]</a>
               </template>
             </div>
             <div class="body">

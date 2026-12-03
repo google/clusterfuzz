@@ -99,6 +99,7 @@ TASK_QUEUE_DISPLAY_NAMES = {
     'CHROMEOS': 'Chrome OS',
     'FUCHSIA': 'Fuchsia OS',
     'MAC': 'Mac',
+    'MAC_ARM64': 'Mac (ARM64)',
     'WINDOWS': 'Windows',
     'WINDOWS_WITH_GPU': 'Windows (with GPU)',
 }
@@ -115,15 +116,29 @@ POSTPROCESS_QUEUE = 'postprocess'
 UTASK_MAIN_QUEUE = 'utask_main'
 PREPROCESS_QUEUE = 'preprocess'
 
-SWARMING_QUEUES = {
-    PREPROCESS_QUEUE: 'preprocess-swarming',
-    UTASK_MAIN_QUEUE: 'utask_main-swarming',
-}
+SWARMING_PREPROCESS_QUEUE_PREFIX = 'preprocess-swarming'
+SWARMING_UTASK_MAIN_QUEUE_PREFIX = 'utask_main-swarming'
 
-UNVERSIONED_SUBSCRIPTION_QUEUES = frozenset({
-    POSTPROCESS_QUEUE,
-    *SWARMING_QUEUES.values(),
+# Legacy shared Swarming queue names for LINUX and ANDROID_EMULATOR.
+# TODO(b/591904673): Migrate LINUX and ANDROID_EMULATOR to dedicated
+# per-platform Swarming queues and remove these legacy queues and overrides.
+SWARMING_PREPROCESS_LEGACY_QUEUE = 'preprocess-swarming'
+SWARMING_UTASK_MAIN_LEGACY_QUEUE = 'utask_main-swarming'
+
+_LEGACY_SHARED_SWARMING_PLATFORMS = frozenset({
+    'LINUX',
+    'ANDROID_EMULATOR',
 })
+
+_SWARMING_QUEUE_PREFIXES = (
+    SWARMING_PREPROCESS_QUEUE_PREFIX,
+    SWARMING_UTASK_MAIN_QUEUE_PREFIX,
+)
+
+_SWARMING_LEGACY_QUEUES = {
+    SWARMING_PREPROCESS_QUEUE_PREFIX: SWARMING_PREPROCESS_LEGACY_QUEUE,
+    SWARMING_UTASK_MAIN_QUEUE_PREFIX: SWARMING_UTASK_MAIN_LEGACY_QUEUE,
+}
 
 OS_VERSIONED_JOB_QUEUES = frozenset({
     f'{JOBS_PREFIX}-linux',
@@ -136,6 +151,11 @@ _KNOWN_OS_SUFFIX_PATTERN = re.compile(r'-(ubuntu-\d{2}-\d{2})$')
 SUBQUEUE_IDENTIFIER = ':'
 
 UTASK_QUEUE_PULL_SECONDS = 150
+# Shorter pull window for Swarming utask_main queues. Because multiple
+# per-platform Swarming queues are polled sequentially in a single scheduling
+# cycle, using a shorter window than UTASK_QUEUE_PULL_SECONDS prevents one
+# platform queue from stalling others while keeping dispatch responsive.
+SWARMING_UTASK_QUEUE_PULL_SECONDS = 30
 
 # The maximum number of utasks we will collect from the utask queue before
 # scheduling on batch.
@@ -163,6 +183,26 @@ def queue_suffix_for_platform(platform):
   # Handle the case where a subqueue is used.
   platform = platform.lower().replace(SUBQUEUE_IDENTIFIER, '-')
   return '-' + platform.lower().replace('_', '-')
+
+
+def is_swarming_queue(queue_name: str) -> bool:
+  """Returns True when queue_name is a Swarming preprocess or utask_main
+  queue."""
+  return (queue_name in _SWARMING_LEGACY_QUEUES.values() or any(
+      queue_name.startswith(f'{prefix}-')
+      for prefix in _SWARMING_QUEUE_PREFIXES))
+
+
+def swarming_queue_for_platform(prefix: str, platform: str) -> str:
+  """Returns the Swarming queue name for |platform| under |prefix|.
+
+  Derives `<prefix>-<platform>` via queue_suffix_for_platform(), except for
+  legacy platforms in _LEGACY_SHARED_SWARMING_PLATFORMS which share the legacy
+  queue for |prefix|.
+  """
+  if platform in _LEGACY_SHARED_SWARMING_PLATFORMS:
+    return _SWARMING_LEGACY_QUEUES.get(prefix, prefix)
+  return prefix + queue_suffix_for_platform(platform)
 
 
 def default_queue_suffix():
@@ -195,29 +235,48 @@ def default_queue():
   return regular_queue()
 
 
-def subscription_name_for_queue(queue_name: Optional[str]) -> Optional[str]:
-  """Resolves the OS-versioned Pub/Sub subscription ID for a queue."""
-  if not queue_name:
-    return queue_name
-
-  base_os_version = environment.get_value('BASE_OS_VERSION')
-  if not base_os_version:
-    return queue_name
+def _can_use_os_suffixed_subscription(
+    queue_name: Optional[str],
+    base_os_version: Optional[str],
+) -> bool:
+  """Returns True when queue_name and base_os_version allow an OS suffix."""
+  if not queue_name or not base_os_version:
+    return False
 
   os_suffix = f'-{base_os_version}'
   if queue_name.endswith(os_suffix):
-    return queue_name
+    return False
 
   if _uses_unversioned_subscription(queue_name):
+    return False
+
+  return _supports_os_versioned_job_routing(queue_name)
+
+
+def subscription_name_for_os_version(
+    queue_name: Optional[str],
+    base_os_version: Optional[str],
+) -> Optional[str]:
+  """Resolves a configured OS-versioned subscription ID, failing closed."""
+  if not _can_use_os_suffixed_subscription(queue_name, base_os_version):
     return queue_name
 
-  if not _supports_os_versioned_job_routing(queue_name):
+  if _config_os_version_status(queue_name, base_os_version) is not True:
     return queue_name
 
-  if not _config_supports_os_version(queue_name, base_os_version):
+  return f'{queue_name}-{base_os_version}'
+
+
+def subscription_name_for_queue(queue_name: Optional[str]) -> Optional[str]:
+  """Resolves the OS-versioned Pub/Sub subscription ID for a queue."""
+  base_os_version = environment.get_value('BASE_OS_VERSION')
+  if not _can_use_os_suffixed_subscription(queue_name, base_os_version):
     return queue_name
 
-  return f'{queue_name}{os_suffix}'
+  if _config_os_version_status(queue_name, base_os_version) is False:
+    return queue_name
+
+  return f'{queue_name}-{base_os_version}'
 
 
 def _uses_unversioned_subscription(queue_name: str) -> bool:
@@ -227,7 +286,7 @@ def _uses_unversioned_subscription(queue_name: str) -> bool:
   attributes, and Swarming queues dispatch across guest OS versions from a
   shared unsuffixed queue.
   """
-  return queue_name in UNVERSIONED_SUBSCRIPTION_QUEUES
+  return queue_name == POSTPROCESS_QUEUE or is_swarming_queue(queue_name)
 
 
 def _supports_os_versioned_job_routing(queue_name: str) -> bool:
@@ -250,15 +309,16 @@ def _is_any_job_queue(queue_name: str) -> bool:
                                 f'{ML_JOBS_PREFIX}-'))
 
 
-def _config_supports_os_version(queue_name: str, os_version: str) -> bool:
-  """Checks whether pubsub/queues.yaml enables os_version for queue_name."""
+def _config_os_version_status(queue_name: str,
+                              os_version: str) -> Optional[bool]:
+  """Returns whether queues.yaml enables os_version, or None if unavailable."""
   config_dir = _resolve_config_directory()
   if not config_dir:
-    return True
+    return None
 
   configured_map = _load_configured_os_versions(os.path.abspath(config_dir))
   if configured_map is None:
-    return True
+    return None
 
   return os_version in configured_map.get(queue_name, frozenset())
 
@@ -279,6 +339,9 @@ def _load_configured_os_versions(
   """Loads supported_os_versions per queue from pubsub/queues.yaml."""
   queues_path = os.path.join(config_dir, 'pubsub', 'queues.yaml')
   if not os.path.isfile(queues_path):
+    logs.warning(
+        f'Queue config not found at {queues_path}; OS-versioned subscription '
+        'allowlist unavailable.')
     return None
 
   with open(queues_path, encoding='utf-8') as handle:
@@ -813,7 +876,7 @@ def _dispatches_tasks_across_os_versions(queue_name: Optional[str]) -> bool:
   the local dispatcher's BASE_OS_VERSION, so tworkers and schedulers must never
   acknowledge and discard Swarming messages due to a host OS mismatch.
   """
-  return queue_name in SWARMING_QUEUES.values()
+  return bool(queue_name) and is_swarming_queue(queue_name)
 
 
 def get_task_from_message(message, queue=None, can_defer=True,
@@ -844,13 +907,24 @@ def get_task_from_message(message, queue=None, can_defer=True,
 
 
 def get_utask_mains(queue_name: str) -> List[PubSubTask]:
-  """Returns a list of tasks for preprocessing many utasks on this bot and then
-  running the uworker_mains in the same batch job."""
+  """Pulls a batch of preprocessed utask_main tasks from a Pub/Sub queue.
+
+  Uses SWARMING_UTASK_QUEUE_PULL_SECONDS for Swarming queues (matched by
+  is_swarming_queue()) and UTASK_QUEUE_PULL_SECONDS otherwise.
+
+  Args:
+    queue_name: Name of the Pub/Sub queue to pull utask_main messages from.
+
+  Returns:
+    A list of PubSubTask objects ready to be scheduled on a remote backend.
+  """
   subscription_name = subscription_name_for_queue(queue_name)
   topic_queue = _strip_os_version_suffix(queue_name)
+  pull_seconds = (
+      SWARMING_UTASK_QUEUE_PULL_SECONDS
+      if is_swarming_queue(queue_name) else UTASK_QUEUE_PULL_SECONDS)
   pubsub_puller = PubSubPuller(subscription_name)
-  messages = pubsub_puller.get_messages_time_limited(MAX_UTASKS,
-                                                     UTASK_QUEUE_PULL_SECONDS)
+  messages = pubsub_puller.get_messages_time_limited(MAX_UTASKS, pull_seconds)
   return handle_multiple_utask_main_messages(messages, topic_queue)
 
 

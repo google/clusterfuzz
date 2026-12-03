@@ -62,7 +62,12 @@ class SessionLoginHandler(base_handler.Handler):
     expires = datetime.datetime.now() + expires_in
     response = self.render_json({'status': 'success'})
     response.set_cookie(
-        'session', session_cookie, expires=expires, httponly=True, secure=True)
+        'session',
+        session_cookie,
+        expires=expires,
+        httponly=True,
+        secure=True,
+        samesite='Lax')
     return response
 
 

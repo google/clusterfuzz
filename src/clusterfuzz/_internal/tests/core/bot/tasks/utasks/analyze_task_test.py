@@ -18,6 +18,7 @@ import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 import parameterized
 
@@ -123,6 +124,30 @@ class AddDefaultIssueMetadataTest(unittest.TestCase):
     self.assertEqual('label1,label2,label3',
                      testcase.get_metadata('issue_labels'))
     self.assertEqual(0, self.mock.info.call_count)
+
+  def test_add_default_issue_metadata_sanitizes_untrusted_keys(self):
+    """Test that untrusted issue metadata cannot inject build_url."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.set_metadata('build_url', 'gs://bucket/original.zip')
+    analyze_task._add_default_issue_metadata(  # pylint: disable=protected-access
+        testcase, {
+            'build_url': 'javascript:alert(1)',
+            'build_key': 'spoofed-key',
+            'gn_args': 'spoofed-args',
+            'last_tested_revision': '<script>alert(1)</script>',
+            'issue_labels': 'Found-By-Fuzzer',
+        })
+    testcase = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertEqual('gs://bucket/original.zip',
+                     testcase.get_metadata('build_url'))
+    self.assertIsNone(testcase.get_metadata('build_key'))
+    self.assertIsNone(testcase.get_metadata('gn_args'))
+    self.assertIsNone(testcase.get_metadata('last_tested_revision'))
+    self.assertEqual('Found-By-Fuzzer', testcase.get_metadata('issue_labels'))
+    with mock.patch('clusterfuzz._internal.metrics.logs.warning') as mock_warn:
+      analyze_task._add_default_issue_metadata(testcase, ['not', 'a', 'dict'])  # pylint: disable=protected-access
+      analyze_task._add_default_issue_metadata(testcase, None)  # pylint: disable=protected-access
+    mock_warn.assert_not_called()
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -268,6 +293,54 @@ class UTaskPostprocessTest(unittest.TestCase):
     testcase = data_handler.get_testcase_by_id(self.testcase.key.id())
     self.mock.update_testcase_comment.assert_called_with(
         testcase, 'finished', expected_message)
+
+  def test_postprocess_drops_malicious_build_url(self):
+    """Test that untrusted javascript: build URLs are not persisted."""
+    analyze_task_output = uworker_msg_pb2.AnalyzeTaskOutput(
+        crash_revision=123,
+        absolute_path='absolute_path',
+        build_url='javascript:alert(1)')
+    uworker_output = uworker_msg_pb2.Output(
+        uworker_input=self.uworker_input,
+        analyze_task_output=analyze_task_output,
+        issue_metadata='{}')
+
+    analyze_task.utask_postprocess(uworker_output)
+    testcase = data_handler.get_testcase_by_id(self.testcase.key.id())
+    self.assertIsNone(testcase.get_metadata('build_url'))
+
+  def test_postprocess_persists_valid_build_url(self):
+    """Test that valid gs:// build URLs are persisted."""
+    analyze_task_output = uworker_msg_pb2.AnalyzeTaskOutput(
+        crash_revision=123,
+        absolute_path='absolute_path',
+        build_url='gs://bucket/builds/asan-123.zip')
+    uworker_output = uworker_msg_pb2.Output(
+        uworker_input=self.uworker_input,
+        analyze_task_output=analyze_task_output,
+        issue_metadata='{}')
+
+    analyze_task.utask_postprocess(uworker_output)
+    testcase = data_handler.get_testcase_by_id(self.testcase.key.id())
+    self.assertEqual('gs://bucket/builds/asan-123.zip',
+                     testcase.get_metadata('build_url'))
+
+  def test_postprocess_handles_null_issue_metadata_without_warning(self):
+    """Test that blackbox null issue_metadata produces no warning logs."""
+    analyze_task_output = uworker_msg_pb2.AnalyzeTaskOutput(
+        crash_revision=123,
+        absolute_path='absolute_path',
+        build_url='gs://bucket/builds/asan-123.zip')
+    uworker_output = uworker_msg_pb2.Output(
+        uworker_input=self.uworker_input,
+        analyze_task_output=analyze_task_output,
+        issue_metadata='null')
+
+    with mock.patch('clusterfuzz._internal.metrics.logs.warning') as mock_warn:
+      analyze_task.utask_postprocess(uworker_output)
+    mock_warn.assert_not_called()
+    self.mock._add_default_issue_metadata.assert_called_once_with(  # pylint: disable=protected-access
+        mock.ANY, None)
 
 
 @test_utils.with_cloud_emulators('datastore')

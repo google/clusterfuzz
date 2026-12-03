@@ -1217,10 +1217,13 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       update=True)
 
   if group.context.fuzzer_metadata:
-    for key, value in group.context.fuzzer_metadata.items():
-      testcase.set_metadata(key, value, update_testcase=False)
+    sanitized_metadata = data_handler.sanitize_issue_metadata(
+        group.context.fuzzer_metadata)
+    if sanitized_metadata:
+      for key, value in sanitized_metadata.items():
+        testcase.set_metadata(key, value, update_testcase=False)
 
-    testcase.put()
+      testcase.put()
 
   if crash.fuzzing_strategies:
     testcase.set_metadata(
@@ -1517,6 +1520,15 @@ def run_engine_fuzzer(
   with steps_time_tracker.track('fuzz'):
     result = engine_impl.fuzz(target_path, options, testcase_directory,
                               adjusted_fuzz_test_timeout)
+    if result.time_executed is not None:
+      # AFL: count only the last round's time, since earlier rounds'
+      # results are discarded.
+      steps_time_tracker.record(
+          'fuzz_process_exec',
+          result.time_executed,
+          expected_parent_step='fuzz')
+    else:
+      logs.error('Engine fuzz result missing time_executed.')
 
   logs.info('Used strategies.', strategies=options.strategies)
   for strategy, value in options.strategies.items():
@@ -2077,9 +2089,13 @@ class FuzzingSession:
 
           time.sleep(thread_delay)
 
-        with _TrackFuzzTime(self.fully_qualified_fuzzer_name,
-                            job_type) as tracker:
-          tracker.timeout = utils.wait_until_timeout(threads, thread_timeout)
+        with self.steps_time_tracker.track(
+            'fuzz_process_exec', expected_parent_step='fuzz') as exec_step:
+          if thread_error_occurred:
+            exec_step.fail()
+          with _TrackFuzzTime(self.fully_qualified_fuzzer_name,
+                              job_type) as tracker:
+            tracker.timeout = utils.wait_until_timeout(threads, thread_timeout)
 
       with self.steps_time_tracker.track('round_cleanup'):
         # Allow for some time to finish processing before terminating the
@@ -2146,12 +2162,14 @@ class FuzzingSession:
     """Run the fuzzing session."""
     start_time = time.time()
     with self.steps_time_tracker.track('fuzzer_setup') as step:
-      # Update LSAN local blacklist with global blacklist.
+      # Update LSAN local blacklist with global blacklist, or clear stale ones.
       global_blacklisted_functions = (
           self.uworker_input.fuzz_task_input.global_blacklisted_functions)
       if global_blacklisted_functions:
         leak_blacklist.copy_global_to_local_blacklist(
             global_blacklisted_functions)
+      elif environment.get_value('LSAN'):
+        leak_blacklist.create_empty_local_blacklist()
 
       # Ensure that that the fuzzer still exists.
       logs.info('Setting up fuzzer and data bundles.')
@@ -2521,8 +2539,9 @@ def _utask_preprocess(fuzzer_name, job_type, uworker_env):
 
   if environment.get_value('LSAN'):
     # Copy global blacklist into local suppressions file if LSan is enabled.
+    project_name = data_handler.get_project_name(job_type)
     fuzz_task_input.global_blacklisted_functions.extend(
-        leak_blacklist.get_global_blacklisted_functions())
+        leak_blacklist.get_global_blacklisted_functions(project_name))
 
   return uworker_msg_pb2.Input(  # pylint: disable=no-member
       fuzz_task_input=fuzz_task_input,

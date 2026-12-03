@@ -1037,6 +1037,67 @@ class GoogleIssueTrackerTest(unittest.TestCase):
         'https://issues.chromium.org/issues?q=%22abc%22+%22def%22+id%3A123+hotlistid%3A%284801165%7C4072748%29',
         url)
 
+  def test_find_issues_sanitizes_quotes_backslashes_and_controls(self):
+    """Test query sanitization prevents quote/backslash/control breakout."""
+    self.client.issues().list().execute.return_value = {'issues': []}
+    self.client.issues().list.reset_mock()
+
+    list(
+        self.issue_tracker.find_issues(
+            keywords=[
+                'foo" hotlistid:5432617 "',
+                'bar\\',
+                'baz\x00\n\r\x80\x9fqux',
+                'uni\u201c\u201d\uff02quote',
+            ],
+            only_open=False))
+
+    self.client.issues().list.assert_called_once_with(
+        query='"foo hotlistid:5432617" "bar" "baz qux" "uni quote"',
+        pageToken=None)
+
+  def test_find_issues_empty_or_stripped_keywords_skips_query(self):
+    """Test empty or quote-only keywords do not issue an unscoped search."""
+    self.client.issues().list.reset_mock()
+    for keywords in (None, [], [''], ['"""', '\\\\', '  \x00\n\r\t']):
+      self.assertEqual([],
+                       list(
+                           self.issue_tracker.find_issues(
+                               keywords=keywords, only_open=True)))
+      self.assertIsNone(
+          self.issue_tracker.find_issues_url(keywords=keywords, only_open=True))
+    self.assertEqual([],
+                     list(
+                         self.issue_tracker.find_issues_with_filters(
+                             keywords=[],
+                             query_filters=['   ', None, '\t'],
+                             only_open=True)))
+    self.assertIsNone(
+        self.issue_tracker.find_issues_url_with_filters(
+            keywords=[], query_filters=['   ', None, '\t'], only_open=True))
+    self.client.issues().list.assert_not_called()
+
+  def test_find_issues_url_without_base_url_returns_none(self):
+    """Test find_issues_url returns None when tracker url is unset."""
+    config = copy.deepcopy(TEST_CONFIG)
+    config['url'] = None
+    tracker = issue_tracker.IssueTracker('chromium', self.client, config)
+    self.assertIsNone(tracker.find_issues_url(keywords=['abc'], only_open=True))
+
+  def test_find_issues_with_filters_only(self):
+    """Test find_issues_with_filters works when keywords is empty."""
+    self.client.issues().list().execute.return_value = {'issues': []}
+    self.client.issues().list.reset_mock()
+
+    list(
+        self.issue_tracker.find_issues_with_filters(
+            keywords=[],
+            query_filters=['componentid:1600865', 'status:new'],
+            only_open=True))
+
+    self.client.issues().list.assert_called_once_with(
+        query='componentid:1600865 status:new status:open', pageToken=None)
+
   def test_issue_url(self):
     """Test issue_url."""
     url = self.issue_tracker.issue_url(123)

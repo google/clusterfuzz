@@ -80,20 +80,9 @@ def add_permissions_to_params(scope, params):
     params['permissions']['jobs'].append(scope.allowed_job_type)
 
 
-def add_scope(query, params, security_field, job_type_field, fuzzer_name_field):
-  """Add scope to the query according to permissions and modify params."""
-  scope = get_scope()
-  add_permissions_to_params(scope, params)
-
+def build_scope_subqueries(query, scope, job_type_field, fuzzer_name_field):
+  """Build job and fuzzer scope subqueries for a non-privileged user."""
   subqueries = []
-
-  if scope.is_privileged:  # The user can access everything.
-    return
-
-  if scope.everything:
-    everything_query = query.new_subquery()
-    everything_query.filter(security_field, False)
-    subqueries.append(everything_query)
 
   if scope.job_types:
     job_query = query.new_subquery()
@@ -104,6 +93,26 @@ def add_scope(query, params, security_field, job_type_field, fuzzer_name_field):
     fuzzer_query = query.new_subquery()
     fuzzer_query.filter_in(fuzzer_name_field, scope.fuzzer_names)
     subqueries.append(fuzzer_query)
+
+  return subqueries
+
+
+def add_scope(query, params, security_field, job_type_field, fuzzer_name_field):
+  """Add scope to the query according to permissions and modify params."""
+  scope = get_scope()
+  add_permissions_to_params(scope, params)
+
+  if scope.is_privileged:  # The user can access everything.
+    return
+
+  subqueries = []
+  if scope.everything:
+    everything_query = query.new_subquery()
+    everything_query.filter(security_field, False)
+    subqueries.append(everything_query)
+
+  subqueries.extend(
+      build_scope_subqueries(query, scope, job_type_field, fuzzer_name_field))
 
   if not subqueries:  # The user CANNOT access anything.
     raise helpers.AccessDeniedError()

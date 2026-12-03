@@ -366,7 +366,9 @@ class GetTaskFromMessageTest(unittest.TestCase):
     self.mock_env_get.return_value = None
     self.mock_message.attributes = {'base_os_version': 'ubuntu-24-04'}
 
-    for swarming_queue in ('preprocess-swarming', 'utask_main-swarming'):
+    for swarming_queue in ('preprocess-swarming', 'utask_main-swarming',
+                           'preprocess-swarming-mac-arm64',
+                           'utask_main-swarming-mac-arm64'):
       result = tasks.get_task_from_message(
           self.mock_message, queue=swarming_queue)
       self.assertEqual(result, self.mock_task)
@@ -530,8 +532,24 @@ class GetTaskQueueSelectionTest(unittest.TestCase):
     """Tests that Swarming utask_main queue is not suffixed with OS version."""
     mock_puller.return_value.get_messages_time_limited.return_value = []
     mock_env_get.return_value = 'ubuntu-24-04'
-    tasks.get_utask_mains(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE.name)
+    tasks.get_utask_mains(
+        pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name)
     mock_puller.assert_called_with('utask_main-swarming')
+
+  def test_get_utask_mains_pull_seconds(self, mock_env_get, mock_puller):
+    """Tests get_utask_mains selects pull duration based on queue type."""
+    mock_puller.return_value.get_messages_time_limited.return_value = []
+    mock_env_get.return_value = None
+
+    tasks.get_utask_mains(pub_sub_task_queue.UTASK_MAIN_QUEUE.name)
+    mock_puller.return_value.get_messages_time_limited.assert_called_with(
+        tasks.MAX_UTASKS, tasks.UTASK_QUEUE_PULL_SECONDS)
+
+    for swarming_queue in pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES:
+      with self.subTest(queue=swarming_queue.name):
+        tasks.get_utask_mains(swarming_queue.name)
+        mock_puller.return_value.get_messages_time_limited.assert_called_with(
+            tasks.MAX_UTASKS, tasks.SWARMING_UTASK_QUEUE_PULL_SECONDS)
 
   @mock.patch(
       'clusterfuzz._internal.base.tasks.full_utask_task_model',
@@ -607,7 +625,7 @@ class GetTaskQueueSelectionTest(unittest.TestCase):
       mock_env_get.return_value = worker_os
 
       pulled = tasks.get_utask_mains(
-          pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE.name)
+          pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name)
 
       self.assertEqual(1, len(pulled))
       self.assertEqual('utask_main-swarming', pulled[0].queue)
@@ -684,13 +702,57 @@ class QueueNameGenerationTest(unittest.TestCase):
         'jobs-linux-ubuntu-24-04')
 
     for unsuffixed_queue in ('postprocess', 'preprocess-swarming',
-                             'utask_main-swarming', 'jobs-linux-untrusted',
+                             'utask_main-swarming',
+                             'preprocess-swarming-mac-arm64',
+                             'utask_main-swarming-mac-arm64',
+                             'jobs-linux-untrusted',
                              'high-end-jobs-linux-untrusted',
                              'jobs-linux-with-gpu', 'jobs-linux-x86',
                              'jobs-curl-linux', 'ml-jobs-linux', 'jobs-fuchsia',
-                             'jobs-android-x86', 'jobs-android', 'jobs-mac'):
+                             'jobs-android-x86', 'jobs-android', 'jobs-mac',
+                             'jobs-mac-arm64'):
       self.assertEqual(
           tasks.subscription_name_for_queue(unsuffixed_queue), unsuffixed_queue)
+
+  def test_swarming_queue_for_platform(self, mock_platform, mock_env_get):
+    """Tests Swarming queue derivation and legacy shared-queue overrides."""
+    del mock_platform, mock_env_get
+    for legacy_platform in ('LINUX', 'ANDROID_EMULATOR'):
+      self.assertEqual(
+          tasks.swarming_queue_for_platform(
+              tasks.SWARMING_PREPROCESS_QUEUE_PREFIX, legacy_platform),
+          'preprocess-swarming')
+      self.assertEqual(
+          tasks.swarming_queue_for_platform(
+              tasks.SWARMING_UTASK_MAIN_QUEUE_PREFIX, legacy_platform),
+          'utask_main-swarming')
+
+    self.assertEqual(
+        tasks.swarming_queue_for_platform(
+            tasks.SWARMING_PREPROCESS_QUEUE_PREFIX, 'MAC_ARM64'),
+        'preprocess-swarming-mac-arm64')
+    self.assertEqual(
+        tasks.swarming_queue_for_platform(
+            tasks.SWARMING_UTASK_MAIN_QUEUE_PREFIX, 'MAC_ARM64'),
+        'utask_main-swarming-mac-arm64')
+    self.assertEqual(
+        tasks.swarming_queue_for_platform(
+            tasks.SWARMING_PREPROCESS_QUEUE_PREFIX, 'WINDOWS'),
+        'preprocess-swarming-windows')
+
+  def test_is_swarming_queue(self, mock_platform, mock_env_get):
+    """Tests prefix-based matching for Swarming preprocess/utask_main queues."""
+    del mock_platform, mock_env_get
+    for queue in ('preprocess-swarming', 'utask_main-swarming',
+                  'preprocess-swarming-mac-arm64',
+                  'utask_main-swarming-mac-arm64',
+                  'preprocess-swarming-windows'):
+      self.assertTrue(tasks.is_swarming_queue(queue), queue)
+
+    for queue in ('', 'preprocess', 'utask_main', 'postprocess', 'jobs-linux',
+                  'jobs-mac-arm64', 'preprocess-swarmingfoo',
+                  'utask_main-swarming_bar'):
+      self.assertFalse(tasks.is_swarming_queue(queue), queue)
 
   def test_subscription_name_for_queue_respects_declarative_queues_yaml(
       self, mock_platform, mock_env_get):
@@ -771,6 +833,78 @@ class QueueNameGenerationTest(unittest.TestCase):
     self.assertEqual(
         tasks.subscription_name_for_queue('jobs-linux'),
         'jobs-linux-ubuntu-24-04')
+
+  def test_subscription_name_for_os_version_fails_closed_without_config(
+      self, mock_platform, mock_env_get):
+    """Tests subscription_name_for_os_version fails closed without queues.yaml."""
+    del mock_platform
+    mock_env_get.side_effect = lambda key, default='': {
+        'BASE_OS_VERSION': 'ubuntu-24-04',}.get(key, default)
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('preprocess', 'ubuntu-24-04'),
+        'preprocess')
+    self.assertEqual(
+        tasks.subscription_name_for_os_version('preprocess', 'bad"quote\\os'),
+        'preprocess')
+
+    with tempfile.TemporaryDirectory() as empty_dir:
+      mock_env_get.side_effect = lambda key, default='': {
+          'BASE_OS_VERSION': 'ubuntu-24-04',
+          'CONFIG_DIR_OVERRIDE': empty_dir,}.get(key, default)
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', 'ubuntu-24-04'),
+          'preprocess')
+
+  def test_subscription_name_for_os_version_respects_queues_yaml(
+      self, mock_platform, mock_env_get):
+    """Tests explicit OS version ignores env and respects queues.yaml."""
+    del mock_platform
+    with tempfile.TemporaryDirectory() as tmpdir:
+      os.makedirs(os.path.join(tmpdir, 'pubsub'))
+      with open(
+          os.path.join(tmpdir, 'pubsub', 'queues.yaml'), 'w',
+          encoding='utf-8') as handle:
+        handle.write('resources:\n'
+                     '  - name: preprocess\n'
+                     '    type: queue.jinja\n'
+                     '    properties:\n'
+                     '      supported_os_versions:\n'
+                     '        - ubuntu-24-04\n')
+
+      mock_env_get.side_effect = lambda key, default='': {
+          'BASE_OS_VERSION': 'ubuntu-24-04',
+          'CONFIG_DIR_OVERRIDE': tmpdir,}.get(key, default)
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', 'ubuntu-24-04'),
+          'preprocess-ubuntu-24-04')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess-ubuntu-24-04',
+                                                 'ubuntu-24-04'),
+          'preprocess-ubuntu-24-04')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', 'ubuntu-20-04'),
+          'preprocess')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', 'bad"quote\\os'),
+          'preprocess')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', None),
+          'preprocess')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', ''),
+          'preprocess')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version(
+              'preprocess-swarming', 'ubuntu-24-04'), 'preprocess-swarming')
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('postprocess', 'ubuntu-24-04'),
+          'postprocess')
+
+      mock_env_get.side_effect = lambda key, default='': {
+          'CONFIG_DIR_OVERRIDE': tmpdir,}.get(key, default)
+      self.assertEqual(
+          tasks.subscription_name_for_os_version('preprocess', 'ubuntu-24-04'),
+          'preprocess-ubuntu-24-04')
 
   def test_default_queue_suffix_mac_no_os_version(self, mock_platform,
                                                   mock_env_get):
@@ -1056,6 +1190,20 @@ class SwarmingNonFuzzTaskRoutingTest(unittest.TestCase):
     tasks.add_task(
         'minimize', '123', 'android_emulator_swarming', queue='custom-queue')
     self.assertEqual(self._queue_used(), 'custom-queue')
+
+  def test_mac_arm64_display_name_and_platform_queue_routing(self):
+    """Tests that MAC_ARM64 is registered in TASK_QUEUE_DISPLAY_NAMES and
+    routes non-fuzz Swarming tasks to jobs-mac-arm64."""
+    self.assertEqual(
+        tasks.TASK_QUEUE_DISPLAY_NAMES.get('MAC_ARM64'), 'Mac (ARM64)')
+    self.assertEqual(tasks.queue_for_platform('MAC_ARM64'), 'jobs-mac-arm64')
+
+    data_types.Job(
+        name='mac_arm64_swarming',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = True\n').put()
+    tasks.add_task('minimize', '456', 'mac_arm64_swarming')
+    self.assertEqual(self._queue_used(), 'jobs-mac-arm64')
 
 
 @test_utils.with_cloud_emulators('datastore')

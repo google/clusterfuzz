@@ -41,6 +41,11 @@ SUPPORTED_MEMORY_TOOLS_FOR_OPTIONS = [
     'MTE'
 ]
 
+# Environment variables holding the options of the tools above, e.g.
+# ASAN_OPTIONS.
+_MEMORY_TOOL_OPTIONS_VARIABLES = frozenset(
+    f'{tool}_OPTIONS' for tool in SUPPORTED_MEMORY_TOOLS_FOR_OPTIONS)
+
 SANITIZER_NAME_MAP = {
     'ASAN': 'address',
     'CFI': 'cfi',
@@ -115,6 +120,15 @@ def _maybe_convert_to_int(value):
 # double quotes) colon.
 UNQUOTED_COLON_REGEX = re.compile('((?:[^\'":]|\'[^\']*\'|"[^"]*")+)')
 
+# Option names accepted in a memory tool options string from an untrusted
+# source. Sanitizer flags are plain identifiers. Spaces and tabs around a name
+# are accepted, because job definitions have them (e.g. after a colon) and
+# sanitizers skip them. This also keeps out names that mean something else once
+# the parsed options are stored as JSON, such as '__type__' (see
+# json_utils.JSONDecoder).
+_UNTRUSTED_MEMORY_TOOL_OPTION_NAME_REGEX = re.compile(
+    r'[ \t]*[A-Za-z][A-Za-z0-9_]*[ \t]*')
+
 
 def _parse_memory_tool_options(options_str):
   """Parses memory tool options into a dict."""
@@ -139,6 +153,29 @@ def _parse_memory_tool_options(options_str):
     parsed[option_name] = option_value
 
   return parsed
+
+
+def parse_memory_tool_options(options_str):
+  """Parses a memory tool options string (e.g. the value of ASAN_OPTIONS) into
+  a dict, without reading or changing the environment. Raises ValueError if
+  the string is malformed, has an option name that is not a plain identifier,
+  apart from spaces or tabs around it, or has a null byte, a carriage return or
+  a line feed."""
+  if any(char in options_str for char in ('\0', '\r', '\n')):
+    raise ValueError('Invalid character in memory tool options.')
+
+  parsed = _parse_memory_tool_options(options_str)
+  for option_name in parsed:
+    if not _UNTRUSTED_MEMORY_TOOL_OPTION_NAME_REGEX.fullmatch(option_name):
+      raise ValueError('Invalid memory tool option name.')
+
+  return parsed
+
+
+def is_memory_tool_options_variable(name):
+  """Returns whether |name| is the environment variable of a memory tool's
+  options, e.g. ASAN_OPTIONS."""
+  return name in _MEMORY_TOOL_OPTIONS_VARIABLES
 
 
 def _quote_value_if_needed(value):
@@ -807,6 +844,19 @@ def get_value(environment_variable, default_value=None, env=None):
 
   # Evaluate the value of the environment variable with string fallback.
   return _eval_value(value_string)
+
+
+def get_int(environment_variable, default_value=None, env=None):
+  """Return an integer environment variable value."""
+  value = get_value(environment_variable, env=env)
+  if value is None:
+    return default_value
+  # bool is a subclass of int in Python, so reject booleans explicitly.
+  if not isinstance(value, int) or isinstance(value, bool):
+    raise ValueError(
+        f'Environment variable {environment_variable} must be an int, '
+        f'got {value!r}.')
+  return value
 
 
 def _job_substring_match(search_string, job_name):

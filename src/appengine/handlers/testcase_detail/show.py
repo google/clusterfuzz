@@ -362,7 +362,7 @@ def get_testcase_detail(testcase):
   crash_type = data_handler.get_crash_type_string(testcase)
   external_user = not access.has_access(job_type=testcase.job_type)
   issue_url = issue_tracker_utils.get_issue_url(testcase)
-  metadata = testcase.get_metadata()
+  metadata = dict(testcase.get_metadata())
   original_testcase_size = _get_blob_size_string(testcase.fuzzed_keys)
   minimized_testcase_size = _get_blob_size_string(testcase.minimized_keys)
   has_issue_tracker = bool(data_handler.get_issue_tracker_name())
@@ -432,11 +432,13 @@ def get_testcase_detail(testcase):
 
   privileged_user = access.has_access(need_privileged_access=True)
 
-  # Fix build url link. |storage.cloud.google.com| takes care of using the
-  # right set of authentication credentials needed to access the link.
   if 'build_url' in metadata:
-    metadata['build_url'] = metadata['build_url'].replace(
-        'gs://', 'https://storage.cloud.google.com/')
+    display_build_url = data_handler.get_build_url_for_display(
+        metadata['build_url'])
+    if display_build_url:
+      metadata['build_url'] = display_build_url
+    else:
+      metadata.pop('build_url', None)
 
   pending_blame_task = (
       testcase.has_blame() and 'blame_pending' in metadata and
