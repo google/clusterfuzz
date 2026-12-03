@@ -476,6 +476,10 @@ def process_command_impl(task_name,
     # Update environment for the job.
     uworker_env = update_environment_for_job(environment_string)
     uworker_env['TASK_NAME'] = task_name
+    default_task_lease = (
+        tasks.get_task_duration(task_name) if environment.is_tworker() else
+        tasks.get_task_lease_timeout(task_name))
+    uworker_env.setdefault('TASK_LEASE_SECONDS', str(default_task_lease))
     uworker_env['TASK_ARGUMENT'] = task_argument
     uworker_env['JOB_NAME'] = job_name
     uworker_env['CF_TASK_ID'] = task_id

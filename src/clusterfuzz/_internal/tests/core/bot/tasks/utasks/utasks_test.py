@@ -27,10 +27,12 @@ from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot.tasks import utasks
 from clusterfuzz._internal.bot.tasks.utasks import analyze_task
+from clusterfuzz._internal.google_cloud_utils import storage
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import monitor
 from clusterfuzz._internal.metrics import monitoring_metrics
 from clusterfuzz._internal.protos import uworker_msg_pb2
+from clusterfuzz._internal.system import environment
 from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
 
@@ -411,6 +413,70 @@ class UworkerMainTest(unittest.TestCase):
     self.assertEqual(
         monitoring_metrics.UTASK_SUBTASK_WAIT_DURATION_SECS.get(metric_labels)
         .count, 0)
+
+  def test_uworker_main_sets_output_upload_expiry_and_reset_clears_it(self):
+    """Sets UWORKER_OUTPUT_UPLOAD_EXPIRY before utask_main and clears on reset."""
+    self.mock.is_running_on_swarming.return_value = True
+    preprocess_start_secs = 1700000000
+    preprocess_start_timestamp = timestamp_pb2.Timestamp(
+        seconds=preprocess_start_secs)
+
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='job_type-value',
+        uworker_env=self.UWORKER_ENV,
+        uworker_output_upload_url=self.UWORKER_OUTPUT_UPLOAD_URL,
+        preprocess_start_time=preprocess_start_timestamp,
+    )
+    self.mock.download_and_deserialize_uworker_input.return_value = (
+        uworker_input)
+
+    observed_expiries = []
+
+    def fake_utask_main(unused_uworker_input):
+      observed_expiries.append(
+          environment.get_value('UWORKER_OUTPUT_UPLOAD_EXPIRY'))
+      return uworker_msg_pb2.Output(crash_time=70.1)
+
+    self.module.utask_main.side_effect = fake_utask_main
+
+    utasks.uworker_main('http://input')
+
+    expected_expiry = (
+        preprocess_start_secs + storage.SIGNED_URL_EXPIRATION_MINUTES * 60)
+    self.assertEqual([expected_expiry], observed_expiries)
+    self.assertEqual(expected_expiry,
+                     environment.get_value('UWORKER_OUTPUT_UPLOAD_EXPIRY'))
+
+    task_utils.reset_task_stage_env()
+    self.assertIsNone(environment.get_value('UWORKER_OUTPUT_UPLOAD_EXPIRY'))
+
+  def test_uworker_main_clears_stale_upload_expiry_without_preprocess_start(
+      self):
+    """Clears stale UWORKER_OUTPUT_UPLOAD_EXPIRY when preprocess_start_time is unset."""
+    self.mock.is_running_on_swarming.return_value = True
+    os.environ['UWORKER_OUTPUT_UPLOAD_EXPIRY'] = '999999'
+
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='job_type-value',
+        uworker_env=self.UWORKER_ENV,
+        uworker_output_upload_url=self.UWORKER_OUTPUT_UPLOAD_URL,
+    )
+    self.mock.download_and_deserialize_uworker_input.return_value = (
+        uworker_input)
+
+    observed_expiries = []
+
+    def fake_utask_main(unused_uworker_input):
+      observed_expiries.append(
+          environment.get_value('UWORKER_OUTPUT_UPLOAD_EXPIRY'))
+      return uworker_msg_pb2.Output(crash_time=70.1)
+
+    self.module.utask_main.side_effect = fake_utask_main
+
+    utasks.uworker_main('http://input')
+
+    self.assertEqual([None], observed_expiries)
+    self.assertIsNone(environment.get_value('UWORKER_OUTPUT_UPLOAD_EXPIRY'))
 
 
 class GetUtaskModuleTest(unittest.TestCase):

@@ -23,6 +23,7 @@ from google.cloud.ndb import exceptions as ndb_exceptions
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.base.errors import BadConfigError
 from clusterfuzz._internal.base.feature_flags import FeatureFlags
+from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.config import local_config
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.google_cloud_utils import compute_metadata
@@ -290,10 +291,13 @@ def create_new_task_request(command: str, job_name: str, download_url: str
   expiration_secs = instance_spec['expiration_secs']
   # Maximum number of seconds the task can run before its process is
   # forcibly terminated and the task results in TIMED_OUT.
-  execution_timeout_secs = instance_spec['execution_timeout_secs']
+  platform_timeout_secs = instance_spec['execution_timeout_secs']
   if command == 'fuzz':
     priority = min(priority + FUZZ_PRIORITY_PENALTY, MAX_SWARMING_PRIORITY)
     execution_timeout_secs = swarming_config.get('fuzz_task_duration')
+  else:
+    execution_timeout_secs = min(
+        task_utils.get_task_duration(command), platform_timeout_secs)
 
   # The cipd_input contains the cipd_packages that need to be installed
   # before running the task (if any).

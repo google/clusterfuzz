@@ -511,6 +511,7 @@ def find_regression_range(
   assert isinstance(min_index, int)
   assert isinstance(max_index, int)
 
+  tested_revision_in_bisect = False
   while time.time() < deadline:
     min_revision = revision_list[min_index]
     max_revision = revision_list[max_index]
@@ -532,6 +533,7 @@ def find_regression_range(
     middle_index = (min_index + max_index) // 2
     middle_revision = revision_list[middle_index]
 
+    tested_revision_in_bisect = True
     is_crash, error = _testcase_reproduces_in_revision(
         testcase,
         testcase_file_path,
@@ -567,7 +569,8 @@ def find_regression_range(
   # timeout, it started with known min/max revisions. Without any progress,
   # likely most builds failed the bad build check, in which case we don't
   # want to restart another task to avoid a task loop.
-  if (last_min_revision == revision_list[min_index] and
+  if (tested_revision_in_bisect and
+      last_min_revision == revision_list[min_index] and
       last_max_revision == revision_list[max_index]):
     return uworker_msg_pb2.Output(  # pylint: disable=no-member
         regression_task_output=regression_task_output,
