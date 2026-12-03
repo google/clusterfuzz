@@ -427,10 +427,18 @@ def unpack_testcase(testcase, testcase_download_url):
   file_list = []
   if archived:
     with archive.open(temp_filename) as reader:
-      reader.extract_all(input_directory)
-      file_list = [f.name for f in reader.list_members()]
+      if not reader.extract_all(input_directory):
+        logs.warning(
+            f'Some members of archive {temp_filename} could not be extracted.')
+      members = reader.list_members()
 
     shell.remove_file(temp_filename)
+
+    file_list = [
+        member.name
+        for member in members
+        if archive.get_extracted_regular_file_path(input_directory, member)
+    ]
 
     file_exists = False
     for file_name in file_list:

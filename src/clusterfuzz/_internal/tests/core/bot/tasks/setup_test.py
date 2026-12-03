@@ -13,8 +13,14 @@
 # limitations under the License.
 """Tests for setup."""
 
+import io
 import os
+import shutil
+import tarfile
+import tempfile
+import types
 import unittest
+import zipfile
 
 from pyfakefs import fake_filesystem_unittest
 
@@ -746,3 +752,165 @@ class SetupLeakBlacklistTest(unittest.TestCase):
     setup.setup_testcase(self.testcase, 'libfuzzer_asan_a', setup_input)
     self.mock.copy_global_to_local_blacklist.assert_not_called()
     self.mock.create_empty_local_blacklist.assert_called_once_with()
+
+
+class UnpackTestcaseTest(unittest.TestCase):
+  """Tests for setup.unpack_testcase archive member filtering."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.setup.download_testcase',
+    ])
+
+    self.temp_dir = tempfile.mkdtemp(prefix='unpack_testcase_')
+    self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+
+    self.input_dir = os.path.join(self.temp_dir, 'fuzz_inputs')
+    os.mkdir(self.input_dir)
+    os.environ['FUZZ_INPUTS'] = self.input_dir
+
+    self.outside_file = os.path.join(self.temp_dir, 'outside.txt')
+    with open(self.outside_file, 'wb') as f:
+      f.write(b'outside')
+
+  def _make_testcase(self,
+                     archive_filename='repro.zip',
+                     absolute_path='index.html',
+                     archive_state=data_types.ArchiveStatus.FUZZED):
+    return types.SimpleNamespace(
+        key=types.SimpleNamespace(id=lambda: 12345),
+        absolute_path=absolute_path,
+        archive_filename=archive_filename,
+        archive_state=archive_state,
+        fuzzed_keys='fuzzed-key',
+        minimized_keys=None)
+
+  def _stub_download_with_file(self, archive_path):
+    """Configures download_testcase to copy archive_path to dst."""
+
+    def _copy_archive(url, dst):
+      del url
+      shutil.copy(archive_path, dst)
+      return True
+
+    self.mock.download_testcase.side_effect = _copy_archive
+
+  def test_zip_archive_excludes_directory_entries(self):
+    """Zip archives exclude directory entries and keep regular file names."""
+    zip_path = os.path.join(self.temp_dir, 'repro.zip')
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+      zf.writestr('index.html', b'<script src="assets/crash.js"></script>')
+      zf.writestr('assets/', b'')
+      zf.writestr('assets/crash.js', b'crash();')
+    self._stub_download_with_file(zip_path)
+
+    file_list, main_path = setup.unpack_testcase(
+        self._make_testcase('repro.zip'), 'https://signed')
+
+    self.assertEqual(file_list, ['index.html', 'assets/crash.js'])
+    self.assertEqual(main_path, os.path.join(self.input_dir, 'index.html'))
+
+  def test_tar_archive_excludes_directory_entries(self):
+    """Tar archives exclude directory entries and keep regular file names."""
+    tar_path = os.path.join(self.temp_dir, 'repro.tar.gz')
+    with tarfile.open(tar_path, 'w:gz') as tar:
+      root_dir = tarfile.TarInfo('.')
+      root_dir.type = tarfile.DIRTYPE
+      root_dir.mode = 0o755
+      tar.addfile(root_dir)
+
+      index_info = tarfile.TarInfo('index.html')
+      index_data = b'<script src="assets/crash.js"></script>'
+      index_info.size = len(index_data)
+      tar.addfile(index_info, io.BytesIO(index_data))
+
+      assets_dir = tarfile.TarInfo('assets')
+      assets_dir.type = tarfile.DIRTYPE
+      assets_dir.mode = 0o755
+      tar.addfile(assets_dir)
+
+      crash_info = tarfile.TarInfo('assets/crash.js')
+      crash_data = b'crash();'
+      crash_info.size = len(crash_data)
+      tar.addfile(crash_info, io.BytesIO(crash_data))
+    self._stub_download_with_file(tar_path)
+
+    file_list, main_path = setup.unpack_testcase(
+        self._make_testcase('repro.tar.gz'), 'https://signed')
+
+    self.assertEqual(file_list, ['index.html', 'assets/crash.js'])
+    self.assertEqual(main_path, os.path.join(self.input_dir, 'index.html'))
+
+  def test_zip_archive_excludes_traversal_entries(self):
+    """Zip entries with '..' or absolute paths are excluded from file_list."""
+    zip_path = os.path.join(self.temp_dir, 'traversal.zip')
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+      zf.writestr('index.html', b'main')
+      zf.writestr('../outside.txt', b'escape')
+      zf.writestr(self.outside_file, b'abs')
+    self._stub_download_with_file(zip_path)
+
+    file_list, _ = setup.unpack_testcase(
+        self._make_testcase('traversal.zip'), 'https://signed')
+
+    self.assertEqual(file_list, ['index.html'])
+
+  def test_tar_archive_excludes_external_links(self):
+    """Tar entries with external symlinks or hard links are excluded."""
+    tar_path = os.path.join(self.temp_dir, 'links.tar')
+    with tarfile.open(tar_path, 'w') as tar:
+      index_info = tarfile.TarInfo('index.html')
+      index_data = b'main'
+      index_info.size = len(index_data)
+      tar.addfile(index_info, io.BytesIO(index_data))
+
+      symlink_info = tarfile.TarInfo('sym.txt')
+      symlink_info.type = tarfile.SYMTYPE
+      symlink_info.linkname = self.outside_file
+      tar.addfile(symlink_info)
+
+      hardlink_info = tarfile.TarInfo('hard.txt')
+      hardlink_info.type = tarfile.LNKTYPE
+      hardlink_info.linkname = self.outside_file
+      tar.addfile(hardlink_info)
+    self._stub_download_with_file(tar_path)
+
+    file_list, _ = setup.unpack_testcase(
+        self._make_testcase('links.tar'), 'https://signed')
+
+    self.assertEqual(file_list, ['index.html'])
+
+  def test_archive_with_only_matching_directory_returns_none(self):
+    """Archive containing only a directory matching testcase name fails setup."""
+    zip_path = os.path.join(self.temp_dir, 'dir_only.zip')
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+      zf.writestr('index.html/', b'')
+    self._stub_download_with_file(zip_path)
+
+    file_list, main_path = setup.unpack_testcase(
+        self._make_testcase('dir_only.zip'), 'https://signed')
+
+    self.assertIsNone(file_list)
+    self.assertEqual(main_path, os.path.join(self.input_dir, 'index.html'))
+
+  def test_non_archived_testcase_returns_testcase_path(self):
+    """Non-archived testcases return the single testcase file path."""
+    testcase = self._make_testcase(
+        archive_filename=None,
+        absolute_path='fuzz-input',
+        archive_state=data_types.ArchiveStatus.NONE)
+
+    def _write_testcase(url, dst):
+      del url
+      with open(dst, 'wb') as f:
+        f.write(b'payload')
+      return True
+
+    self.mock.download_testcase.side_effect = _write_testcase
+
+    file_list, main_path = setup.unpack_testcase(testcase, 'https://signed')
+
+    expected_path = os.path.join(self.input_dir, 'fuzz-input')
+    self.assertEqual(file_list, [expected_path])
+    self.assertEqual(main_path, expected_path)
