@@ -1389,9 +1389,9 @@ def is_ephemeral():
   return get_value('EPHEMERAL')
 
 
-def is_android(plt=None):
+def is_android(plt: str | None = None) -> bool:
   """Return True if we are on android platform."""
-  return 'ANDROID' in (plt or platform())
+  return 'ANDROID' in (plt or platform()).upper()
 
 
 def is_android_auto(plt=None):
