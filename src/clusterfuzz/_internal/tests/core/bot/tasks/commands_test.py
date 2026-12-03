@@ -16,6 +16,7 @@ import datetime
 import os
 import unittest
 from unittest import mock
+import uuid
 
 from google.cloud import ndb
 
@@ -262,6 +263,57 @@ class RunCommandTest(unittest.TestCase):
 
     self.assertEqual(1, self.mock.corpus_pruning_utask_preprocess.call_count)
 
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.commands.start_web_server_if_needed')
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.minimize_task.utask_main')
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.minimize_task.utask_preprocess')
+  def test_process_command_impl_minimize_job_override(self, minimize_preprocess,
+                                                      minimize_main, _):
+    """Verifies minimize tasks run and record status under the override job.
+
+    When a job sets MINIMIZE_JOB_OVERRIDE, process_command_impl must pass the
+    override job name and its environment to minimize preprocessing and save
+    TaskStatus under the override job rather than the original job.
+    """
+    data_types.Job(
+        name='linux_asan_d8',
+        platform='LINUX',
+        environment_string='MINIMIZE_JOB_OVERRIDE = linux_asan_d8_min\n').put()
+    data_types.Job(
+        name='linux_asan_d8_min',
+        platform='LINUX',
+        environment_string='MIN_VAR = 2\n').put()
+    testcase = data_types.Testcase(
+        fuzzer_name='js_fuzzer', job_type='linux_asan_d8')
+    testcase.put()
+    testcase_id = str(testcase.key.id())
+    minimize_preprocess.return_value = uworker_msg_pb2.Input(
+        job_type='linux_asan_d8_min', testcase_id=testcase_id)
+
+    commands.process_command_impl(
+        task_name='minimize',
+        task_argument=testcase_id,
+        job_name='linux_asan_d8',
+        high_end=False,
+        is_command_override=False)
+
+    self.assertEqual(1, minimize_preprocess.call_count)
+    preprocess_args = minimize_preprocess.call_args[0]
+    self.assertEqual(testcase_id, preprocess_args[0])
+    self.assertEqual('linux_asan_d8_min', preprocess_args[1])
+    self.assertEqual('linux_asan_d8_min', preprocess_args[2]['JOB_NAME'])
+    self.assertEqual('2', preprocess_args[2]['MIN_VAR'])
+    self.assertEqual(1, minimize_main.call_count)
+
+    task_status_entities = list(data_types.TaskStatus.query())
+    self.assertEqual(1, len(task_status_entities))
+    self.assertEqual(
+        ndb.Key(data_types.TaskStatus,
+                'minimize %s linux_asan_d8_min' % testcase_id),
+        task_status_entities[0].key)
+    self.assertEqual('finished', task_status_entities[0].status)
+
   def test_run_command_already_running_expired(self):
     """Test run_command with another instance currently running, but its lease
     has expired."""
@@ -310,6 +362,237 @@ class UpdateEnvironmentForJobTest(unittest.TestCase):
         'FUZZ_TEST_TIMEOUT = 123\nMAX_TESTCASES = 5\n')
     self.assertEqual(9001, environment.get_value('FUZZ_TEST_TIMEOUT'))
     self.assertEqual(42, environment.get_value('MAX_TESTCASES'))
+
+
+@test_utils.with_cloud_emulators('datastore')
+class UpdateEnvironmentForTaskTest(unittest.TestCase):
+  """Tests setting the process and uworker environment for a task."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+
+  def test_sets_task_job_and_fuzzer_env_for_standalone_caller(self):
+    """Populates process env and uworker_env with task, job, and fuzzer vars."""
+    job = data_types.Job(name='linux_asan_d8', environment_string='JOB_VAR = 1')
+    job.put()
+    data_types.Fuzzer(
+        name='js_fuzzer',
+        additional_environment_string=('FUZZER_DEFAULT = abc\n'
+                                       'linux_asan_d8:FUZZER_JOB = xyz\n'
+                                       'other_job:IGNORED = nope\n')).put()
+    task_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    uworker_env, job_name = commands.update_environment_for_task(
+        'fuzz', 'js_fuzzer', job, None, task_id)
+
+    self.assertEqual('linux_asan_d8', job_name)
+    self.assertEqual('fuzz', environment.get_value('TASK_NAME'))
+    self.assertEqual('js_fuzzer', environment.get_value('TASK_ARGUMENT'))
+    self.assertEqual('linux_asan_d8', environment.get_value('JOB_NAME'))
+    self.assertEqual(str(task_id), environment.get_value('CF_TASK_ID'))
+    self.assertEqual('fuzz', environment.get_value('CF_TASK_NAME'))
+    self.assertEqual('js_fuzzer', environment.get_value('CF_TASK_ARGUMENT'))
+    self.assertEqual('linux_asan_d8', environment.get_value('CF_TASK_JOB_NAME'))
+    self.assertEqual(1, environment.get_value('JOB_VAR'))
+    self.assertEqual('abc', environment.get_value('FUZZER_DEFAULT'))
+    self.assertEqual('xyz', environment.get_value('FUZZER_JOB'))
+    self.assertIsNone(environment.get_value('IGNORED'))
+    self.assertEqual('fuzz', uworker_env['TASK_NAME'])
+    self.assertEqual('js_fuzzer', uworker_env['TASK_ARGUMENT'])
+    self.assertEqual('linux_asan_d8', uworker_env['JOB_NAME'])
+    self.assertEqual(task_id, uworker_env['CF_TASK_ID'])
+    self.assertEqual('fuzz', uworker_env['CF_TASK_NAME'])
+    self.assertEqual('js_fuzzer', uworker_env['CF_TASK_ARGUMENT'])
+    self.assertEqual('linux_asan_d8', uworker_env['CF_TASK_JOB_NAME'])
+    self.assertEqual('1', uworker_env['JOB_VAR'])
+    self.assertEqual('abc', uworker_env['FUZZER_DEFAULT'])
+    self.assertEqual('xyz', uworker_env['FUZZER_JOB'])
+    self.assertNotIn('IGNORED', uworker_env)
+
+  def test_minimize_job_override_updates_process_and_uworker_env(self):
+    """Applies minimize job override to both process env and uworker_env."""
+    original_job = data_types.Job(
+        name='linux_asan_d8',
+        environment_string='MINIMIZE_JOB_OVERRIDE = linux_asan_d8_min\n')
+    original_job.put()
+    data_types.Job(
+        name='linux_asan_d8_min', environment_string='MIN_VAR = 2\n').put()
+    testcase = data_types.Testcase(
+        fuzzer_name='js_fuzzer', job_type='linux_asan_d8')
+    testcase.put()
+    task_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    uworker_env, job_name = commands.update_environment_for_task(
+        'minimize', str(testcase.key.id()), original_job, testcase, task_id)
+
+    self.assertEqual('linux_asan_d8_min', job_name)
+    self.assertEqual('linux_asan_d8_min', environment.get_value('JOB_NAME'))
+    self.assertEqual('linux_asan_d8', environment.get_value('CF_TASK_JOB_NAME'))
+    self.assertEqual('linux_asan_d8',
+                     environment.get_value('ORIGINAL_JOB_NAME'))
+    self.assertEqual(2, environment.get_value('MIN_VAR'))
+    self.assertEqual('linux_asan_d8_min', uworker_env['JOB_NAME'])
+    self.assertEqual('linux_asan_d8_min', uworker_env['CF_TASK_JOB_NAME'])
+    self.assertEqual('linux_asan_d8', uworker_env['ORIGINAL_JOB_NAME'])
+    self.assertEqual('2', uworker_env['MIN_VAR'])
+
+  def test_minimize_job_override_missing_job_falls_back_to_original_job(self):
+    """Verifies minimize falls back when the override job is not in Datastore.
+
+    When MINIMIZE_JOB_OVERRIDE points to a nonexistent job, asserts the
+    returned job name, process env, and uworker_env keep the original job's
+    name and variables, and ORIGINAL_JOB_NAME is not set.
+    """
+    original_job = data_types.Job(
+        name='linux_asan_d8',
+        environment_string=('MINIMIZE_JOB_OVERRIDE = missing_min_job\n'
+                            'ORIG_VAR = 1\n'))
+    original_job.put()
+    testcase = data_types.Testcase(
+        fuzzer_name='js_fuzzer', job_type='linux_asan_d8')
+    testcase.put()
+    task_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    uworker_env, job_name = commands.update_environment_for_task(
+        'minimize', str(testcase.key.id()), original_job, testcase, task_id)
+
+    self.assertEqual('linux_asan_d8', job_name)
+    self.assertEqual('linux_asan_d8', environment.get_value('JOB_NAME'))
+    self.assertEqual('linux_asan_d8', environment.get_value('CF_TASK_JOB_NAME'))
+    self.assertEqual(1, environment.get_value('ORIG_VAR'))
+    self.assertIsNone(environment.get_value('ORIGINAL_JOB_NAME'))
+    self.assertEqual('linux_asan_d8', uworker_env['JOB_NAME'])
+    self.assertEqual('1', uworker_env['ORIG_VAR'])
+    self.assertNotIn('ORIGINAL_JOB_NAME', uworker_env)
+
+  def test_minimize_fuzzer_override_uses_override_fuzzer_env(self):
+    """Verifies MINIMIZE_FUZZER_OVERRIDE replaces the testcase's fuzzer env.
+
+    When a minimize job defines MINIMIZE_FUZZER_OVERRIDE, asserts the override
+    fuzzer's additional env vars are added to process env and uworker_env while
+    the testcase's original fuzzer env vars are ignored.
+    """
+    job = data_types.Job(
+        name='linux_asan_d8',
+        environment_string='MINIMIZE_FUZZER_OVERRIDE = override_fuzzer\n')
+    job.put()
+    data_types.Fuzzer(
+        name='orig_fuzzer',
+        additional_environment_string='ORIG_FUZZER_VAR = no\n').put()
+    data_types.Fuzzer(
+        name='override_fuzzer',
+        additional_environment_string='OVERRIDE_FUZZER_VAR = yes\n').put()
+    testcase = data_types.Testcase(
+        fuzzer_name='orig_fuzzer', job_type='linux_asan_d8')
+    testcase.put()
+    task_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    uworker_env, job_name = commands.update_environment_for_task(
+        'minimize', str(testcase.key.id()), job, testcase, task_id)
+
+    self.assertEqual('linux_asan_d8', job_name)
+    self.assertEqual('yes', environment.get_value('OVERRIDE_FUZZER_VAR'))
+    self.assertEqual('yes', uworker_env['OVERRIDE_FUZZER_VAR'])
+    self.assertIsNone(environment.get_value('ORIG_FUZZER_VAR'))
+    self.assertNotIn('ORIG_FUZZER_VAR', uworker_env)
+
+  def test_engine_fuzzer_job_skips_fuzzer_additional_env(self):
+    """Verifies engine-fuzzer jobs (e.g. libFuzzer) ignore fuzzer env vars.
+
+    Asserts the job's own environment variables are still applied, while the
+    fuzzer's additional env vars are omitted from process env and uworker_env.
+    """
+    job = data_types.Job(
+        name='libfuzzer_asan_linux', environment_string='JOB_VAR = 1\n')
+    job.put()
+    data_types.Fuzzer(
+        name='libFuzzer',
+        additional_environment_string='FUZZER_VAR = skipped\n').put()
+    task_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    uworker_env, job_name = commands.update_environment_for_task(
+        'fuzz', 'libFuzzer', job, None, task_id)
+
+    self.assertEqual('libfuzzer_asan_linux', job_name)
+    self.assertEqual(1, environment.get_value('JOB_VAR'))
+    self.assertIsNone(environment.get_value('FUZZER_VAR'))
+    self.assertNotIn('FUZZER_VAR', uworker_env)
+
+  def test_minimize_job_override_applies_overridden_job_fuzzer_env(self):
+    """Verifies job-prefixed fuzzer env vars match the minimize override job.
+
+    Fuzzer additional env strings support `job_name:VAR = value` lines. When a
+    minimize job overrides the job, asserts default vars and vars prefixed with
+    the override job are applied, while vars prefixed with the original job are
+    ignored.
+    """
+    original_job = data_types.Job(
+        name='linux_asan_d8',
+        environment_string='MINIMIZE_JOB_OVERRIDE = linux_asan_d8_min\n')
+    original_job.put()
+    data_types.Job(name='linux_asan_d8_min', environment_string='').put()
+    data_types.Fuzzer(
+        name='js_fuzzer',
+        additional_environment_string=(
+            'FUZZER_DEFAULT = shared\n'
+            'linux_asan_d8:ORIG_ONLY = no\n'
+            'linux_asan_d8_min:MIN_ONLY = yes\n')).put()
+    testcase = data_types.Testcase(
+        fuzzer_name='js_fuzzer', job_type='linux_asan_d8')
+    testcase.put()
+    task_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    uworker_env, job_name = commands.update_environment_for_task(
+        'minimize', str(testcase.key.id()), original_job, testcase, task_id)
+
+    self.assertEqual('linux_asan_d8_min', job_name)
+    self.assertEqual('shared', environment.get_value('FUZZER_DEFAULT'))
+    self.assertEqual('yes', environment.get_value('MIN_ONLY'))
+    self.assertIsNone(environment.get_value('ORIG_ONLY'))
+    self.assertEqual('shared', uworker_env['FUZZER_DEFAULT'])
+    self.assertEqual('yes', uworker_env['MIN_ONLY'])
+    self.assertNotIn('ORIG_ONLY', uworker_env)
+
+  def test_skips_redundant_task_env_writes(self):
+    """Verifies task env vars are only written when unset or changed.
+
+    Asserts environment.set_value is called once for TASK_NAME and JOB_NAME on
+    a fresh environment, skipped when called again with identical values, and
+    called only for changed keys when a value differs.
+    """
+    job = data_types.Job(name='linux_asan_d8', environment_string='JOB_VAR = 1')
+    job.put()
+    other_job = data_types.Job(
+        name='linux_asan_v8', environment_string='JOB_VAR = 1')
+    other_job.put()
+    task_id = uuid.UUID('12345678-1234-5678-1234-567812345678')
+
+    with mock.patch.object(
+        environment, 'set_value', wraps=environment.set_value) as set_value:
+      commands.update_environment_for_task('fuzz', 'js_fuzzer', job, None,
+                                           task_id)
+
+    written_keys = [call.args[0] for call in set_value.call_args_list]
+    self.assertEqual(1, written_keys.count('TASK_NAME'))
+    self.assertEqual(1, written_keys.count('JOB_NAME'))
+
+    with mock.patch.object(
+        environment, 'set_value', wraps=environment.set_value) as set_value:
+      commands.update_environment_for_task('fuzz', 'js_fuzzer', job, None,
+                                           task_id)
+
+    rewritten_keys = [call.args[0] for call in set_value.call_args_list]
+    self.assertNotIn('TASK_NAME', rewritten_keys)
+    self.assertNotIn('JOB_NAME', rewritten_keys)
+
+    with mock.patch.object(
+        environment, 'set_value', wraps=environment.set_value) as set_value:
+      commands.update_environment_for_task('fuzz', 'js_fuzzer', other_job, None,
+                                           task_id)
+
+    updated_keys = [call.args[0] for call in set_value.call_args_list]
+    self.assertNotIn('TASK_NAME', updated_keys)
+    self.assertEqual(1, updated_keys.count('JOB_NAME'))
 
 
 class IsSupportedCpuArchForJobTest(unittest.TestCase):
