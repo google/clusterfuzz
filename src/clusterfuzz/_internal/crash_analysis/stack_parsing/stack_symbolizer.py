@@ -535,8 +535,8 @@ class SymbolizationLoop:
     self.dsym_hint_producer = dsym_hint_producer
     self.system = sys.platform
     self.llvm_symbolizers = {}
-    self.last_llvm_symbolizer = None
-    self.dsym_hints = set()
+    self.last_llvm_symbolizers = {}
+    self.dsym_hints = collections.defaultdict(set)
     self.lkl_binary_name = None
     self.added_pe_image_base = False
 
@@ -550,38 +550,43 @@ class SymbolizationLoop:
     # On non-Darwin (i.e. on platforms without .dSYM debug info) always use
     # a single symbolizer binary.
     # On Darwin, if the dsym hint producer is present:
-    #  1. check whether we've seen this binary already; if so,
-    #     use |llvm_symbolizers[binary]|, which has already loaded the debug
-    #     info for this binary (might not be the case for
-    #     |last_llvm_symbolizer|);
-    #  2. otherwise check if we've seen all the hints for this binary already;
-    #     if so, reuse |last_llvm_symbolizer| which has the full set of hints;
-    #  3. otherwise create a new symbolizer and pass all currently known
-    #     .dSYM hints to it.
-    if not binary in self.llvm_symbolizers:
+    #  1. check whether we've seen this (binary, arch) already; if so,
+    #     use |llvm_symbolizers[binary_key]|, which has already loaded the debug
+    #     info for this binary and arch (might not be the case for
+    #     |last_llvm_symbolizers[arch]|);
+    #  2. otherwise check if we've seen all the hints for this binary and arch
+    #     already; if so, reuse |last_llvm_symbolizers[arch]| which has the full
+    #     set of hints for |arch|;
+    #  3. otherwise create a new symbolizer for |arch| and pass all currently
+    #     known .dSYM hints for |arch| to it.
+    binary_key = (binary, arch)
+    if binary_key not in self.llvm_symbolizers:
       use_new_symbolizer = True
+      hints = self.dsym_hints[arch]
       if self.system == 'darwin' and self.dsym_hint_producer:
         dsym_hints_for_binary = set(self.dsym_hint_producer(binary))
-        use_new_symbolizer = bool(dsym_hints_for_binary - self.dsym_hints)
-        self.dsym_hints |= dsym_hints_for_binary
-      if self.last_llvm_symbolizer and not use_new_symbolizer:
-        self.llvm_symbolizers[binary] = self.last_llvm_symbolizer
+        use_new_symbolizer = bool(dsym_hints_for_binary - hints)
+        hints |= dsym_hints_for_binary
+      last_symbolizer = self.last_llvm_symbolizers.get(arch)
+      if last_symbolizer and not use_new_symbolizer:
+        self.llvm_symbolizers[binary_key] = last_symbolizer
       else:
-        self.last_llvm_symbolizer = LLVMSymbolizerFactory(
-            self.system, arch, self.dsym_hints)
-        self.llvm_symbolizers[binary] = self.last_llvm_symbolizer
+        last_symbolizer = LLVMSymbolizerFactory(self.system, arch, set(hints))
+        self.last_llvm_symbolizers[arch] = last_symbolizer
+        self.llvm_symbolizers[binary_key] = last_symbolizer
 
     # Use the chain of symbolizers:
     # LLVM symbolizer -> addr2line/atos
     # (fall back to next symbolizer if the previous one fails).
-    if not binary in symbolizers:
-      symbolizers[binary] = ChainSymbolizer([self.llvm_symbolizers[binary]])
-    result = symbolizers[binary].symbolize(addr, binary, offset)
+    if binary_key not in symbolizers:
+      symbolizers[binary_key] = ChainSymbolizer(
+          [self.llvm_symbolizers[binary_key]])
+    result = symbolizers[binary_key].symbolize(addr, binary, offset)
     if result is None:
       # Initialize system symbolizer only if other symbolizers failed.
-      symbolizers[binary].append_symbolizer(
+      symbolizers[binary_key].append_symbolizer(
           SystemSymbolizerFactory(self.system, addr, binary, arch))
-      result = symbolizers[binary].symbolize(addr, binary, offset)
+      result = symbolizers[binary_key].symbolize(addr, binary, offset)
     # The system symbolizer must produce some result.
     assert result
     return result
