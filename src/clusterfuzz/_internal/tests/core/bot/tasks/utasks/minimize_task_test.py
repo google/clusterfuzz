@@ -12,12 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for corpus_pruning_task."""
+import io
 import os
 import shutil
+import tarfile
 import tempfile
+import time
+import types
 import unittest
 # pylint: disable=unused-argument
 from unittest import mock
+import zipfile
 
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import utils
@@ -672,3 +677,282 @@ class CalculatePerTestTimeoutTest(unittest.TestCase):
         max_timeout=10.0)
 
     self.assertEqual(timeout, 10.0 + 1)
+
+
+class _FakeCrashResult:
+  """Minimal TestResult double for TestRunner._handle_test_result."""
+
+  def __init__(self, crashed):
+    self._crashed = crashed
+
+  def is_crash(self):
+    return self._crashed
+
+  def get_state(self, symbolized=False):
+    del symbolized
+    return 'FakeCrashState' if self._crashed else ''
+
+  def is_security_issue(self):
+    return False
+
+
+class _LocalAssetTestRunner(minimize_task.TestRunner):
+  """TestRunner that crashes iff index.html and assets/crash.js keep marker."""
+
+  def run(self, *args, **kwargs):
+    del args, kwargs
+    index_path = os.path.join(self.input_directory, 'index.html')
+    crash_js_path = os.path.join(self.input_directory, 'assets', 'crash.js')
+    crashed = False
+    if os.path.isfile(index_path) and os.path.isfile(crash_js_path):
+      with open(crash_js_path, 'rb') as f:
+        crashed = b'CRASH_TRIGGER' in f.read()
+    return _FakeCrashResult(crashed)
+
+
+class CanMinimizeFileTest(unittest.TestCase):
+  """Tests for minimize_task.can_minimize_file."""
+
+  def setUp(self):
+    self.temp_dir = tempfile.mkdtemp(prefix='can_minimize_file_')
+    self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+
+  def test_returns_false_for_directory_without_extension(self):
+    """Directory without an extension returns False."""
+    dir_path = os.path.join(self.temp_dir, 'assets')
+    os.mkdir(dir_path)
+    self.assertFalse(minimize_task.can_minimize_file(dir_path))
+
+  def test_returns_false_for_directory_with_text_extension(self):
+    """Directory whose name ends with a text extension returns False."""
+    dir_path = os.path.join(self.temp_dir, 'assets.html')
+    os.mkdir(dir_path)
+    self.assertFalse(minimize_task.can_minimize_file(dir_path))
+
+  def test_returns_false_for_missing_file(self):
+    """Non-existent path returns False."""
+    self.assertFalse(
+        minimize_task.can_minimize_file(
+            os.path.join(self.temp_dir, 'missing.js')))
+
+  def test_returns_false_when_is_binary_file_returns_none(self):
+    """Unreadable file where is_binary_file returns None returns False."""
+    file_path = os.path.join(self.temp_dir, 'unreadable')
+    with open(file_path, 'wb') as f:
+      f.write(b'data')
+
+    with mock.patch.object(utils, 'is_binary_file', return_value=None):
+      self.assertFalse(minimize_task.can_minimize_file(file_path))
+
+  def test_returns_true_for_text_file(self):
+    """Readable text file returns True."""
+    file_path = os.path.join(self.temp_dir, 'crash.js')
+    with open(file_path, 'wb') as f:
+      f.write(b'console.log(1);')
+    self.assertTrue(minimize_task.can_minimize_file(file_path))
+
+  def test_returns_false_for_binary_file(self):
+    """Non-IPC binary file returns False."""
+    file_path = os.path.join(self.temp_dir, 'image.png')
+    with open(file_path, 'wb') as f:
+      f.write(b'\x89PNG\r\n\x1a\n')
+    self.assertFalse(minimize_task.can_minimize_file(file_path))
+
+
+class MinimizeResourceTest(unittest.TestCase):
+  """Tests for minimize_task.minimize_resource."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.system.process_handler.cleanup_stale_processes',
+    ])
+    self.temp_dir = tempfile.mkdtemp(prefix='minimize_resource_')
+    self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+    self.input_dir = os.path.join(self.temp_dir, 'fuzz_inputs')
+    os.mkdir(self.input_dir)
+
+    environment.set_value('FUZZ_INPUTS', self.input_dir)
+    environment.set_value('FAIL_RETRIES', 1)
+    environment.set_value('FAIL_WAIT', 1)
+
+    self.main_file = os.path.join(self.input_dir, 'index.html')
+    with open(self.main_file, 'wb') as f:
+      f.write(b'<script src="assets/crash.js"></script>\n')
+
+    os.mkdir(os.path.join(self.input_dir, 'assets'))
+    os.mkdir(os.path.join(self.input_dir, 'assets.html'))
+    self.crash_js = os.path.join(self.input_dir, 'assets', 'crash.js')
+    with open(self.crash_js, 'wb') as f:
+      f.write(b'const dead1 = 1;\nconst dead2 = 2;\nCRASH_TRIGGER();\n')
+
+    self.testcase = types.SimpleNamespace(
+        key=types.SimpleNamespace(id=lambda: 12345),
+        absolute_path='index.html',
+        archive_state=data_types.ArchiveStatus.FUZZED,
+        gestures=[])
+    self.runner = _LocalAssetTestRunner(
+        testcase=self.testcase,
+        file_path=self.main_file,
+        files=['index.html', 'assets/crash.js'],
+        input_directory=self.input_dir,
+        arguments='',
+        required_arguments='',
+        threads=1,
+        deadline=time.time() + 60)
+    self.runner.set_test_expectations(False, False, 'FakeCrashState')
+
+  def test_skips_directory_dependency_without_raising(self):
+    """Directory dependencies in file_list are skipped without BadStateError."""
+    for dependency in ('assets', 'assets/', 'assets.html'):
+      minimize_task.minimize_resource(self.runner, dependency, self.input_dir,
+                                      self.main_file)
+
+  def test_minimizes_regular_file_dependency_in_subdir(self):
+    """Regular file dependency inside a subdirectory is minimized in place."""
+    minimize_task.minimize_resource(self.runner, 'assets/crash.js',
+                                    self.input_dir, self.main_file)
+
+    with open(self.crash_js, 'rb') as f:
+      self.assertEqual(f.read(), b'CRASH_TRIGGER();')
+
+
+class MinimizeArchivedTestcaseTest(unittest.TestCase):
+  """End-to-end tests for minimizing archived multi-file testcases."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.setup.download_testcase',
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        'clusterfuzz._internal.system.process_handler.cleanup_stale_processes',
+    ])
+    self.temp_dir = tempfile.mkdtemp(prefix='minimize_archived_')
+    self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+    self.input_dir = os.path.join(self.temp_dir, 'fuzz_inputs')
+    self.store_dir = os.path.join(self.temp_dir, 'store')
+    os.mkdir(self.input_dir)
+    os.mkdir(self.store_dir)
+
+    environment.set_value('FUZZ_INPUTS', self.input_dir)
+    environment.set_value('INPUT_DIR', self.store_dir)
+    environment.set_value('FAIL_RETRIES', 1)
+    environment.set_value('FAIL_WAIT', 1)
+
+  def _make_testcase(self, archive_filename):
+    return types.SimpleNamespace(
+        key=types.SimpleNamespace(id=lambda: 12345),
+        absolute_path='index.html',
+        archive_filename=archive_filename,
+        archive_state=data_types.ArchiveStatus.FUZZED,
+        fuzzed_keys='fuzzed-key',
+        minimized_keys=None,
+        gestures=[])
+
+  def test_tar_archive_with_subdirectory_minimizes_files_and_resources(self):
+    """Tar archive with subdirectory drops unused files and minimizes crash.js."""
+    tar_path = os.path.join(self.temp_dir, 'repro.tar.gz')
+    with tarfile.open(tar_path, 'w:gz') as tar:
+      for name, data in [
+          ('index.html', b'<script src="assets/crash.js"></script>\n'),
+          ('unused.js', b'console.log("unused");\n'),
+      ]:
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        tar.addfile(info, io.BytesIO(data))
+
+      dir_info = tarfile.TarInfo('assets')
+      dir_info.type = tarfile.DIRTYPE
+      dir_info.mode = 0o755
+      tar.addfile(dir_info)
+
+      crash_data = b'const dead1 = 1;\nconst dead2 = 2;\nCRASH_TRIGGER();\n'
+      crash_info = tarfile.TarInfo('assets/crash.js')
+      crash_info.size = len(crash_data)
+      tar.addfile(crash_info, io.BytesIO(crash_data))
+
+    def _copy_tar(url, dst):
+      del url
+      shutil.copy(tar_path, dst)
+      return True
+
+    uploaded = {}
+
+    def _capture_upload(data, url):
+      uploaded[url] = data
+      return True
+
+    self.mock.download_testcase.side_effect = _copy_tar
+    self.mock.upload_signed_url.side_effect = _capture_upload
+
+    testcase = self._make_testcase('repro.tar.gz')
+    file_list, main_file = setup.unpack_testcase(testcase, 'https://signed')
+    runner = _LocalAssetTestRunner(
+        testcase=testcase,
+        file_path=main_file,
+        files=file_list,
+        input_directory=self.input_dir,
+        arguments='',
+        required_arguments='',
+        threads=1,
+        deadline=time.time() + 60)
+    runner.set_test_expectations(False, False, 'FakeCrashState')
+
+    file_list = minimize_task.minimize_file_list(runner, file_list,
+                                                 self.input_dir, main_file)
+    self.assertEqual(file_list, ['index.html', 'assets/crash.js'])
+
+    for dependency in file_list:
+      minimize_task.minimize_resource(runner, dependency, self.input_dir,
+                                      main_file)
+
+    with open(main_file, 'rb') as f:
+      main_data = f.read()
+    min_input = uworker_msg_pb2.MinimizeTaskInput(
+        testcase_upload_url='https://upload', testcase_blob_name='min-key')
+    min_output = uworker_msg_pb2.MinimizeTaskOutput()
+    minimize_task.store_minimized_testcase(testcase, self.input_dir, file_list,
+                                           main_data, main_file, min_input,
+                                           min_output)
+
+    with zipfile.ZipFile(io.BytesIO(uploaded['https://upload']), 'r') as zf:
+      self.assertCountEqual(zf.namelist(), ['index.html', 'assets/crash.js'])
+      self.assertEqual(zf.read('assets/crash.js'), b'CRASH_TRIGGER();')
+
+  def test_zip_archive_with_subdirectory_minimizes_resources(self):
+    """Zip archive with subdirectory skips dir entries and minimizes crash.js."""
+    zip_path = os.path.join(self.temp_dir, 'repro.zip')
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+      zf.writestr('index.html', b'<script src="assets/crash.js"></script>\n')
+      zf.writestr('assets/', b'')
+      zf.writestr('assets/crash.js', b'const dead = 1;\nCRASH_TRIGGER();\n')
+
+    def _copy_zip(url, dst):
+      del url
+      shutil.copy(zip_path, dst)
+      return True
+
+    self.mock.download_testcase.side_effect = _copy_zip
+
+    testcase = self._make_testcase('repro.zip')
+    file_list, main_file = setup.unpack_testcase(testcase, 'https://signed')
+    self.assertEqual(file_list, ['index.html', 'assets/crash.js'])
+
+    runner = _LocalAssetTestRunner(
+        testcase=testcase,
+        file_path=main_file,
+        files=file_list,
+        input_directory=self.input_dir,
+        arguments='',
+        required_arguments='',
+        threads=1,
+        deadline=time.time() + 60)
+    runner.set_test_expectations(False, False, 'FakeCrashState')
+
+    for dependency in file_list:
+      minimize_task.minimize_resource(runner, dependency, self.input_dir,
+                                      main_file)
+
+    crash_js_path = os.path.join(self.input_dir, 'assets', 'crash.js')
+    with open(crash_js_path, 'rb') as f:
+      self.assertEqual(f.read(), b'CRASH_TRIGGER();')
