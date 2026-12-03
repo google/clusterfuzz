@@ -1201,7 +1201,9 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       timeout_multiplier=get_testcase_timeout_multiplier(
           group.context.timeout_multiplier, crash, group.context.test_timeout),
       minimized_arguments=crash.arguments,
-      trusted=is_trusted)
+      trusted=is_trusted,
+      platform=uworker_output.platform,
+      platform_id=uworker_output.platform_id)
   testcase = data_handler.get_testcase_by_id(testcase_id)
   events.emit(
       events.TestcaseCreationEvent(
@@ -1215,10 +1217,6 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       build_url=fuzz_task_output.build_url,
       gn_args=fuzz_task_output.gn_args,
       update=True)
-  if uworker_output.platform_id:
-    testcase.platform = environment.base_platform(uworker_output.platform_id)
-    testcase.platform_id = uworker_output.platform_id
-    testcase.put()
 
   if group.context.fuzzer_metadata:
     sanitized_metadata = data_handler.sanitize_issue_metadata(

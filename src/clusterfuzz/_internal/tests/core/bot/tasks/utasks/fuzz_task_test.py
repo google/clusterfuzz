@@ -3197,20 +3197,68 @@ class EmitTestcaseCreationEventTest(unittest.TestCase):
     self.assertEqual('my_target',
                      valid_testcase.get_metadata('fuzzer_binary_name'))
 
-  def test_create_testcase_propagates_uworker_platform_id(self):
-    """Test creating a testcase persists the uworker's platform_id."""
-    self.mock.store_testcase.side_effect = _store_generic_testcase
-    self.uworker_output.platform_id = 'android:sdk_gphone64_x86_64:35'
+
+@test_utils.with_cloud_emulators('datastore')
+class CreateTestcasePlatformTest(unittest.TestCase):
+  """Tests create_testcase platform propagation via real testcase storage."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.events.emit',
+        'clusterfuzz._internal.bot.tasks.task_creation.create_tasks',
+        'clusterfuzz._internal.datastore.data_handler.get_project_name',
+    ])
+    self.mock.get_project_name.return_value = 'project'
+    os.environ['OS_OVERRIDE'] = 'LINUX'
+
+    fuzzer = data_types.Fuzzer(name='engine', trusted=True)
+    fuzzer.put()
+    self.uworker_input = _create_uworker_input()
+    self.uworker_input.setup_input.fuzzer.CopyFrom(
+        uworker_io.entity_to_protobuf(fuzzer))
+    self.group = uworker_msg_pb2.FuzzTaskCrashGroup(
+        main_crash=uworker_msg_pb2.FuzzTaskCrash(
+            crash_type='Heap-use-after-free',
+            crash_state='crash_state',
+            security_flag=False,
+            absolute_path='/path/testcase',
+            crash_time=1.0),
+        context=uworker_msg_pb2.FuzzContext(
+            timeout_multiplier=1.0, test_timeout=99),
+        one_time_crasher_flag=False)
+
+  def test_preserves_uworker_subplatform_and_platform_id(self):
+    """Tests create_testcase stores uworker platform and platform_id."""
+    uworker_output = uworker_msg_pb2.Output(
+        platform='android_emulator',
+        platform_id='android:sdk_gphone64_x86_64:35',
+        fuzz_task_output=uworker_msg_pb2.FuzzTaskOutput(crash_revision='1'))
 
     testcase = fuzz_task.create_testcase(
         group=self.group,
         uworker_input=self.uworker_input,
-        uworker_output=self.uworker_output,
+        uworker_output=uworker_output,
         fully_qualified_fuzzer_name='engine')
 
-    reloaded = testcase.key.get()
-    self.assertEqual(reloaded.platform, 'android')
+    reloaded = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertEqual(reloaded.platform, 'android_emulator')
     self.assertEqual(reloaded.platform_id, 'android:sdk_gphone64_x86_64:35')
+
+  def test_empty_uworker_platform_falls_back_to_host_defaults(self):
+    """Tests empty platform fields preserve postprocess host defaults."""
+    uworker_output = uworker_msg_pb2.Output(
+        fuzz_task_output=uworker_msg_pb2.FuzzTaskOutput(crash_revision='1'))
+
+    testcase = fuzz_task.create_testcase(
+        group=self.group,
+        uworker_input=self.uworker_input,
+        uworker_output=uworker_output,
+        fully_qualified_fuzzer_name='engine')
+
+    reloaded = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertEqual(reloaded.platform, 'linux')
+    self.assertEqual(reloaded.platform_id, 'linux')
 
 
 def _store_generic_testcase(*args, **kwargs):  # pylint: disable=unused-argument
