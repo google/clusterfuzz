@@ -125,11 +125,12 @@ def _filter_stacktrace(stacktrace):
   return '\n'.join(reversed(filtered_stacktrace_lines))
 
 
-def _prepare_component_revisions_dict(revision, job_type):
+def _prepare_component_revisions_dict(revision, job_type, platform_id=None):
   """Get a component revisions dict and git sha for a revision and job type.
 
   Revision is expected to be a commit position."""
-  revisions_dict = revisions.get_component_revisions_dict(revision, job_type)
+  revisions_dict = revisions.get_component_revisions_dict(
+      revision, job_type, platform_id=platform_id)
   if not revisions_dict:
     return revisions_dict, None
 
@@ -138,6 +139,23 @@ def _prepare_component_revisions_dict(revision, job_type):
   # predator.
   revisions_dict['src'] = revisions_dict.pop('/src')
   return revisions_dict, revisions_dict['src']['rev']
+
+
+def _normalize_platform_for_predator(platform):
+  """Normalize a job or testcase platform string for Predator."""
+  if not platform:
+    return platform
+
+  platform = environment.base_platform(platform).lower()
+  if environment.is_android(platform.upper()):
+    return 'android'
+  if platform.startswith('linux'):
+    return 'linux'
+  if platform.startswith('windows'):
+    return 'windows'
+  if platform.startswith('mac'):
+    return 'mac'
+  return platform
 
 
 def _set_predator_result_with_error(testcase, error_message):
@@ -168,7 +186,9 @@ def _prepare_predator_message(testcase):
     return None
 
   crash_revisions_dict, crash_revision_hash = _prepare_component_revisions_dict(
-      testcase.crash_revision, testcase.job_type)
+      testcase.crash_revision,
+      testcase.job_type,
+      platform_id=testcase.platform_id)
   # Do a None check since we can return {} for revision = 0.
   if crash_revisions_dict is None:
     _set_predator_result_with_error(
@@ -184,7 +204,9 @@ def _prepare_predator_message(testcase):
     end_revision = int(regression_parts[1])
 
     start_revisions_dict, start_revision_hash = (
-        _prepare_component_revisions_dict(start_revision, testcase.job_type))
+        _prepare_component_revisions_dict(
+            start_revision, testcase.job_type,
+            platform_id=testcase.platform_id))
     # Do a None check since we can return {} for revision = 0.
     if start_revisions_dict is None:
       _set_predator_result_with_error(
@@ -193,7 +215,8 @@ def _prepare_predator_message(testcase):
       return None
 
     end_revisions_dict, end_revision_hash = (
-        _prepare_component_revisions_dict(end_revision, testcase.job_type))
+        _prepare_component_revisions_dict(
+            end_revision, testcase.job_type, platform_id=testcase.platform_id))
     # Do a None check since we can return {} for revision = 0.
     if end_revisions_dict is None:
       _set_predator_result_with_error(
@@ -240,6 +263,9 @@ def _prepare_predator_message(testcase):
   }
 
   crash_stacktrace = _filter_stacktrace(data_handler.get_stacktrace(testcase))
+  job = data_types.Job.query(data_types.Job.name == testcase.job_type).get()
+  platform = _normalize_platform_for_predator(
+      job.platform if job and job.platform else testcase.platform)
 
   return pubsub.Message(
       data=json.dumps({
@@ -256,7 +282,7 @@ def _prepare_predator_message(testcase):
               'job_type': testcase.job_type,
               'testcase_id': testcase.key.id()
           },
-          'platform': testcase.platform,
+          'platform': platform,
           'client_id': 'clusterfuzz',
           'signature': testcase.crash_state,
       }).encode('utf-8'))
