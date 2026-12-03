@@ -93,6 +93,11 @@ class AndroidBuildV4ApiTest(unittest.TestCase):
     empty_token_creds.valid = True
     empty_token_creds.token = ''
 
+    whitespace_token_creds = mock.MagicMock(
+        spec=impersonated_credentials.Credentials)
+    whitespace_token_creds.valid = True
+    whitespace_token_creds.token = '   '
+
     none_token_creds = mock.MagicMock(spec=impersonated_credentials.Credentials)
     none_token_creds.valid = True
     none_token_creds.token = None
@@ -109,6 +114,7 @@ class AndroidBuildV4ApiTest(unittest.TestCase):
     for bad_creds in [
         auth_credentials.AnonymousCredentials(),
         empty_token_creds,
+        whitespace_token_creds,
         none_token_creds,
         bytes_token_creds,
         int_token_creds,

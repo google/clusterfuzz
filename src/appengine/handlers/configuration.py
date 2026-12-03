@@ -109,11 +109,13 @@ class Handler(base_handler.Handler):
 
     build_apiary_service_account_email = (
         request.get('build_apiary_service_account_email') or '').strip()
-    if (build_apiary_service_account_email and
-        not credentials.is_valid_service_account_email(
-            build_apiary_service_account_email)):
-      raise helpers.EarlyExitError(
-          'Invalid Android Build service account email.', 400)
+    if build_apiary_service_account_email:
+      if not credentials.is_valid_service_account_email(
+          build_apiary_service_account_email):
+        raise helpers.EarlyExitError(
+            'Invalid Android Build service account email.', 400)
+      build_apiary_service_account_email = (
+          build_apiary_service_account_email.lower())
 
     build_apiary_service_account_private_key = request.get(
         'build_apiary_service_account_private_key')

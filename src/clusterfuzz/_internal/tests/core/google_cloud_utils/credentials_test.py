@@ -77,6 +77,8 @@ class IsValidServiceAccountEmailTest(unittest.TestCase):
     max_length_email = ('a' * (254 - len(domain_suffix))) + domain_suffix
     valid_emails = [
         'android-build-api@example-project.iam.gserviceaccount.com',
+        'ANDROID-BUILD-API@EXAMPLE-PROJECT.IAM.GSERVICEACCOUNT.COM',
+        'Android-Build-Api@My-Project.Example.Com.Iam.GserviceAccount.Com',
         'android-build-api@my-project.example.com.iam.gserviceaccount.com',
         '123456789012-compute@developer.gserviceaccount.com',
         'my-project.example.com@appspot.gserviceaccount.com',
@@ -109,6 +111,9 @@ class IsValidServiceAccountEmailTest(unittest.TestCase):
         'sa@evilgserviceaccount.com',
         's\u0430@example.iam.gserviceaccount.com',
         '\u0661@example.iam.gserviceaccount.com',
+        'sa@\u212aexample.iam.gserviceaccount.com',
+        'sa@\u017fexample.iam.gserviceaccount.com',
+        'sa@example.iam.g\u017ferviceaccount.com',
         '../sa@example.iam.gserviceaccount.com',
         'sa@example.iam.gserviceaccount.com/../../other',
         'sa@example.iam.gserviceaccount.com%2fother',
@@ -148,10 +153,10 @@ class GetImpersonatedCredentialsTest(unittest.TestCase):
     self.mock.Request.return_value = self.mock_request
 
   def test_impersonates_valid_target_principal_and_refreshes(self):
-    """Trims email, creates impersonated credentials, and refreshes token."""
+    """Trims, lowercases email, creates impersonated creds, and refreshes."""
     scopes = ['https://www.googleapis.com/auth/androidbuild.internal']
     result = credentials.get_impersonated_credentials(
-        '  android-build-api@example-project.iam.gserviceaccount.com  ', scopes)
+        '  ANDROID-BUILD-API@EXAMPLE-PROJECT.IAM.GSERVICEACCOUNT.COM  ', scopes)
 
     self.assertIs(result, self.mock_impersonated_creds)
     self.mock.Credentials.assert_called_once_with(
@@ -183,7 +188,8 @@ class GetImpersonatedCredentialsTest(unittest.TestCase):
     with mock.patch(
         'clusterfuzz._internal.metrics.logs.warning') as mock_warning:
       for invalid_principal in [
-          '', '   ', None, 123, 'user@example.com',
+          '', '   ', None, 123, b'', b'sa@example.iam.gserviceaccount.com',
+          'user@example.com', 'sa@\u212aexample.iam.gserviceaccount.com',
           'sa@example.iam.gserviceaccount.com/../../other', secret_payload
       ]:
         with self.subTest(principal=invalid_principal):

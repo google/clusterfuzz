@@ -73,11 +73,11 @@ class ConfigurationHandlerPostTest(unittest.TestCase):
     with self.app.test_client() as client:
       return client.post('/configuration', data=form_data)
 
-  def test_saves_trimmed_valid_service_account_email(self):
-    """Saves trimmed valid Android Build service account email."""
+  def test_saves_trimmed_and_lowercased_valid_service_account_email(self):
+    """Saves trimmed canonical lowercase Android Build service account email."""
     resp = self._post_config(
         build_apiary_service_account_email=(
-            '  android-build-api@example-project.iam.gserviceaccount.com  '))
+            '  ANDROID-BUILD-API@EXAMPLE-PROJECT.IAM.GSERVICEACCOUNT.COM  '))
 
     self.assertEqual(resp.status_code, 200)
     self.assertEqual(
@@ -149,6 +149,7 @@ class ConfigurationHandlerPostTest(unittest.TestCase):
         'null',
         'undefined',
         'user@example.com',
+        'sa@\u212aexample.iam.gserviceaccount.com',
         'sa@example.iam.gserviceaccount.com/../../other',
     ]:
       with self.subTest(email=invalid_email):

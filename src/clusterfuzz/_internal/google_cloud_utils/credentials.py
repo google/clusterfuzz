@@ -49,7 +49,8 @@ _SIGNING_KEY_SECRET_ID = 'gcs-signer-key'
 _MAX_SERVICE_ACCOUNT_EMAIL_LENGTH = 254
 _SERVICE_ACCOUNT_EMAIL_REGEX = re.compile(
     r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?'
-    r'@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+gserviceaccount\.com')
+    r'@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+gserviceaccount\.com',
+    re.ASCII | re.IGNORECASE)
 
 
 def _use_anonymous_credentials():
@@ -147,6 +148,7 @@ def get_impersonated_credentials(
   if not is_valid_service_account_email(principal):
     logs.warning('Invalid target service account email for impersonation.')
     return None
+  principal = principal.lower()
 
   if not _has_valid_scopes(scopes):
     logs.warning(
@@ -191,7 +193,7 @@ def _has_valid_scopes(scopes) -> bool:
 
 
 def _create_impersonated_credentials(
-    source_creds: credentials.Credentials,
+    source_creds,
     target_principal: str,
     scopes: Sequence[str],
 ) -> impersonated_credentials.Credentials:

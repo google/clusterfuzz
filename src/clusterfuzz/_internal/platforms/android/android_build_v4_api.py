@@ -65,7 +65,7 @@ class AndroidBuildV4Api:
     """
     if not credentials.valid:
       credentials.refresh(Request())
-    if not isinstance(credentials.token, str) or not credentials.token:
+    if not isinstance(credentials.token, str) or not credentials.token.strip():
       raise google.auth.exceptions.GoogleAuthError(
           'Credentials did not produce an access token.')
     return AndroidBuildV4Api(credentials.token)

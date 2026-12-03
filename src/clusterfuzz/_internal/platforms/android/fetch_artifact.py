@@ -15,13 +15,17 @@
 minor modifications, especially without any google3 specific library
 dependencies)."""
 
+import base64
 import json
 import os
 import re
 from typing import List
 from typing import Optional
 
+from cryptography import exceptions as cryptography_exceptions
+from cryptography.hazmat.primitives.asymmetric import rsa
 from google.auth import credentials as auth_credentials
+from google.auth import exceptions as auth_exceptions
 from google.oauth2 import service_account
 
 from clusterfuzz._internal.base import feature_flags
@@ -51,6 +55,21 @@ DEFAULT_STABLE_CUTTLEFISH_BUILD_INFO = (
     "gs://android-haiku/target-cuttlefish/stable_build_info.json")
 
 API_VERSION = 'V4'
+
+_AUTH_MODE_IMPERSONATION = 'impersonation'
+_AUTH_MODE_PRIVATE_KEY = 'private_key'
+_ASCII_WHITESPACE_TABLE = str.maketrans('', '', ' \t\r\n')
+_MAX_ERROR_PAYLOAD_LENGTH = 8192
+_MAX_ERROR_STATUS_LENGTH = 64
+_MAX_ERROR_MESSAGE_LENGTH = 256
+_SENSITIVE_ERROR_PATTERN = re.compile(
+    r'(?:ya29\.|1//[A-Za-z0-9_-]{10,}|'
+    r'(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{3,}\.[A-Za-z0-9_-]{3,}|'
+    r'-----BEGIN\s+(?:[A-Z0-9]+\s+)*PRIVATE\s+KEY-----|'
+    r'bearer\s+\S+|authorization\s*:\s*\S+|'
+    r'["\']?\b(?:accessToken|access_token|privateKey|private_key|'
+    r'refreshToken|refresh_token|idToken|id_token|'
+    r'clientSecret|client_secret)\b["\']?\s*[:=])', re.IGNORECASE)
 
 
 def _call_android_api_enabled():
@@ -186,88 +205,153 @@ def _get_client() -> Optional[AndroidBuildV4Api]:
   logs.debug(
       'AndroidBuildAPI client initialization started.', api_version=API_VERSION)
 
-  error_type = None
-  try:
-    api_credentials = _get_credentials()
-    if not api_credentials:
-      return None
-    return AndroidBuildV4Api.create_authenticated(api_credentials)
-  except Exception as e:
-    error_type = type(e).__name__
-
-  logs.error(
-      'Failed to initialize AndroidBuildV4Api.',
-      api_version=API_VERSION,
-      error_type=error_type)
-  return None
-
-
-def _get_credentials() -> Optional[auth_credentials.Credentials]:
-  """Returns credentials for authenticating with the Android Build API."""
-  raw_service_account_email = db_config.get_value(
-      'build_apiary_service_account_email')
-  if _is_service_account_email_configured(raw_service_account_email):
-    return _create_impersonated_credentials(raw_service_account_email)
-
-  return _create_private_key_credentials()
-
-
-def _is_service_account_email_configured(value) -> bool:
-  """Returns whether the service account email config entry is set."""
-  if isinstance(value, str):
-    return bool(value.strip())
-  return value is not None
-
-
-def _create_impersonated_credentials(
-    raw_service_account_email) -> Optional[auth_credentials.Credentials]:
-  """Creates impersonated credentials for the configured service account."""
-  if not isinstance(raw_service_account_email, str):
-    logs.error(
-        'Configured Android build service account email must be a string.')
-    return None
-
-  service_account_email = raw_service_account_email.strip()
-  logs.debug(
-      'AndroidBuildAPI using service account impersonation.',
-      api_version=API_VERSION,
-      auth_mode='impersonation')
-  impersonated_creds = credentials.get_impersonated_credentials(
-      service_account_email, ANDROID_BUILD_API_SCOPES)
-  if impersonated_creds is None:
-    logs.error(
-        'Failed to create impersonated credentials for Android Build API.')
-    return None
-
-  return impersonated_creds
-
-
-def _create_private_key_credentials() -> Optional[auth_credentials.Credentials]:
-  """Creates credentials from the deprecated service account private key."""
-  private_key = db_config.get_value('build_apiary_service_account_private_key')
-  if not _is_private_key_configured(private_key):
+  config = db_config.get()
+  raw_email = getattr(config, 'build_apiary_service_account_email', None)
+  raw_private_key = getattr(config, 'build_apiary_service_account_private_key',
+                            None)
+  has_email = (
+      bool(raw_email.strip())
+      if isinstance(raw_email, str) else raw_email is not None)
+  has_private_key = (
+      bool(raw_private_key.strip()) if isinstance(raw_private_key, (str, bytes))
+      else raw_private_key is not None)
+  if not has_email and not has_private_key:
     logs.warning(
         'Android build apiary credentials are not set, skip artifact fetch.')
     return None
 
+  auth_mode = (
+      _AUTH_MODE_IMPERSONATION if has_email else _AUTH_MODE_PRIVATE_KEY)
+
+  error_details = {}
+  try:
+    api_credentials = _get_credentials(auth_mode, raw_email, raw_private_key)
+    if not api_credentials:
+      return None
+    return AndroidBuildV4Api.create_authenticated(api_credentials)
+  except (auth_exceptions.GoogleAuthError, ValueError) as exc:
+    error_details = _extract_safe_error_details(exc)
+
+  logs.error(
+      'Failed to initialize AndroidBuildV4Api.',
+      api_version=API_VERSION,
+      auth_mode=auth_mode,
+      **error_details)
+  return None
+
+
+def _get_credentials(
+    auth_mode: str,
+    raw_email,
+    raw_private_key,
+) -> Optional[auth_credentials.Credentials]:
+  """Returns credentials for authenticating with the Android Build API."""
+  if auth_mode == _AUTH_MODE_IMPERSONATION:
+    logs.debug(
+        'AndroidBuildAPI using service account impersonation.',
+        api_version=API_VERSION,
+        auth_mode=auth_mode)
+    impersonated_creds = credentials.get_impersonated_credentials(
+        raw_email, ANDROID_BUILD_API_SCOPES)
+    if impersonated_creds is None:
+      logs.error(
+          'Failed to create impersonated credentials for Android Build API.',
+          api_version=API_VERSION,
+          auth_mode=auth_mode)
+    return impersonated_creds
+
+  if not isinstance(raw_private_key, (str, bytes)):
+    raise ValueError(
+        'Android build service account private key must be a JSON string.')
+
+  private_key = raw_private_key
+  if isinstance(private_key, str) and private_key.startswith(
+      db_config.BASE64_MARKER):
+    encoded_key = private_key[len(db_config.BASE64_MARKER):].translate(
+        _ASCII_WHITESPACE_TABLE)
+    private_key = base64.b64decode(encoded_key, validate=True)
+
   logs.debug(
       'AndroidBuildAPI using service account private key.',
       api_version=API_VERSION,
-      auth_mode='private_key')
+      auth_mode=auth_mode)
   key_dict = json.loads(private_key)
   if not isinstance(key_dict, dict):
     raise ValueError(
         'Android build service account private key must be a JSON object.')
 
-  return service_account.Credentials.from_service_account_info(
-      key_dict, scopes=ANDROID_BUILD_API_SCOPES)
+  try:
+    sa_creds = service_account.Credentials.from_service_account_info(
+        key_dict, scopes=ANDROID_BUILD_API_SCOPES)
+  except (TypeError, cryptography_exceptions.UnsupportedAlgorithm) as exc:
+    raise ValueError(
+        'Unsupported or encrypted Android build service account private key.'
+    ) from exc
+
+  if isinstance(sa_creds, service_account.Credentials):
+    signer_key = getattr(sa_creds.signer, '_key', None)
+    if signer_key is not None and not isinstance(signer_key, rsa.RSAPrivateKey):
+      raise ValueError(
+          'Android build service account private key must be an RSA key.')
+
+  return sa_creds
 
 
-def _is_private_key_configured(value) -> bool:
-  """Returns whether the deprecated private key config entry is set."""
-  if isinstance(value, (str, bytes)):
-    return bool(value.strip())
-  return value is not None
+def _extract_safe_error_details(exc: Exception) -> dict[str, str | int]:
+  """Extracts non-secret structured error fields for failure logs."""
+  details: dict[str, str | int] = {'error_type': type(exc).__name__}
+  if not isinstance(exc, auth_exceptions.RefreshError) or len(exc.args) < 2:
+    return details
+
+  raw_payload = exc.args[1]
+  if isinstance(raw_payload, dict):
+    payload = raw_payload
+  elif (isinstance(raw_payload, (str, bytes)) and
+        len(raw_payload) <= _MAX_ERROR_PAYLOAD_LENGTH):
+    try:
+      payload = json.loads(raw_payload)
+    except ValueError:
+      return details
+  else:
+    return details
+
+  if not isinstance(payload, dict):
+    return details
+
+  error = payload.get('error')
+  if isinstance(error, dict):
+    code = error.get('code')
+    if isinstance(code, int) and not isinstance(code, bool):
+      details['error_code'] = code
+    status = _sanitize_error_field(
+        error.get('status'), _MAX_ERROR_STATUS_LENGTH)
+    if status:
+      details['error_status'] = status
+    message = _sanitize_error_field(
+        error.get('message'), _MAX_ERROR_MESSAGE_LENGTH)
+    if message:
+      details['error_message'] = message
+  elif isinstance(error, str):
+    status = _sanitize_error_field(error, _MAX_ERROR_STATUS_LENGTH)
+    if status:
+      details['error_status'] = status
+    message = _sanitize_error_field(
+        payload.get('error_description'), _MAX_ERROR_MESSAGE_LENGTH)
+    if message:
+      details['error_message'] = message
+
+  return details
+
+
+def _sanitize_error_field(raw_value, max_length: int) -> Optional[str]:
+  """Returns a bounded single-line string if it contains no secret markers."""
+  if not isinstance(raw_value,
+                    str) or len(raw_value) > _MAX_ERROR_PAYLOAD_LENGTH:
+    return None
+  cleaned = ' '.join(raw_value.split())
+  if not cleaned or _SENSITIVE_ERROR_PATTERN.search(cleaned):
+    return None
+  return cleaned[:max_length]
 
 
 def _get_stable_build_info():
