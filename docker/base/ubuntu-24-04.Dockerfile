@@ -116,8 +116,8 @@ RUN curl -sS https://www.python.org/ftp/python/3.11.18/Python-3.11.18.tgz | tar 
     cd / && \
     # Upgrade the pip and setuptools that ensurepip installed, and drop its
     # bundled wheels: nothing in the image uses ensurepip.
-    # setuptools stays on 81: 82 dropped pkg_resources, which pipenv 2022.8.5
-    # still imports.
+    # setuptools stays on 81 until pipenv is removed at the end: 82 dropped
+    # pkg_resources, which pipenv 2022.8.5 still imports.
     pip3.11 --no-cache-dir install --upgrade pip==26.2.2 setuptools==81.0.0 && \
     rm -f /usr/local/lib/python3.11/ensurepip/_bundled/*.whl
 # virtualenv also embeds pip and setuptools wheels for Python 3.9 environments.
@@ -128,15 +128,16 @@ RUN pip3.11 --no-cache-dir install pipenv==2022.8.5 virtualenv==21.15.1 && \
 RUN ln -s /usr/local/bin/python3.11 /usr/bin/python3.11 && \
     ln -s /usr/bin/python3.11 /usr/bin/python3
 
-# Install Node.js 22.x from binary to maintain version consistency
+# Install Node.js 22.x from binary to maintain version consistency. Only node
+# itself is kept: the bots run .js testcases with it, but nothing uses npm, and
+# npm bundles tar, glob and minimatch versions with known CVEs. Images that
+# need npm (ci) add it back.
 RUN cd /tmp && \
     curl -sSL https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz -o node.tar.xz && \
     tar -xJf node.tar.xz && \
     mv node-v22.23.4-linux-x64 /usr/local/node && \
     rm node.tar.xz && \
-    # Upgrade the npm that comes with Node 22.
-    PATH="/usr/local/node/bin:${PATH}" npm install -g npm@12.2.2 && \
-    rm -rf /root/.npm
+    rm -rf /usr/local/node/lib/node_modules/npm /usr/local/node/bin/npm /usr/local/node/bin/npx
 ENV PATH="/usr/local/node/bin:${PATH}"
 
 # Support i386.
@@ -181,6 +182,10 @@ RUN cd /data && \
     # Make pip3.11 the default so that pipenv install --system works.
     mv /usr/local/bin/pip3.11 /usr/local/bin/pip && \
     python3.11 -m pipenv install --deploy --system && \
-    rm -rf /root/.cache/pipenv
+    rm -rf /root/.cache/pipenv && \
+    # pipenv is only needed for the install above, and it's the only thing that
+    # needs setuptools 81 (for pkg_resources), so drop it and upgrade setuptools.
+    pip uninstall -y pipenv && \
+    pip --no-cache-dir install --upgrade setuptools==84.2.1
 
 CMD ["bash", "-ex", "/data/start.sh"]
