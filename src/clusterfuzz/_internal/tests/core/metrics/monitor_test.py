@@ -20,6 +20,7 @@ import queue
 import threading
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 from clusterfuzz._internal.metrics import monitor
@@ -525,6 +526,51 @@ class WrapWithMonitoringTest(unittest.TestCase):
       with monitor.wrap_with_monitoring():
         pass
     self.assertEqual(0, monitor._active_monitoring_count)
+
+  def test_trigger_shutdown_cleanup(self):
+    """Tests _trigger_shutdown_cleanup runs callbacks and force-stops."""
+    callback = mock.Mock()
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with patch.object(monitor, '_on_sigterm_callbacks', [callback]):
+        with monitor.wrap_with_monitoring():
+          with monitor.wrap_with_monitoring():
+            daemon = monitor._monitoring_daemon
+            self.assertEqual(2, monitor._active_monitoring_count)
+            monitor._trigger_shutdown_cleanup()
+            callback.assert_called_once()
+            self.assertEqual(0, monitor._active_monitoring_count)
+            self.assertIsNone(monitor._monitoring_daemon)
+            self.assertFalse(daemon._flushing_thread.is_alive())
+        self.assertEqual(0, monitor._active_monitoring_count)
+
+  def test_preemptible_poller_refcounting(self):
+    """Tests _PreemptionPoller starts once on 0->1 and stops on 1->0."""
+    self.mock.is_preemptible.return_value = True
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with patch.object(monitor, '_PreemptionPoller') as mock_poller_cls:
+        poller = mock_poller_cls.return_value
+        with monitor.wrap_with_monitoring():
+          self.assertEqual(1, monitor._active_monitoring_count)
+          self.assertIs(poller, monitor._preemption_poller)
+          mock_poller_cls.assert_called_once_with(
+              monitor.PREEMPTION_CHECK_INTERVAL)
+          poller.start.assert_called_once()
+          poller.stop.assert_not_called()
+
+          with monitor.wrap_with_monitoring():
+            self.assertEqual(2, monitor._active_monitoring_count)
+            self.assertIs(poller, monitor._preemption_poller)
+            mock_poller_cls.assert_called_once()
+            poller.start.assert_called_once()
+            poller.stop.assert_not_called()
+
+          self.assertEqual(1, monitor._active_monitoring_count)
+          self.assertIs(poller, monitor._preemption_poller)
+          poller.stop.assert_not_called()
+
+        self.assertEqual(0, monitor._active_monitoring_count)
+        self.assertIsNone(monitor._preemption_poller)
+        poller.stop.assert_called_once()
 
 
 @unittest.skip('Skip this because it\'s only used by metzman for debugging.')
