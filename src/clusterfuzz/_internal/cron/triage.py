@@ -538,7 +538,7 @@ def _get_latest_confirmed_crash_timestamp(
       testcase.created,
       testcase.get_metadata('last_tested_crash_time'),
   ):
-    normalized = _normalize_utc_naive(candidate)
+    normalized = dates.normalize_utc_naive(candidate)
     if normalized is not None:
       timestamps.append(normalized)
 
@@ -546,15 +546,6 @@ def _get_latest_confirmed_crash_timestamp(
     return None
 
   return max(timestamps)
-
-
-def _normalize_utc_naive(value) -> datetime.datetime | None:
-  """Normalizes a datetime value to naive UTC if valid."""
-  if not isinstance(value, datetime.datetime):
-    return None
-  if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
-    return value.replace(tzinfo=None)
-  return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
 
 
 def _emit_untriaged_testcase_age_metric(testcase: data_types.Testcase,

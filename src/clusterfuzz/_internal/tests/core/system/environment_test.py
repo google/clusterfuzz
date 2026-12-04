@@ -962,3 +962,24 @@ class EnsureOpenFileLimitTest(unittest.TestCase):
     with unittest.mock.patch.object(environment, 'resource', mock_resource):
       environment.ensure_open_file_limit()
     self.mock.warning.assert_called_once()
+
+
+class IsAndroidTest(unittest.TestCase):
+  """Tests for is_android."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+
+  def test_case_insensitive_explicit_platform(self):
+    """Test explicit platform strings are matched case-insensitively."""
+    environment.set_value('OS_OVERRIDE', 'LINUX')
+    self.assertTrue(environment.is_android('android_emulator'))
+    self.assertTrue(environment.is_android('ANDROID'))
+    self.assertFalse(environment.is_android('linux'))
+
+  def test_defaults_to_host_platform(self):
+    """Test omitting platform checks the host OS_OVERRIDE."""
+    environment.set_value('OS_OVERRIDE', 'ANDROID')
+    self.assertTrue(environment.is_android())
+    environment.set_value('OS_OVERRIDE', 'LINUX')
+    self.assertFalse(environment.is_android())
