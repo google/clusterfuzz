@@ -221,7 +221,7 @@ class TestFindMinRevision(unittest.TestCase):
     self.assertEqual(output.regression_task_output.regression_range_end, 10)
 
     self.assertEqual(self.reproduces_calls,
-                     [126, 124, 120, 112, 96, 64, 2, 4, 6, 8, 10])
+                     [126, 124, 120, 112, 96, 64, 2, 4, 6, 34, 20, 12, 8, 10])
 
   def test_regressed_at_min_good_revision_with_min_revision(self):
     """Ensures that `find_min_revision` returns a result if we reproduce
@@ -312,8 +312,9 @@ class TestFindMinRevision(unittest.TestCase):
     self.assertEqual(regression_task_output.last_regression_min, 2)
     self.assertEqual(regression_task_output.last_regression_max, 128)
 
-    # We try all revisions in reverse order.
-    self.assertEqual(self.reproduces_calls, list(range(126, 0, -2)))
+    # Exponentially skips bad builds backwards until hitting the non-crashing
+    # earliest revision.
+    self.assertEqual(self.reproduces_calls, [126, 124, 120, 112, 96, 64, 2])
 
   def test_revisions_all_bad(self):
     """Ensures that `find_min_revision` identifies that the max
@@ -335,8 +336,11 @@ class TestFindMinRevision(unittest.TestCase):
     self.assertEqual(output.regression_task_output.regression_range_start, 0)
     self.assertEqual(output.regression_task_output.regression_range_end, 128)
 
-    # We try all revisions in reverse order.
-    self.assertEqual(self.reproduces_calls, list(range(126, 0, -2)))
+    # Exponentially skips bad builds backwards, probes EXTREME_REVISIONS_TO_TEST
+    # from the floor, then binary-searches the remaining range.
+    self.assertEqual(
+        self.reproduces_calls,
+        [126, 124, 120, 112, 96, 64, 2, 4, 6, 60, 90, 106, 114, 118, 122])
 
   def test_timeout(self):
     """Ensures that `find_min_revision` stops after its deadline."""
@@ -368,13 +372,13 @@ class TestFindMinRevision(unittest.TestCase):
                      uworker_msg_pb2.REGRESSION_TIMEOUT_ERROR)
     self.assertEqual(
         output.error_message, 'Timed out searching for min revision. ' +
-        'Current max: r128, next revision: r120')
+        'Current max: r128, next revision: r112')
 
     self.assertFalse(
         output.regression_task_output.HasField('last_regression_min'))
     self.assertEqual(output.regression_task_output.last_regression_max, 128)
 
-    self.assertEqual(self.reproduces_calls, [126, 124, 122])
+    self.assertEqual(self.reproduces_calls, [126, 124, 120])
 
   def test_resume(self):
     """Ensures that `find_min_revision` can continue after a timeout."""
@@ -504,6 +508,153 @@ class TestFindMinRevision(unittest.TestCase):
 
     # Exponentiation starts back from crash revision with step size 1.
     self.assertEqual(self.reproduces_calls, [126, 124, 120, 112, 96, 64])
+
+  def test_large_bad_build_floor_bisects_logarithmically(self):
+    """Ensures a long prefix of bad builds followed by crashing good builds
+    finds 0:first_good in logarithmic calls."""
+    revision_list = list(range(1, 1001))
+    self.testcase.crash_revision = 1000
+    self.testcase.put()
+
+    def repros(revision):
+      if revision <= 500:
+        return False, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
+      return True, None
+
+    self.reproduces_in_revision = repros
+    regression_task_output = uworker_msg_pb2.RegressionTaskOutput()
+    min_index, max_index, output = regression_task.find_min_revision(
+        self.testcase, '/a/b', 'job_name', None, self.deadline, revision_list,
+        len(revision_list) - 1, regression_task_output)
+
+    self.assertIsNone(min_index)
+    self.assertIsNone(max_index)
+    self.assertIsNotNone(output)
+    self.assertEqual(output.regression_task_output.regression_range_start, 0)
+    self.assertEqual(output.regression_task_output.regression_range_end, 501)
+    self.assertLessEqual(len(self.reproduces_calls), 35)
+
+  def test_bad_build_floor_respects_min_revision(self):
+    """Ensures _bisect_from_bad_floor never tests revisions below MIN_REVISION
+    and returns 0:first_good when all good builds at or above MIN_REVISION
+    crash."""
+    os.environ['MIN_REVISION'] = '10'
+    revision_list = list(range(2, 62, 2))
+    self.testcase.crash_revision = 60
+    self.testcase.put()
+
+    def repros(revision):
+      if revision < 20:
+        return False, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
+      return True, None
+
+    self.reproduces_in_revision = repros
+    regression_task_output = uworker_msg_pb2.RegressionTaskOutput()
+    min_index, max_index, output = regression_task.find_min_revision(
+        self.testcase, '/a/b', 'job_name', None, self.deadline, revision_list,
+        len(revision_list) - 1, regression_task_output)
+
+    self.assertIsNone(min_index)
+    self.assertIsNone(max_index)
+    self.assertIsNotNone(output)
+    self.assertEqual(output.regression_task_output.regression_range_start, 0)
+    self.assertEqual(output.regression_task_output.regression_range_end, 20)
+    self.assertTrue(all(rev >= 10 for rev in self.reproduces_calls))
+
+  def test_bad_build_floor_timeout_preserves_max_revision(self):
+    """Ensures hitting deadline inside _bisect_from_bad_floor returns
+    REGRESSION_TIMEOUT_ERROR with updated last_regression_max and
+    last_regression_min unset."""
+    revision_list = list(range(2, 66, 2))
+    self.testcase.crash_revision = 64
+    self.testcase.put()
+    self.deadline = 1.
+
+    bisect_mid_seen = False
+
+    def repros(revision):
+      nonlocal bisect_mid_seen
+      if revision < 16:
+        if revision == 6:
+          bisect_mid_seen = True
+        return False, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
+      if bisect_mid_seen:
+        self.mock_time = 2.
+      return True, None
+
+    self.reproduces_in_revision = repros
+    regression_task_output = uworker_msg_pb2.RegressionTaskOutput()
+    regression_task_output.last_regression_max = 64
+    min_index, max_index, output = regression_task.find_min_revision(
+        self.testcase, '/a/b', 'job_name', None, self.deadline, revision_list,
+        len(revision_list) - 1, regression_task_output)
+
+    self.assertIsNone(min_index)
+    self.assertIsNone(max_index)
+    self.assertIsNotNone(output)
+    self.assertEqual(output.error_type,
+                     uworker_msg_pb2.REGRESSION_TIMEOUT_ERROR)
+    self.assertFalse(
+        output.regression_task_output.HasField('last_regression_min'))
+    self.assertEqual(output.regression_task_output.last_regression_max, 18)
+
+  def test_bad_build_floor_build_setup_error_stops_immediately(self):
+    """Ensures REGRESSION_BUILD_SETUP_ERROR inside _bisect_from_bad_floor is
+    returned immediately without testing further revisions."""
+    revision_list = list(range(2, 66, 2))
+    self.testcase.crash_revision = 64
+    self.testcase.put()
+
+    def repros(revision):
+      if revision < 16:
+        return False, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
+      if revision == 18:
+        return None, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BUILD_SETUP_ERROR,
+            error_message='Build setup failed r18')
+      return True, None
+
+    self.reproduces_in_revision = repros
+    regression_task_output = uworker_msg_pb2.RegressionTaskOutput()
+    min_index, max_index, output = regression_task.find_min_revision(
+        self.testcase, '/a/b', 'job_name', None, self.deadline, revision_list,
+        len(revision_list) - 1, regression_task_output)
+
+    self.assertIsNone(min_index)
+    self.assertIsNone(max_index)
+    self.assertIsNotNone(output)
+    self.assertEqual(output.error_type,
+                     uworker_msg_pb2.REGRESSION_BUILD_SETUP_ERROR)
+    self.assertEqual(self.reproduces_calls[-1], 18)
+
+  def test_bad_build_floor_returns_non_crashing_min_bounds(self):
+    """Ensures find_min_revision returns (min_index, max_index) when a good
+    non-crashing build exists above a bad-build floor."""
+    revision_list = list(range(2, 66, 2))
+    self.testcase.crash_revision = 64
+    self.testcase.put()
+
+    def repros(revision):
+      if revision < 16:
+        return False, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
+      return revision >= 26, None
+
+    self.reproduces_in_revision = repros
+    regression_task_output = uworker_msg_pb2.RegressionTaskOutput()
+    min_index, max_index, output = regression_task.find_min_revision(
+        self.testcase, '/a/b', 'job_name', None, self.deadline, revision_list,
+        len(revision_list) - 1, regression_task_output)
+
+    self.assertIsNone(output)
+    self.assertIsNotNone(min_index)
+    self.assertIsNotNone(max_index)
+    self.assertLess(revision_list[min_index], 26)
+    self.assertGreaterEqual(revision_list[max_index], 26)
 
 
 def _sample(input_list, count):
@@ -1059,10 +1210,10 @@ class UtaskMainTest(unittest.TestCase):
     def reproduces(revision):
       if revision == 100:
         return True, None
-      if revision == 50:
+      if revision <= 10:
         return False, None
 
-      # Literally ever other build is bad.
+      # 44 of 51 builds are bad between the non-crashing floor and max.
       return False, uworker_msg_pb2.Output(
           error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
 
@@ -1073,7 +1224,7 @@ class UtaskMainTest(unittest.TestCase):
     self.assertEqual(output.error_message, "")
     self.assertEqual(output.error_type, uworker_msg_pb2.ErrorType.NO_ERROR)
 
-    self.assertEqual(output.regression_task_output.regression_range_start, 50)
+    self.assertEqual(output.regression_task_output.regression_range_start, 10)
     self.assertEqual(output.regression_task_output.regression_range_end, 100)
 
   def test_timeout_bisect_no_progress(self):
@@ -1150,6 +1301,38 @@ class UtaskMainTest(unittest.TestCase):
     self.assertEqual(output.regression_task_output.last_regression_max, 100)
     self.assertFalse(
         output.regression_task_output.HasField('last_regression_min'))
+
+  def test_bad_build_floor_finds_non_crashing_min_and_bisects(self):
+    """Ensures utask_main finds the exact regression range when a bad-build
+    prefix is followed by good non-crashing builds then crashing builds."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 64
+    testcase.put()
+
+    revision_list = list(range(2, 66, 2))
+
+    def repros(revision):
+      if revision < 16:
+        return False, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
+      return revision >= 26, None
+
+    self.reproduces_in_revision = repros
+    self.mock.get_revisions_list.return_value = list(revision_list)
+    uworker_input = uworker_msg_pb2.Input(
+        testcase_id=str(testcase.key.id()),
+        testcase=uworker_io.entity_to_protobuf(testcase),
+        job_type='foo-job',
+        setup_input=uworker_msg_pb2.SetupInput(),
+        regression_task_input=uworker_msg_pb2.RegressionTaskInput(),
+    )
+
+    output = regression_task.utask_main(uworker_input)
+
+    self.assertEqual(output.error_message, '')
+    self.assertEqual(output.error_type, uworker_msg_pb2.ErrorType.NO_ERROR)
+    self.assertEqual(output.regression_task_output.regression_range_start, 24)
+    self.assertEqual(output.regression_task_output.regression_range_end, 26)
 
 
 @test_utils.with_cloud_emulators('datastore')

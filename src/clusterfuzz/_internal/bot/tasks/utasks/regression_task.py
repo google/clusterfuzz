@@ -153,6 +153,82 @@ def _testcase_reproduces_in_revision(
   return result.is_crash(), None
 
 
+def _bisect_from_bad_floor(
+    testcase: data_types.Testcase,
+    testcase_file_path: str,
+    job_type: str,
+    fuzz_target: Optional[data_types.FuzzTarget],
+    deadline: float,
+    revision_list: List[int],
+    low_bad_index: int,
+    max_index: int,
+    regression_task_output: uworker_msg_pb2.RegressionTaskOutput,  # pylint: disable=no-member
+) -> tuple[int, int, None] | tuple[None, None, uworker_msg_pb2.Output]:  # pylint: disable=no-member
+  """Binary-searches between a bad-build floor and a known crashing revision.
+
+  Args:
+    testcase: Passed to `_testcase_reproduces_in_revision()`.
+    testcase_file_path: Passed to `_testcase_reproduces_in_revision()`.
+    job_type: Passed to `_testcase_reproduces_in_revision()`.
+    fuzz_target: Passed to `_testcase_reproduces_in_revision()`.
+    deadline: The timestamp (comparable to `time.time()`) past which we should
+      stop the search and time out.
+    revision_list: The list of revisions available to test.
+    low_bad_index: Index of a known `REGRESSION_BAD_BUILD_ERROR` floor.
+    max_index: Index of a known good crashing revision (`low_bad_index <
+      max_index`).
+    regression_task_output: Output argument updated with progress and results.
+
+  Returns:
+    `(min_index, max_index, None)` if a non-crashing good revision is found,
+    otherwise `(None, None, output)` on timeout, error, or when no good earlier
+    revision exists (`0:revision_list[high]`).
+  """
+  low = low_bad_index
+  high = max_index
+
+  while high - low > 1:
+    mid = (low + high) // 2
+    mid_revision = revision_list[mid]
+
+    if time.time() > deadline:
+      return None, None, uworker_msg_pb2.Output(  # pylint: disable=no-member
+          error_type=uworker_msg_pb2.REGRESSION_TIMEOUT_ERROR,  # pylint: disable=no-member
+          error_message=(
+              'Timed out searching for min revision. '
+              'Current max: r%d, next revision: r%d' %
+              (regression_task_output.last_regression_max, mid_revision)),
+          regression_task_output=regression_task_output)
+
+    is_crash, error = _testcase_reproduces_in_revision(
+        testcase,
+        testcase_file_path,
+        job_type,
+        mid_revision,
+        regression_task_output,
+        fuzz_target,
+        should_log=False)
+
+    if error:
+      if error.error_type == uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR:  # pylint: disable=no-member
+        low = mid
+        continue
+      return None, None, error
+
+    if not is_crash:
+      regression_task_output.last_regression_min = mid_revision
+      regression_task_output.last_regression_max = revision_list[high]
+      return mid, high, None
+
+    high = mid
+    regression_task_output.last_regression_max = mid_revision
+
+  regression_task_output.regression_range_start = 0
+  regression_task_output.regression_range_end = revision_list[high]
+  return None, None, uworker_msg_pb2.Output(  # pylint: disable=no-member
+      regression_task_output=regression_task_output)
+
+
 def find_min_revision(
     testcase: data_types.Testcase,
     testcase_file_path: str,
@@ -284,12 +360,15 @@ def find_min_revision(
   # Make sure we account for MIN_REVISION.
   first_revision = revisions.get_first_revision_in_list(revision_list)
   first_index = revisions.find_min_revision_index(revision_list, first_revision)
+  assert first_index is not None
+
+  bad_build_step = 1
+  floor_bad_builds = 0
 
   while True:
-    # If we fall off the end of the revision list, try the earliest revision.
-    # Note that if the earliest revision is bad, we will skip it and try the
-    # next one. This will go on until we find the first good revision, at which
-    # point we will stop looping.
+    # If we fall off the end of the revision list, probe up to
+    # EXTREME_REVISIONS_TO_TEST builds from the floor before falling back to
+    # binary search between the bad floor and `max_index`.
     next_index = max(next_index, first_index)
     next_revision = revision_list[next_index]
 
@@ -318,18 +397,31 @@ def find_min_revision(
         should_log=False)
 
     if error:
-      # If this revision contains a bad build, skip it and try the previous one.
-      # Remove the revision from the list so we don't try using it again during
-      # this run.
+      # If this revision contains a bad build, skip it and remove it from the
+      # list so we don't try using it again during this run.
       if error.error_type == uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR:  # pylint: disable=no-member
+        if next_index == first_index:
+          floor_bad_builds += 1
+          if floor_bad_builds >= EXTREME_REVISIONS_TO_TEST:
+            return _bisect_from_bad_floor(
+                testcase, testcase_file_path, job_type, fuzz_target, deadline,
+                revision_list, first_index, max_index, regression_task_output)
+          del revision_list[next_index]
+          max_index -= 1
+          crash_index -= 1
+          continue
+
         del revision_list[next_index]
-        next_index -= 1
         max_index -= 1
         crash_index -= 1
+        next_index -= bad_build_step
+        bad_build_step *= 2
         continue
 
       # For all other errors, stop here.
       return None, None, error
+
+    bad_build_step = 1
 
     if not is_crash:
       # We found a suitable min revision, success!
