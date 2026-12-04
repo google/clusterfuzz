@@ -17,6 +17,7 @@
 import datetime
 import os
 import queue
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -43,6 +44,13 @@ class InitializeTest(unittest.TestCase):
     self.mock.get.return_value = True
 
     os.environ['BOT_NAME'] = 'somebot'
+    self._reset_monitor_state()
+    self.addCleanup(self._reset_monitor_state)
+
+  def _reset_monitor_state(self):
+    monitor._active_monitoring_count = 0
+    monitor._monitoring_daemon = None
+    monitor._preemption_poller = None
 
   def test_local(self):
     """Tests no initialization on local development."""
@@ -316,6 +324,246 @@ class MonitorTest(unittest.TestCase):
     self.assertIsInstance(gauge, monitor._MockMetric)
 
 
+class FlushMetricsTest(unittest.TestCase):
+  """Tests for _flush_metrics and _MetricsStore clearing behavior."""
+
+  def setUp(self):
+    monitor.metrics_store().reset_for_testing()
+    helpers.patch_environ(self, {})
+    helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.get_application_id',
+        'clusterfuzz._internal.google_cloud_utils.compute_metadata.is_gce',
+        'clusterfuzz._internal.metrics.logs.error',
+        'clusterfuzz._internal.metrics.logs.warning',
+        'clusterfuzz._internal.metrics.monitor.check_module_loaded',
+        'time.time',
+    ])
+    self.mock.check_module_loaded.return_value = True
+    self.mock.get_application_id.return_value = 'test-project'
+    self.mock.is_gce.return_value = False
+    self.mock_time = helpers.MockTime(start_time=100.0)
+    self.mock.time.side_effect = self.mock_time.time
+
+    self.uploaded_batches = []
+    self.mock_client = unittest.mock.MagicMock()
+    self.mock_client.common_project_path.return_value = 'projects/test-project'
+    self.mock_client.create_time_series.side_effect = (
+        lambda name, time_series: self.uploaded_batches.append(
+            list(time_series)))
+
+    client_patcher = patch.object(monitor, '_monitoring_v3_client',
+                                  self.mock_client)
+    client_patcher.start()
+    self.addCleanup(client_patcher.stop)
+
+    prev_resource = monitor._monitored_resource
+    monitor._initialize_monitored_resource()
+    self.addCleanup(setattr, monitor, '_monitored_resource', prev_resource)
+
+  def _uploaded_types(self, batch):
+    prefix = monitor.CUSTOM_METRIC_PREFIX
+    return [ts.metric.type.removeprefix(prefix) for ts in batch]
+
+  def test_flush_clears_cumulative_metrics_and_keeps_gauges(self):
+    """Test that cumulative metrics are cleared on flush while gauges remain."""
+    counter = monitor.CounterMetric('c', 'desc', field_spec=None)
+    dist = monitor.CumulativeDistributionMetric(
+        'd',
+        'desc',
+        bucketer=monitor.FixedWidthBucketer(width=1.0, num_finite_buckets=5),
+        field_spec=None)
+    gauge = monitor.GaugeMetric('g', 'desc', field_spec=None)
+
+    counter.increment()
+    dist.add(2.0)
+    gauge.set(1)
+
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual({'c', 'd', 'g'},
+                     set(self._uploaded_types(self.uploaded_batches[0])))
+    first_counter_ts = next(
+        ts for ts in self.uploaded_batches[0] if ts.metric.type.endswith('/c'))
+    self.assertEqual(1, first_counter_ts.points[0].value.int64_value)
+
+    # Second flush with no updates should only emit the gauge.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual(['g'], self._uploaded_types(self.uploaded_batches[0]))
+
+    # Updating the counter after clearing starts a fresh cumulative interval.
+    counter.increment_by(3)
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual({'c', 'g'},
+                     set(self._uploaded_types(self.uploaded_batches[0])))
+    updated_counter_ts = next(
+        ts for ts in self.uploaded_batches[0] if ts.metric.type.endswith('/c'))
+    self.assertEqual(3, updated_counter_ts.points[0].value.int64_value)
+    self.assertGreater(updated_counter_ts.points[0].interval.start_time,
+                       first_counter_ts.points[0].interval.end_time)
+
+  def test_flush_retains_metrics_on_upload_failure(self):
+    """Test that failed uploads keep metrics in the store for the next flush."""
+    counter = monitor.CounterMetric('c', 'desc', field_spec=None)
+    dist = monitor.CumulativeDistributionMetric(
+        'd',
+        'desc',
+        bucketer=monitor.FixedWidthBucketer(width=1.0, num_finite_buckets=5),
+        field_spec=None)
+
+    counter.increment_by(2)
+    dist.add(1.5)
+    initial_start_time = monitor.metrics_store().get(counter, None).start_time
+
+    self.mock_client.create_time_series.side_effect = RuntimeError('rpc error')
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    # Metrics should still be in the store with the original start_time.
+    stored_counter = monitor.metrics_store().get(counter, None)
+    self.assertEqual(2, stored_counter.value)
+    self.assertEqual(initial_start_time, stored_counter.start_time)
+    self.assertEqual(1, monitor.metrics_store().get(dist, None).value.count)
+
+    # Next flush succeeds and clears the cumulative metrics.
+    self.mock_client.create_time_series.side_effect = (
+        lambda name, time_series: self.uploaded_batches.append(
+            list(time_series)))
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual({'c', 'd'},
+                     set(self._uploaded_types(self.uploaded_batches[0])))
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
+
+  def test_flush_partial_batch_failure(self):
+    """Test that succeeded batches are cleared while failed batches remain."""
+    counter = monitor.CounterMetric(
+        'c', 'desc', field_spec=[monitor.StringField('k')])
+    counter.increment({'k': '1'})
+    counter.increment({'k': '2'})
+    counter.increment({'k': '3'})
+
+    call_count = 0
+
+    def fail_second_batch(name, time_series):
+      del name
+      nonlocal call_count
+      call_count += 1
+      if call_count == 2:
+        raise RuntimeError('batch 2 failed')
+      self.uploaded_batches.append(list(time_series))
+
+    self.mock_client.create_time_series.side_effect = fail_second_batch
+    self.mock_time.advance(10.0)
+    with patch.object(monitor, 'MAX_TIME_SERIES_PER_CALL', 2):
+      monitor._flush_metrics()
+
+    # Batch 1 (2 items) cleared; batch 2 (1 item) retained.
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual(2, len(self.uploaded_batches[0]))
+    remaining = list(monitor.metrics_store().iter_store())
+    self.assertEqual(1, len(remaining))
+    self.assertEqual({'k': '3'}, remaining[0][1].labels)
+
+  def test_flush_preserves_metrics_modified_during_upload(self):
+    """Test that a metric updated during upload is not cleared."""
+    counter = monitor.CounterMetric('c', 'desc', field_spec=None)
+    counter.increment()
+    initial_start_time = monitor.metrics_store().get(counter, None).start_time
+
+    def upload_and_mutate(name, time_series):
+      del name
+      self.uploaded_batches.append(list(time_series))
+      # Simulate a concurrent write while the RPC is in flight.
+      counter.increment_by(3)
+
+    self.mock_client.create_time_series.side_effect = upload_and_mutate
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    # First upload sent value 1, and concurrent update (+3) is retained.
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual(1, self.uploaded_batches[0][0].points[0].value.int64_value)
+    stored = monitor.metrics_store().get(counter, None)
+    self.assertEqual(4, stored.value)
+    self.assertEqual(initial_start_time, stored.start_time)
+
+    # Next flush (without concurrent update) uploads 4 with same start_time
+    # and clears it.
+    self.uploaded_batches.clear()
+    self.mock_client.create_time_series.side_effect = (
+        lambda name, time_series: self.uploaded_batches.append(
+            list(time_series)))
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    point = self.uploaded_batches[0][0].points[0]
+    self.assertEqual(4, point.value.int64_value)
+    self.assertEqual(
+        int(initial_start_time), int(point.interval.start_time.timestamp()))
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
+
+  def test_flush_skips_metrics_with_start_time_gte_end_time(self):
+    """Test that cumulative metrics with start_time >= end_time are skipped."""
+    counter = monitor.CounterMetric('c', 'desc', field_spec=None)
+    counter.increment()
+
+    # Flush at the same timestamp: start_time == end_time.
+    monitor._flush_metrics()
+
+    self.assertEqual([], self.uploaded_batches)
+    self.assertEqual(1, monitor.metrics_store().get(counter, None).value)
+
+    # Advancing time allows the metric to flush and be cleared.
+    self.mock_time.advance(1.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual(1, self.uploaded_batches[0][0].points[0].value.int64_value)
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
+
+  def test_reset_start_time_respects_min_reset_gap(self):
+    """Test that recreated metrics start strictly after the last flush."""
+    counter = monitor.CounterMetric('c', 'desc', field_spec=None)
+    counter.increment()
+
+    self.mock_time.advance(10.0)  # t = 110.0
+    monitor._flush_metrics()
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
+
+    # Simulate coarse clock or NTP step-back (t = 109.0 < last_flush_end 110.0).
+    self.mock_time.advance(-1.0)
+    counter.increment()
+
+    stored = monitor.metrics_store().get(counter, None)
+    expected_start_time = 110.0 + monitor.MIN_RESET_GAP_SECONDS
+    self.assertAlmostEqual(expected_start_time, stored.start_time)
+
+    # Flushing before wall clock passes start_time skips it safely.
+    self.uploaded_batches.clear()
+    monitor._flush_metrics()
+    self.assertEqual([], self.uploaded_batches)
+    self.assertEqual(1, monitor.metrics_store().get(counter, None).value)
+
+    # Once time advances past start_time, it flushes cleanly.
+    self.mock_time.advance(2.0)  # t = 111.0
+    monitor._flush_metrics()
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
+
+
 class TestMonitoringDaemon(unittest.TestCase):
   """Tests that the monitoring daemon correctly flushes, and terminates."""
 
@@ -350,6 +598,190 @@ class TestMonitoringDaemon(unittest.TestCase):
     daemon.stop()
     assert not daemon._flushing_thread.is_alive()
     assert calls == 1
+
+  def test_monitoring_daemon_flush_triggers_flush_without_stopping(self):
+    """Tests that flush() wakes the daemon to flush without terminating it."""
+    flushed = threading.Event()
+    calls = 0
+
+    def mock_flush():
+      nonlocal calls
+      calls += 1
+      flushed.set()
+
+    daemon = monitor._MonitoringDaemon(mock_flush, 10000)
+    daemon.start()
+    self.assertEqual(0, calls)
+
+    daemon.flush()
+    self.assertTrue(flushed.wait(timeout=5))
+    self.assertEqual(1, calls)
+    self.assertTrue(daemon._flushing_thread.is_alive())
+
+    daemon.stop()
+    self.assertFalse(daemon._flushing_thread.is_alive())
+    self.assertEqual(2, calls)
+
+  def test_monitoring_daemons_serialize_flushes(self):
+    """Tests that concurrent _MonitoringDaemon instances never flush in parallel."""
+    first_flush_started = threading.Event()
+    release_first_flush = threading.Event()
+    second_flush_started = threading.Event()
+
+    in_flight = 0
+    max_in_flight = 0
+    call_num = 0
+    state_lock = threading.Lock()
+
+    def controlled_flush():
+      nonlocal in_flight, max_in_flight, call_num
+      with state_lock:
+        call_num += 1
+        current_call = call_num
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+
+      try:
+        if current_call == 1:
+          first_flush_started.set()
+          self.assertTrue(release_first_flush.wait(timeout=5))
+        else:
+          second_flush_started.set()
+      finally:
+        with state_lock:
+          in_flight -= 1
+
+    daemon1 = monitor._MonitoringDaemon(controlled_flush, 10000)
+    daemon2 = monitor._MonitoringDaemon(controlled_flush, 10000)
+    daemon1.start()
+    daemon2.start()
+
+    daemon1.flush()
+    self.assertTrue(first_flush_started.wait(timeout=5))
+
+    daemon2.flush()
+    self.assertFalse(second_flush_started.wait(timeout=0.05))
+
+    release_first_flush.set()
+    self.assertTrue(second_flush_started.wait(timeout=5))
+
+    daemon1.stop()
+    daemon2.stop()
+    self.assertEqual(1, max_in_flight)
+
+
+class WrapWithMonitoringTest(unittest.TestCase):
+  """Tests for reference-counted wrap_with_monitoring."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.config.local_config.ProjectConfig.get',
+        'clusterfuzz._internal.google_cloud_utils.compute_metadata.is_gce',
+        'clusterfuzz._internal.google_cloud_utils.compute_metadata.is_preemptible',
+        'clusterfuzz._internal.metrics.monitor.check_module_loaded',
+        'clusterfuzz._internal.metrics.monitor._flush_metrics',
+        'google.cloud.monitoring_v3.MetricServiceClient',
+        'signal.signal',
+    ])
+    helpers.patch_environ(self, {'BOT_NAME': 'somebot'})
+    self.mock.check_module_loaded.return_value = True
+    self.mock.get.return_value = True
+    self.mock.is_gce.return_value = False
+    self.mock.is_preemptible.return_value = False
+
+    monitor.stop(force=True)
+    self.addCleanup(monitor.stop, force=True)
+
+  def test_concurrent_wrap_with_monitoring(self):
+    """Tests 0->1 initializes once, 2->1 flushes without stopping, 1->0 stops."""
+    flushed = threading.Event()
+    self.mock._flush_metrics.side_effect = flushed.set
+
+    t1_entered = threading.Event()
+    t2_entered = threading.Event()
+    release_t1 = threading.Event()
+    release_t2 = threading.Event()
+
+    def worker(entered_event, release_event):
+      with monitor.wrap_with_monitoring():
+        entered_event.set()
+        self.assertTrue(release_event.wait(timeout=5))
+
+    t1 = threading.Thread(target=worker, args=(t1_entered, release_t1))
+    t2 = threading.Thread(target=worker, args=(t2_entered, release_t2))
+
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      t1.start()
+      self.assertTrue(t1_entered.wait(timeout=5))
+      daemon = monitor._monitoring_daemon
+      self.assertIsNotNone(daemon)
+      self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(1, self.mock.MetricServiceClient.call_count)
+
+      t2.start()
+      self.assertTrue(t2_entered.wait(timeout=5))
+      self.assertEqual(2, monitor._active_monitoring_count)
+      self.assertEqual(1, self.mock.MetricServiceClient.call_count)
+      self.assertIs(daemon, monitor._monitoring_daemon)
+
+      # Exiting first context (2->1) triggers a flush without stopping daemon.
+      release_t1.set()
+      t1.join(timeout=5)
+      self.assertFalse(t1.is_alive())
+      self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertIs(daemon, monitor._monitoring_daemon)
+      self.assertTrue(flushed.wait(timeout=5))
+      self.assertTrue(daemon._flushing_thread.is_alive())
+
+      # Exiting last context (1->0) stops and clears the daemon.
+      release_t2.set()
+      t2.join(timeout=5)
+      self.assertFalse(t2.is_alive())
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(daemon._flushing_thread.is_alive())
+      self.assertEqual(2, self.mock._flush_metrics.call_count)
+
+  def test_sequential_wrap_with_monitoring(self):
+    """Tests sequential wrap_with_monitoring calls initialize and stop cleanly."""
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with monitor.wrap_with_monitoring():
+        first_daemon = monitor._monitoring_daemon
+        self.assertIsNotNone(first_daemon)
+        self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(first_daemon._flushing_thread.is_alive())
+
+      with monitor.wrap_with_monitoring():
+        second_daemon = monitor._monitoring_daemon
+        self.assertIsNotNone(second_daemon)
+        self.assertIsNot(first_daemon, second_daemon)
+        self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(second_daemon._flushing_thread.is_alive())
+
+  def test_force_stop_with_active_contexts(self):
+    """Tests stop(force=True) stops daemon even when count > 1."""
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with monitor.wrap_with_monitoring():
+        with monitor.wrap_with_monitoring():
+          daemon = monitor._monitoring_daemon
+          self.assertEqual(2, monitor._active_monitoring_count)
+          monitor.stop(force=True)
+          self.assertEqual(0, monitor._active_monitoring_count)
+          self.assertIsNone(monitor._monitoring_daemon)
+          self.assertFalse(daemon._flushing_thread.is_alive())
+      self.assertEqual(0, monitor._active_monitoring_count)
+
+  def test_initialize_exception_leaves_count_unchanged(self):
+    """Tests that an exception in initialize() leaves the count unchanged."""
+    self.mock.MetricServiceClient.side_effect = RuntimeError('init failed')
+    with self.assertRaises(RuntimeError):
+      with monitor.wrap_with_monitoring():
+        pass
+    self.assertEqual(0, monitor._active_monitoring_count)
 
 
 @unittest.skip('Skip this because it\'s only used by metzman for debugging.')

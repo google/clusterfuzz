@@ -27,6 +27,7 @@ import re
 import signal
 import threading
 import time
+from typing import Iterable
 from typing import List
 
 import requests
@@ -58,6 +59,12 @@ RETRY_DEADLINE_SECONDS = 5 * 60  # 5 minutes.
 INITIAL_DELAY_SECONDS = 16
 MAXIMUM_DELAY_SECONDS = 2 * 60  # 2 minutes.
 MAX_TIME_SERIES_PER_CALL = 200
+# Cloud Monitoring uses closed intervals and requires >= 1ms between
+# prev_end_time and a reset's new start_time. Use 2ms to account for float64 to
+# nanosecond truncation in _time_to_timestamp.
+MIN_RESET_GAP_SECONDS = 0.002
+# Cloud Monitoring requires time intervals to be at least 1 microsecond long.
+MIN_INTERVAL_GAP_SECONDS = 1e-6
 
 # Since `monitoring_v3` is only conditionally imported, pylint complains about
 # any accesses to its members. Define type aliases here once and for all, for
@@ -83,16 +90,18 @@ else:
     initial=INITIAL_DELAY_SECONDS,
     maximum=MAXIMUM_DELAY_SECONDS,
     deadline=RETRY_DEADLINE_SECONDS)
-def _create_time_series(name: str, time_series: List[_TimeSeries]):
+def _create_time_series(name: str, time_series: List[_TimeSeries]) -> bool:
   """Wraps `create_time_series()` from the monitoring client.
 
-  Adds retries and logging.
+  Adds retries and logging. Returns True on success, or False otherwise.
   """
   try:
     _monitoring_v3_client.create_time_series(name=name, time_series=time_series)
   except Exception as e:
     logs.warning(f'Error uploading time series: {e}')
     logs.warning(f'Time series - {name} - contents: {time_series}')
+    return False
+  return True
 
 
 class _MockMetric:
@@ -113,24 +122,32 @@ def _flush_metrics():
   """Flushes all metrics stored in _metrics_store"""
   project_path = _monitoring_v3_client.common_project_path(  # pylint: disable=no-member
       utils.get_application_id())
+  flushed_non_gauge_keys = []
+  end_time = time.time()
   try:
     time_series = []
-    end_time = time.time()
-    for metric, labels, start_time, value in _metrics_store.iter_values():
+    keys = []
+    for key, (metric, labels, start_time, value) in _metrics_store.iter_store():
       if (metric.metric_kind == metric_pb2.MetricDescriptor.MetricKind.GAUGE  # pylint: disable=no-member
          ):
         start_time = end_time
+        key = None  # Do not clear Gauge metrics
+      elif end_time - start_time <= MIN_INTERVAL_GAP_SECONDS:
+        # Avoid sending time series that will be rejected by Cloud Monitoring
+        continue
       series = _TimeSeries()
       metric.monitoring_v3_time_series(series, labels, start_time, end_time,
                                        value)
       time_series.append(series)
-      if len(time_series) == MAX_TIME_SERIES_PER_CALL:
-        time_series.sort(key=_time_series_sort_key)
-        _create_time_series(project_path, time_series)
-        time_series = []
-    if time_series:
-      time_series.sort(key=_time_series_sort_key)
-      _create_time_series(project_path, time_series)
+      keys.append(key)
+
+    for start in range(0, len(time_series), MAX_TIME_SERIES_PER_CALL):
+      end = min(start + MAX_TIME_SERIES_PER_CALL, len(time_series))
+      batch = time_series[start:end]
+      key_batch = keys[start:end]
+      batch.sort(key=_time_series_sort_key)
+      if _create_time_series(project_path, batch):
+        flushed_non_gauge_keys.extend(k for k in key_batch if k is not None)
   except Exception as e:
     if environment.is_android():
       # FIXME: This exception is extremely common on Android. We are already
@@ -138,6 +155,9 @@ def _flush_metrics():
       logs.warning(f'Failed to flush metrics: {e}')
     else:
       logs.error(f'Failed to flush metrics: {e}')
+  finally:
+    if flushed_non_gauge_keys:
+      _metrics_store.clear_flushed_keys(flushed_non_gauge_keys, end_time)
 
 
 _on_sigterm_callbacks = []
@@ -156,7 +176,7 @@ def _trigger_shutdown_cleanup():
     except Exception as e:
       logs.error(f'Error in callback: {e}')
   logs.info('Stopping monitoring daemon.')
-  stop()
+  stop(force=True)
 
 
 def handle_sigterm(signo, stack_frame):  #pylint: disable=unused-argument
@@ -168,8 +188,8 @@ def handle_sigterm(signo, stack_frame):  #pylint: disable=unused-argument
 @contextlib.contextmanager
 def wrap_with_monitoring():
   """Wraps execution so we flush metrics on exit"""
+  initialize()
   try:
-    initialize()
     # Signals can only be handled in the main thread/interpreter
     # GAE crons do not satisfy this condition
     if not environment.is_running_on_app_engine():
@@ -182,26 +202,35 @@ def wrap_with_monitoring():
 class _MonitoringDaemon():
   """Wrapper for the daemon threads responsible for flushing metrics."""
 
+  _flush_lock = threading.Lock()
+
   def __init__(self, flush_function, tick_interval):
     self._tick_interval = tick_interval
     self._flush_function = flush_function
     self._flushing_thread = threading.Thread(
         name='flushing_thread', target=self._flush_loop, daemon=True)
-    self._flushing_thread_stop_event = threading.Event()
+    self._wake_event = threading.Event()
+    self._should_stop = False
 
   def _flush_loop(self):
     while True:
-      should_stop = self._flushing_thread_stop_event.wait(
-          timeout=self._tick_interval)
-      self._flush_function()
+      self._wake_event.wait(timeout=self._tick_interval)
+      self._wake_event.clear()
+      should_stop = self._should_stop
+      with _MonitoringDaemon._flush_lock:
+        self._flush_function()
       if should_stop:
         break
 
   def start(self):
     self._flushing_thread.start()
 
+  def flush(self):
+    self._wake_event.set()
+
   def stop(self):
-    self._flushing_thread_stop_event.set()
+    self._should_stop = True
+    self._wake_event.set()
     self._flushing_thread.join()
 
 
@@ -255,6 +284,8 @@ class _MetricsStore:
 
   def __init__(self):
     self._store = {}
+    self._dirty = set()
+    self._last_flush_end_time = 0.0
     self._lock = threading.RLock()
 
   def _get_key(self, metric_name, labels):
@@ -266,9 +297,21 @@ class _MetricsStore:
 
     return (metric_name, normalized_labels)
 
-  def iter_values(self):
+  def _get_new_start_time(self):
+    """Get a start_time strictly after the last flush's end_time."""
+    return max(time.time(), self._last_flush_end_time + MIN_RESET_GAP_SECONDS)
+
+  def iter_store(self):
     with self._lock:
-      yield from self._store.values()
+      self._dirty.clear()
+      yield from self._store.items()
+
+  def clear_flushed_keys(self, key_list: Iterable, end_time: float):
+    with self._lock:
+      self._last_flush_end_time = max(self._last_flush_end_time, end_time)
+      for key in key_list:
+        if key not in self._dirty and key in self._store:
+          del self._store[key]
 
   def get(self, metric, labels):
     """Get the stored value for the metric."""
@@ -283,9 +326,10 @@ class _MetricsStore:
       if key in self._store:
         start_time = self._store[key].start_time
       else:
-        start_time = time.time()
+        start_time = self._get_new_start_time()
 
       self._store[key] = _StoreValue(metric, labels, start_time, value)
+      self._dirty.add(key)
 
   def increment(self, metric, labels, delta):
     """Increment a value by |delta|."""
@@ -296,15 +340,18 @@ class _MetricsStore:
         start_time = self._store[key].start_time
         value = self._store[key].value + delta
       else:
-        start_time = time.time()
+        start_time = self._get_new_start_time()
         value = metric.default_value + delta
 
       self._store[key] = _StoreValue(metric, labels, start_time, value)
+      self._dirty.add(key)
 
   def reset_for_testing(self):
     """Reset all data. Used for tests."""
     with self._lock:
       self._store.clear()
+      self._dirty.clear()
+      self._last_flush_end_time = 0.0
 
 
 class _Field:
@@ -763,6 +810,9 @@ _monitoring_v3_client = None
 _monitoring_daemon = None
 _preemption_poller = None
 _monitored_resource = None
+_active_monitoring_count = 0
+# This is reentrant in order to avoid deadlock in signal handler
+_monitoring_lock = threading.RLock()
 
 # Add fields very conservatively here. There is a limit of 10 labels per metric
 # descriptor, and metrics should be low in cardinality. That is, only add fields
@@ -826,7 +876,13 @@ def _time_to_timestamp(interval, attr, time_seconds):
 
 
 def initialize():
-  """Initialize if monitoring is enabled for this bot."""
+  """Initializes monitoring if enabled.
+
+  Reference-counted across concurrent callers: only the first active caller
+  initializes the client, monitored resource, and background daemons. Each call
+  should be paired with a corresponding stop() call.
+  """
+  global _active_monitoring_count
   global _monitoring_v3_client
   global _monitoring_daemon
   global _preemption_poller
@@ -837,25 +893,59 @@ def initialize():
   if not local_config.ProjectConfig().get('monitoring.enabled'):
     return
 
-  if check_module_loaded(monitoring_v3):
-    _initialize_monitored_resource()
-    _monitoring_v3_client = monitoring_v3.MetricServiceClient(
-        credentials=credentials.get_default()[0])
-    _monitoring_daemon = _MonitoringDaemon(_flush_metrics,
-                                           FLUSH_INTERVAL_SECONDS)
-    _monitoring_daemon.start()
+  if not check_module_loaded(monitoring_v3):
+    return
 
-    if compute_metadata.is_preemptible():
-      _preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
-      _preemption_poller.start()
+  with _monitoring_lock:
+    if _active_monitoring_count == 0:
+      _initialize_monitored_resource()
+      _monitoring_v3_client = monitoring_v3.MetricServiceClient(
+          credentials=credentials.get_default()[0])
+      _monitoring_daemon = _MonitoringDaemon(_flush_metrics,
+                                             FLUSH_INTERVAL_SECONDS)
+
+      if compute_metadata.is_preemptible():
+        _preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
+        _preemption_poller.start()
+      _monitoring_daemon.start()
+
+    _active_monitoring_count += 1
 
 
-def stop():
-  """Stops monitoring and cleans up (only if monitoring is enabled)."""
-  if _monitoring_daemon:
-    _monitoring_daemon.stop()
-  if _preemption_poller:
-    _preemption_poller.stop()
+def stop(force=False):
+  """Stops monitoring and flushes metrics (only if monitoring is enabled).
+
+  Decrements the active caller count and flushes metrics. When the count
+  reaches 0 (or when |force| is True), stops and cleans up the background
+  daemons.
+  """
+  global _active_monitoring_count
+  global _monitoring_daemon
+  global _preemption_poller
+  daemon_to_stop = None
+  poller_to_stop = None
+  daemon_to_flush = None
+  with _monitoring_lock:
+    if force:
+      _active_monitoring_count = 0
+    elif _active_monitoring_count > 0:
+      _active_monitoring_count -= 1
+
+    if _active_monitoring_count == 0:
+      daemon_to_stop = _monitoring_daemon
+      poller_to_stop = _preemption_poller
+      _monitoring_daemon = None
+      _preemption_poller = None
+    else:
+      daemon_to_flush = _monitoring_daemon
+
+  # This is done outside of the lock to make sure it does not deadlock.
+  if daemon_to_stop:
+    daemon_to_stop.stop()
+  if poller_to_stop:
+    poller_to_stop.stop()
+  if daemon_to_flush:
+    daemon_to_flush.flush()
 
 
 def metrics_store():
