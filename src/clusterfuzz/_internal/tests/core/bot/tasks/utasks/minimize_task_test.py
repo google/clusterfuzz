@@ -105,6 +105,50 @@ class LibFuzzerMinimizeTaskTest(unittest.TestCase):
         '----------------------------------------+\n%s' % stacktrace,
         crash_result_dict['crash_stacktrace'])
 
+  def test_libfuzzer_minimization_pins_windows_asan_options(self):
+    """Test that Windows minimization keeps handle_sigill and symbolize in
+    ASAN_OPTIONS while still minimizing other options."""
+    from clusterfuzz._internal.crash_analysis.crash_result import CrashResult
+
+    data_types.Job(name='libfuzzer_asan_job').put()
+    testcase = data_types.Testcase(
+        minimized_keys='',
+        fuzzed_keys='FUZZED_KEY',
+        job_type='libfuzzer_asan_job',
+        security_flag=True)
+    testcase.put()
+
+    stacktrace = (
+        '==14970==ERROR: AddressSanitizer: heap-buffer-overflow on address '
+        '0x61b00001f7d0 at pc 0x00000064801b bp 0x7ffce478dbd0 sp '
+        '0x7ffce478dbc8 READ of size 4 at 0x61b00001f7d0 thread T0\n'
+        '#0 0x64801a in frame0() src/test.cpp:1819:15\n'
+        '#1 0x647ac5 in frame1() src/test.cpp:1954:25\n'
+        '#2 0xb1dee7 in frame2() src/test.cpp:160:9\n')
+    self.mock._run_libfuzzer_testcase.return_value = CrashResult(  # pylint: disable=protected-access
+        1, 1.0, stacktrace)
+    self.mock._run_libfuzzer_tool.return_value = (None, None, None)  # pylint: disable=protected-access
+
+    environment.set_value(
+        'ASAN_OPTIONS', 'alloc_dealloc_mismatch=0:handle_sigill=1:symbolize=0')
+
+    minimize_task_input = uworker_msg_pb2.MinimizeTaskInput()
+    with mock.patch.object(environment, 'platform', return_value='WINDOWS'):
+      output = minimize_task.do_libfuzzer_minimization(
+          None, minimize_task_input, testcase, '/testcase_file_path')
+
+    self.assertEqual(
+        'handle_sigill=1:symbolize=0',
+        output.minimize_task_output.memory_tool_options['ASAN_OPTIONS'])
+    self.assertEqual({
+        'handle_sigill': 1,
+        'symbolize': 0
+    },
+                     testcase.get_metadata('env')['ASAN_OPTIONS'])
+    self.assertEqual('handle_sigill=1:symbolize=0', os.environ['ASAN_OPTIONS'])
+    # Initial crash run + one run testing removal of alloc_dealloc_mismatch.
+    self.assertEqual(2, self.mock._run_libfuzzer_testcase.call_count)  # pylint: disable=protected-access
+
 
 class MinimizeTaskTestUntrusted(
     untrusted_runner_helpers.UntrustedRunnerIntegrationTest):

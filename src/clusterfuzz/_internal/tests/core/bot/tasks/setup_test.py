@@ -694,6 +694,52 @@ class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
     self.mock.error.assert_not_called()
     self.mock.reset_current_memory_tool_options.assert_not_called()
 
+  def test_windows_pins_required_asan_options(self):
+    """Test that Windows restores handle_sigill=1 and symbolize=0 when loading
+    stored ASAN_OPTIONS."""
+    cases = [
+        ({}, 'handle_sigill=1:symbolize=0'),
+        ({
+            'redzone': 64
+        }, 'handle_sigill=1:redzone=64:symbolize=0'),
+        ({
+            'redzone': 64,
+            'symbolize': 1,
+            'handle_sigill': 0
+        }, 'handle_sigill=1:redzone=64:symbolize=0'),
+    ]
+    with unittest.mock.patch.object(
+        environment, 'platform', return_value='WINDOWS'):
+      for stored_options, expected in cases:
+        with self.subTest(stored_options=stored_options):
+          os.environ.pop('ASAN_OPTIONS', None)
+          self.testcase.set_metadata(
+              'env', {'ASAN_OPTIONS': stored_options}, update_testcase=False)
+          setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+          self.assertEqual(expected, os.environ['ASAN_OPTIONS'])
+          self.mock.error.assert_not_called()
+          self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_windows_pins_asan_options_when_missing_from_env(self):
+    """Test that Windows sets required ASAN_OPTIONS when env metadata omits
+    ASAN_OPTIONS on an ASan job, without affecting non-ASan jobs."""
+    with unittest.mock.patch.object(
+        environment, 'platform', return_value='WINDOWS'):
+      environment.set_value('JOB_NAME', 'libfuzzer_chrome_asan')
+      self.testcase.set_metadata(
+          'env', {'UBSAN_OPTIONS': {
+              'halt_on_error': 1
+          }}, update_testcase=False)
+      setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+      self.assertEqual('halt_on_error=1', os.environ['UBSAN_OPTIONS'])
+      self.assertEqual('handle_sigill=1:symbolize=0',
+                       os.environ['ASAN_OPTIONS'])
+
+      os.environ.pop('ASAN_OPTIONS', None)
+      environment.set_value('JOB_NAME', 'windows_ubsan_chrome')
+      setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+      self.assertNotIn('ASAN_OPTIONS', os.environ)
+
 
 @test_utils.with_cloud_emulators('datastore')
 class SetupLeakBlacklistTest(unittest.TestCase):
