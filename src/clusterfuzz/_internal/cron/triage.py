@@ -52,6 +52,10 @@ STALE_REPRODUCIBLE_TRIAGE_MESSAGE = (
 UNREPRODUCIBLE_CRASH_IGNORE_CRASH_TYPES = [
     'Out-of-memory', 'Stack-overflow', 'Timeout'
 ]
+# Alerting liveness deadline for open, unfiled, reproducible testcases. Kept
+# below the 14-day freshness gate so stalled testcases surface while still
+# eligible to file.
+STUCK_TESTCASE_DEADLINE_DAYS = 10
 TRIAGE_MESSAGE_KEY = 'triage_message'
 
 
@@ -442,6 +446,51 @@ PENDING_PROGRESSION = 'pending_progression'
 PENDING_GROUPING = 'pending_grouping'
 PENDING_FILING = 'pending_filing'
 STALE_UNVERIFIED = 'stale_unverified'
+STUCK_UNTRIAGED_STEPS = (
+    PENDING_ANALYZE,
+    PENDING_CRITICAL_TASKS,
+    PENDING_PROGRESSION,
+    PENDING_GROUPING,
+    PENDING_FILING,
+    STALE_UNVERIFIED,
+)
+
+
+def _record_untriaged_testcase(testcase: data_types.Testcase, step: str) -> str:
+  """Records untriaged metrics for a blocked testcase and returns its step."""
+  _emit_untriaged_testcase_age_metric(testcase, step)
+  _increment_untriaged_testcase_count(testcase.job_type, step)
+  return step
+
+
+def _get_issue_tracker(testcase: data_types.Testcase):
+  """Returns the configured issue tracker for a testcase, or None."""
+  try:
+    return issue_tracker_utils.get_issue_tracker_for_testcase(testcase)
+  except ValueError:
+    return None
+
+
+def _is_stuck_untriaged_testcase(testcase: data_types.Testcase) -> bool:
+  """Returns whether a blocked testcase is stuck past the liveness deadline."""
+  if (not testcase.open or testcase.status != 'Processed' or
+      testcase.one_time_crasher_flag or testcase.fixed):
+    return False
+  if (testcase.bug_information or testcase.group_bug_information or
+      testcase.github_issue_num):
+    return False
+  if crash_analyzer.is_experimental_crash(testcase.crash_type):
+    return False
+
+  created_time = _normalize_utc_naive(testcase.get_created_time())
+  if created_time is None or not dates.time_has_expired(
+      created_time, days=STUCK_TESTCASE_DEADLINE_DAYS):
+    return False
+
+  if _is_bug_filed(testcase):
+    return False
+
+  return _get_issue_tracker(testcase) is not None
 
 
 def _resolve_fallback_issue_tracker_name(
@@ -465,8 +514,7 @@ def _skip_stale_reproducible_testcase(testcase: data_types.Testcase,
 
   _set_testcase_stuck_state(testcase, False)
   _add_triage_message(testcase, STALE_REPRODUCIBLE_TRIAGE_MESSAGE)
-  _emit_untriaged_testcase_age_metric(testcase, STALE_UNVERIFIED)
-  _increment_untriaged_testcase_count(testcase.job_type, STALE_UNVERIFIED)
+  _record_untriaged_testcase(testcase, STALE_UNVERIFIED)
   logs.info(
       f'Skipping testcase {testcase.key.id()}, no recent crash confirmation.')
   return True
@@ -565,13 +613,14 @@ def _emit_untriaged_testcase_age_metric(testcase: data_types.Testcase,
       })
 
 
-def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
-  """Files a bug for a given testcase."""
+def _triage_testcase(testcase, excluded_jobs, all_jobs,
+                     throttler) -> str | None:
+  """Files a bug for a given testcase and returns any blocking step."""
   testcase_id = testcase.key.id()
   if not testcase.open:
     _set_testcase_stuck_state(testcase, False)
     logs.info(f'Skipping testcase {testcase_id}, since it is closed.')
-    return
+    return None
 
   critical_tasks_completed = data_handler.critical_tasks_completed(testcase)
 
@@ -580,29 +629,27 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
     _set_testcase_stuck_state(testcase, False)
     logs.info(f'Skipping testcase {testcase_id}, since its job was removed '
               f' ({testcase.job_type})')
-    return
+    return None
 
   # Skip if testcase's job is in exclusions list.
   if testcase.job_type in excluded_jobs:
     _set_testcase_stuck_state(testcase, False)
     logs.info(f'Skipping testcase {testcase_id}, since its job is in the'
               f' exclusion list ({testcase.job_type})')
-    return
+    return None
 
   # Skip if we are running progression task at this time.
   if testcase.get_metadata('progression_pending'):
     _set_testcase_stuck_state(testcase, True)
     logs.info(f'Skipping testcase {testcase_id}, progression pending')
-    _emit_untriaged_testcase_age_metric(testcase, PENDING_PROGRESSION)
-    _increment_untriaged_testcase_count(testcase.job_type, PENDING_PROGRESSION)
-    return
+    return _record_untriaged_testcase(testcase, PENDING_PROGRESSION)
 
   # If the testcase has a bug filed already, no triage is needed.
   if _is_bug_filed(testcase):
     _set_testcase_stuck_state(testcase, False)
     logs.info(
         f'Skipping testcase {testcase_id}, since a bug was already filed.')
-    return
+    return None
 
   # Check if the crash is important, i.e. it is either a reproducible crash
   # or an unreproducible crash happening frequently.
@@ -617,7 +664,7 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
       _set_testcase_stuck_state(testcase, False)
       logs.info(
           f'Skipping testcase {testcase_id}, as the crash is not important.')
-      return
+      return None
 
   # Require that all tasks like minimizaton, regression testing, etc have
   # finished.
@@ -625,11 +672,9 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
     status = PENDING_CRITICAL_TASKS
     if testcase.analyze_pending:
       status = PENDING_ANALYZE
-    _emit_untriaged_testcase_age_metric(testcase, status)
     _set_testcase_stuck_state(testcase, True)
-    _increment_untriaged_testcase_count(testcase.job_type, status)
     logs.info(f'Skipping testcase {testcase_id}, critical tasks still pending.')
-    return
+    return _record_untriaged_testcase(testcase, status)
 
   # For testcases that are not part of a group, wait an additional time to
   # make sure it is grouped.
@@ -643,37 +688,30 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
   # metadata works well.
   if not testcase.group_id and not dates.time_has_expired(
       testcase.timestamp, hours=data_types.MIN_ELAPSED_TIME_SINCE_REPORT):
-    _emit_untriaged_testcase_age_metric(testcase, PENDING_GROUPING)
     _set_testcase_stuck_state(testcase, True)
-    _increment_untriaged_testcase_count(testcase.job_type, PENDING_GROUPING)
     logs.info(f'Skipping testcase {testcase_id}, pending grouping.')
-    return
+    return _record_untriaged_testcase(testcase, PENDING_GROUPING)
 
   if not testcase.get_metadata('ran_grouper'):
     # Testcase should be considered by the grouper first before filing.
-    _emit_untriaged_testcase_age_metric(testcase, PENDING_GROUPING)
     _set_testcase_stuck_state(testcase, True)
-    _increment_untriaged_testcase_count(testcase.job_type, PENDING_GROUPING)
     logs.info(f'Skipping testcase {testcase_id}, pending grouping.')
-    return
+    return _record_untriaged_testcase(testcase, PENDING_GROUPING)
 
   # If this project does not have an associated issue tracker, we cannot
   # file this crash anywhere.
-  try:
-    issue_tracker = issue_tracker_utils.get_issue_tracker_for_testcase(testcase)
-  except ValueError:
-    issue_tracker = None
+  issue_tracker = _get_issue_tracker(testcase)
   if not issue_tracker:
     fallback_tracker_name = _resolve_fallback_issue_tracker_name(testcase)
     if _skip_stale_reproducible_testcase(testcase, fallback_tracker_name,
                                          throttler):
-      return
+      return None
     _set_testcase_stuck_state(testcase, False)
     _clear_triage_message(testcase)
     logs.info(f'No issue tracker detected for testcase {testcase_id}, '
               'publishing message.')
     issue_filer.notify_issue_update(testcase, 'new')
-    return
+    return None
 
   # If there are similar issues to this test case already filed or recently
   # closed, skip filing a duplicate bug.
@@ -681,26 +719,25 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
     _set_testcase_stuck_state(testcase, False)
     logs.info(f'Skipping testcase {testcase_id}, since a similar bug'
               ' was already filed.')
-    return
+    return None
 
   if _skip_stale_reproducible_testcase(testcase, issue_tracker.project,
                                        throttler):
-    return
+    return STALE_UNVERIFIED
 
   # Clean up old triage messages that would be not applicable now.
   testcase.delete_metadata(TRIAGE_MESSAGE_KEY, update_testcase=False)
 
   # File the bug first and then create filed bug metadata.
   if not _file_issue(testcase, issue_tracker, throttler):
-    _emit_untriaged_testcase_age_metric(testcase, PENDING_FILING)
-    _increment_untriaged_testcase_count(testcase.job_type, PENDING_FILING)
+    _record_untriaged_testcase(testcase, PENDING_FILING)
     logs.info(f'Issue filing failed for testcase id {testcase_id}')
     events.emit(
         events.IssueFilingEvent(
             testcase=testcase,
             issue_tracker_project=issue_tracker.project,
             issue_created=False))
-    return
+    return PENDING_FILING
 
   _set_testcase_stuck_state(testcase, False)
 
@@ -715,6 +752,7 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
           issue_created=True))
   logs.info('Filed new issue %s for testcase %d.' % (testcase.bug_information,
                                                      testcase_id))
+  return None
 
 
 @logs.cron_log_context()
@@ -739,6 +777,8 @@ def main():
   all_jobs = data_handler.get_all_job_type_names()
 
   throttler = Throttler()
+  stuck_counts = {(security, step): 0 for security in (False, True)
+                  for step in STUCK_UNTRIAGED_STEPS}
 
   for testcase_id in data_handler.get_open_testcase_id_iterator():
     try:
@@ -751,9 +791,22 @@ def main():
 
     with logs.testcase_log_context(testcase, testcase.get_fuzz_target()):
       logs.info(f'Triaging {testcase_id}')
-      _triage_testcase(testcase, excluded_jobs, all_jobs, throttler)
+      blocked_step = _triage_testcase(testcase, excluded_jobs, all_jobs,
+                                      throttler)
+      if blocked_step and _is_stuck_untriaged_testcase(testcase):
+        security = bool(testcase.security_flag)
+        stuck_counts[(security, blocked_step)] += 1
+        logs.warning(f'Testcase {testcase_id} is stuck unfiled past '
+                     f'{STUCK_TESTCASE_DEADLINE_DAYS}d (step={blocked_step}, '
+                     f'security={security}, job={testcase.job_type}).')
 
   _emit_untriaged_testcase_count_metric()
+  for (security, step), count in stuck_counts.items():
+    monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.set(
+        count, labels={
+            'security': security,
+            'step': step,
+        })
   logs.info('Triage testcases succeeded.')
   return True
 
