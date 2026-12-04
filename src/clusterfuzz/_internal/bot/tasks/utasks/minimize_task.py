@@ -1621,6 +1621,82 @@ def _update_testcase_memory_tool_options(testcase: data_types.Testcase,
     testcase.set_metadata('env', env, False)
 
 
+def _minimize_memory_tool_options(
+    fuzz_target: Optional[data_types.FuzzTarget],
+    testcase: data_types.Testcase,
+    testcase_file_path: str,
+    initial_crash_result,
+    options_deadline: float,
+) -> tuple[Dict[str, Dict[str, str]], Dict[str, str]]:
+  """Minimizes *_OPTIONS while preserving untested options past deadline."""
+  env = {}
+  memory_tool_options = {}
+  timed_out = False
+  for tool in environment.SUPPORTED_MEMORY_TOOLS_FOR_OPTIONS:
+    options_env_var = tool + '_OPTIONS'
+    options = environment.get_memory_tool_options(options_env_var)
+    if not options:
+      continue
+
+    minimized_options = options.copy()
+    for options_name, options_value in options.items():
+      if timed_out or time.time() > options_deadline:
+        timed_out = True
+        logs.warning(
+            f'Stopping {options_env_var} minimization early due to deadline.')
+        break
+      if utils.is_oss_fuzz() and options_name in MANDATORY_OSS_FUZZ_OPTIONS:
+        continue
+      if (environment.platform() == 'WINDOWS' and
+          options_env_var == 'ASAN_OPTIONS' and
+          options_name in environment.REQUIRED_WINDOWS_ASAN_OPTIONS):
+        continue
+
+      minimized_options.pop(options_name)
+      environment.set_memory_tool_options(options_env_var, minimized_options)
+
+      reproduced = False
+      crash_result = initial_crash_result
+      for _ in range(MINIMIZE_SANITIZER_OPTIONS_RETRIES):
+        if time.time() > options_deadline:
+          timed_out = True
+          break
+        crash_result = _run_libfuzzer_testcase(fuzz_target, testcase,
+                                               testcase_file_path)
+        if (crash_result.is_crash() and crash_result.is_security_issue() ==
+            initial_crash_result.is_security_issue() and
+            crash_result.get_type() == initial_crash_result.get_type() and
+            crash_result.get_state() == initial_crash_result.get_state()):
+          reproduced = True
+          break
+
+      if timed_out:
+        # Keep interrupted option enabled so it is never silently dropped.
+        minimized_options[options_name] = options_value
+        logs.warning(
+            f'Stopping {options_env_var} minimization early due to deadline.')
+        break
+      if reproduced:
+        logs.info(
+            'Removed unneeded {options_env_var} option: {options_name}'.format(
+                options_env_var=options_env_var, options_name=options_name))
+      else:
+        minimized_options[options_name] = options_value
+        logs.info(
+            'Skipped needed {options_env_var} option: {options_name}'.format(
+                options_env_var=options_env_var, options_name=options_name),
+            crash_type=crash_result.get_type(),
+            crash_state=crash_result.get_state(),
+            security_flag=crash_result.is_security_issue())
+
+    environment.set_memory_tool_options(options_env_var, minimized_options)
+    env[options_env_var] = environment.get_memory_tool_options(options_env_var)
+    memory_tool_options[options_env_var] = environment.join_memory_tool_options(
+        minimized_options)
+
+  return env, memory_tool_options
+
+
 def do_libfuzzer_minimization(
     fuzz_target: Optional[data_types.FuzzTarget],
     minimize_task_input: uworker_msg_pb2.MinimizeTaskInput,  # pylint: disable=no-member
@@ -1629,6 +1705,7 @@ def do_libfuzzer_minimization(
   """Use libFuzzer's built-in minimizer where appropriate."""
   timeout = environment.get_value('LIBFUZZER_MINIMIZATION_TIMEOUT', 600)
   rounds = environment.get_value('LIBFUZZER_MINIMIZATION_ROUNDS', 5)
+  task_deadline = tasks.get_task_completion_deadline()
 
   # Get initial crash state.
   initial_crash_result = _run_libfuzzer_testcase(
@@ -1648,58 +1725,12 @@ def do_libfuzzer_minimization(
   expected_state = initial_crash_result.get_symbolized_data()
   logs.info(f'Initial crash state: {expected_state.crash_state}\n')
 
-  # Minimize *_OPTIONS env variable first.
-  env = {}
-  # A Dict[str, str] potentially containing options_env_var strings and the
-  #  corresponding minimized_options_string to be parsed and set in testcase
-  #  metadata during postprocess.
-  memory_tool_options = {}
-  for tool in environment.SUPPORTED_MEMORY_TOOLS_FOR_OPTIONS:
-    options_env_var = tool + '_OPTIONS'
-    options = environment.get_memory_tool_options(options_env_var)
-    if not options:
-      continue
-
-    minimized_options = options.copy()
-    for options_name, options_value in options.items():
-      if utils.is_oss_fuzz() and options_name in MANDATORY_OSS_FUZZ_OPTIONS:
-        continue
-      if (environment.platform() == 'WINDOWS' and
-          options_env_var == 'ASAN_OPTIONS' and
-          options_name in environment.REQUIRED_WINDOWS_ASAN_OPTIONS):
-        continue
-
-      minimized_options.pop(options_name)
-      environment.set_memory_tool_options(options_env_var, minimized_options)
-
-      reproduced = False
-      for _ in range(MINIMIZE_SANITIZER_OPTIONS_RETRIES):
-        crash_result = _run_libfuzzer_testcase(fuzz_target, testcase,
-                                               testcase_file_path)
-        if (crash_result.is_crash() and crash_result.is_security_issue() ==
-            initial_crash_result.is_security_issue() and
-            crash_result.get_type() == initial_crash_result.get_type() and
-            crash_result.get_state() == initial_crash_result.get_state()):
-          reproduced = True
-          break
-
-      if reproduced:
-        logs.info(
-            'Removed unneeded {options_env_var} option: {options_name}'.format(
-                options_env_var=options_env_var, options_name=options_name))
-      else:
-        minimized_options[options_name] = options_value
-        logs.info(
-            'Skipped needed {options_env_var} option: {options_name}'.format(
-                options_env_var=options_env_var, options_name=options_name),
-            crash_type=crash_result.get_type(),
-            crash_state=crash_result.get_state(),
-            security_flag=crash_result.is_security_issue())
-
-    environment.set_memory_tool_options(options_env_var, minimized_options)
-    env[options_env_var] = environment.get_memory_tool_options(options_env_var)
-    memory_tool_options[options_env_var] = environment.join_memory_tool_options(
-        minimized_options)
+  # Reserve at least one round timeout before the task deadline so libFuzzer
+  # minimization still runs even when option minimization hits slow targets.
+  options_deadline = task_deadline - timeout
+  env, memory_tool_options = _minimize_memory_tool_options(
+      fuzz_target, testcase, testcase_file_path, initial_crash_result,
+      options_deadline)
   if env:
     testcase.set_metadata('env', env, False)
 
@@ -1710,6 +1741,11 @@ def do_libfuzzer_minimization(
   # We attempt minimization multiple times in case one round results in an
   # incorrect state, or runs into another issue such as a slow unit.
   for round_number in range(1, rounds + 1):
+    if time.time() > task_deadline:
+      logs.warning(
+          f'Stopping libFuzzer minimization before round {round_number} due '
+          'to deadline.')
+      break
     logs.info(f'Minimizing round {round_number}.')
     output_file_path, crash_result, minimized_keys = _run_libfuzzer_tool(
         'minimize',
