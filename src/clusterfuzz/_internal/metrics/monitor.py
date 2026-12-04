@@ -809,24 +809,25 @@ def stub_unavailable(module):
 def _initialize_monitored_resource():
   """Monitored resources."""
   global _monitored_resource
-  _monitored_resource = monitored_resource_pb2.MonitoredResource()  # pylint: disable=no-member
+  resource = monitored_resource_pb2.MonitoredResource()  # pylint: disable=no-member
 
   # TODO(ochang): Use generic_node when that is available.
-  _monitored_resource.type = 'gce_instance'
+  resource.type = 'gce_instance'
 
   # The project ID must be the same as the one we write metrics to, not the ID
   # where the instance lives.
-  _monitored_resource.labels['project_id'] = utils.get_application_id()
+  resource.labels['project_id'] = utils.get_application_id()
 
-  _monitored_resource.labels['instance_id'] = utils.get_instance_name()
+  resource.labels['instance_id'] = utils.get_instance_name()
 
   if compute_metadata.is_gce():
     # Returned in the form projects/{id}/zones/{zone}
     zone = compute_metadata.get('instance/zone').split('/')[-1]
-    _monitored_resource.labels['zone'] = zone
+    resource.labels['zone'] = zone
   else:
     # Default zone for instances not on GCE.
-    _monitored_resource.labels['zone'] = 'us-central1-f'
+    resource.labels['zone'] = 'us-central1-f'
+  _monitored_resource = resource
 
 
 def _time_to_timestamp(interval, attr, time_seconds):
