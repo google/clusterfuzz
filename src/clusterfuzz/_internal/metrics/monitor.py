@@ -864,13 +864,19 @@ def initialize():
       _initialize_monitored_resource()
       _monitoring_v3_client = monitoring_v3.MetricServiceClient(
           credentials=credentials.get_default()[0])
-      _monitoring_daemon = _MonitoringDaemon(_flush_metrics,
-                                             FLUSH_INTERVAL_SECONDS)
+      monitoring_daemon = _MonitoringDaemon(_flush_metrics,
+                                            FLUSH_INTERVAL_SECONDS)
+      monitoring_daemon.start()
 
-      if compute_metadata.is_preemptible():
-        _preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
-        _preemption_poller.start()
-      _monitoring_daemon.start()
+      try:
+        if compute_metadata.is_preemptible():
+          preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
+          preemption_poller.start()
+          _preemption_poller = preemption_poller
+        _monitoring_daemon = monitoring_daemon
+      except:
+        monitoring_daemon.stop()
+        raise
 
     _active_monitoring_count += 1
 
