@@ -73,20 +73,11 @@ MAX_TASKS_LIMIT = 100000
 MAX_PUBSUB_MESSAGES_PER_REQ = 250
 
 # Various variables for task leasing and completion times (in seconds).
-TASK_COMPLETION_BUFFER = 90 * 60
+TASK_COMPLETION_BUFFER = task_utils.TASK_COMPLETION_BUFFER
 TASK_CREATION_WAIT_INTERVAL = 2 * 60
 TASK_EXCEPTION_WAIT_INTERVAL = 5 * 60
-TASK_LEASE_SECONDS = 6 * 60 * 60  # Can be overridden via environment variable.
-TASK_LEASE_SECONDS_BY_COMMAND = {
-    'corpus_pruning': 24 * 60 * 60,
-    'regression': 24 * 60 * 60,
-}
-
-
-def get_task_duration(command):
-  """Gets the duration of a task."""
-  return TASK_LEASE_SECONDS_BY_COMMAND.get(command, TASK_LEASE_SECONDS)
-
+TASK_LEASE_SECONDS = task_utils.TASK_LEASE_SECONDS
+TASK_LEASE_SECONDS_BY_COMMAND = task_utils.TASK_LEASE_SECONDS_BY_COMMAND
 
 TASK_QUEUE_DISPLAY_NAMES = {
     'LINUX': 'Linux',
