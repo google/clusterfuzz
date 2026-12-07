@@ -18,6 +18,9 @@ import datetime
 import unittest
 from unittest import mock
 
+from google.auth import exceptions
+import httplib2
+
 from clusterfuzz._internal.issue_management import google_issue_tracker
 from clusterfuzz._internal.issue_management.google_issue_tracker import \
     issue_tracker
@@ -1820,3 +1823,73 @@ class GoogleIssueTrackerTest(unittest.TestCase):
         'day': 1
     }, custom_fields['1349561']['dateValue'])
     self.assertEqual('example', custom_fields['1349507']['textValue'])
+
+  def test_execute_retries_get_on_broken_pipe(self):
+    """Test _execute rebuilds the HTTP client and retries GET on BrokenPipeError."""
+    request = mock.MagicMock()
+    request.method = 'GET'
+    request.execute.side_effect = [
+        BrokenPipeError(32, 'Broken pipe'),
+        BASIC_ISSUE,
+    ]
+    rebuilt_http = mock.MagicMock()
+    with mock.patch.object(
+        client, 'build_http', return_value=rebuilt_http) as mock_build_http:
+      result = self.issue_tracker._execute(request)  # pylint: disable=protected-access
+
+    self.assertEqual(BASIC_ISSUE, result)
+    mock_build_http.assert_called_once_with()
+    self.assertEqual(2, request.execute.call_count)
+    self.assertEqual(
+        mock.call(num_retries=3, http=rebuilt_http),
+        request.execute.call_args_list[1])
+
+  def test_execute_raises_issue_tracker_error_after_get_retry_fails(self):
+    """Test _execute raises IssueTrackerError if GET retry also fails."""
+    request = mock.MagicMock()
+    request.method = 'GET'
+    request.execute.side_effect = BrokenPipeError(32, 'Broken pipe')
+    with mock.patch.object(
+        client, 'build_http', return_value=mock.MagicMock()) as mock_build_http:
+      with self.assertRaises(issue_tracker.IssueTrackerError):
+        self.issue_tracker._execute(request)  # pylint: disable=protected-access
+
+    mock_build_http.assert_called_once_with()
+    self.assertEqual(2, request.execute.call_count)
+
+  def test_execute_does_not_retry_post_on_broken_pipe(self):
+    """Test _execute does not replay non-GET requests on transport errors."""
+    request = mock.MagicMock()
+    request.method = 'POST'
+    request.execute.side_effect = BrokenPipeError(32, 'Broken pipe')
+    with mock.patch.object(client, 'build_http') as mock_build_http:
+      with self.assertRaises(issue_tracker.IssueTrackerError):
+        self.issue_tracker._execute(request)  # pylint: disable=protected-access
+
+    mock_build_http.assert_not_called()
+    request.execute.assert_called_once()
+
+  def test_execute_wraps_http_error_after_refresh_retry(self):
+    """Test _execute wraps HttpError raised after a RefreshError retry."""
+    request = mock.MagicMock()
+    request.method = 'GET'
+    http_404 = client.HttpError(httplib2.Response({'status': '404'}), b'')
+    request.execute.side_effect = [
+        exceptions.RefreshError('token expired'),
+        http_404,
+    ]
+    with mock.patch.object(client, 'build_http', return_value=mock.MagicMock()):
+      with self.assertRaises(issue_tracker.IssueTrackerNotFoundError):
+        self.issue_tracker._execute(request)  # pylint: disable=protected-access
+
+  def test_get_issue_or_raise_distinguishes_not_found_and_error(self):
+    """Test get_issue_or_raise returns None on 404 and raises on 429."""
+    http_404 = client.HttpError(httplib2.Response({'status': '404'}), b'')
+    self.client.issues().get().execute.side_effect = http_404
+    self.assertIsNone(self.issue_tracker.get_issue_or_raise(68828938))
+
+    http_429 = client.HttpError(httplib2.Response({'status': '429'}), b'')
+    self.client.issues().get().execute.side_effect = http_429
+    with self.assertRaises(issue_tracker.IssueTrackerError):
+      self.issue_tracker.get_issue_or_raise(68828938)
+    self.assertIsNone(self.issue_tracker.get_issue(68828938))

@@ -13,6 +13,10 @@
 """Issue tracker interface."""
 
 
+class IssueTrackerError(Exception):
+  """Base issue tracker error."""
+
+
 class LabelStore:
   """Label storage which tracks changes. Case insensitive, but preserves
   case."""
@@ -299,6 +303,11 @@ class IssueTracker:
   def get_issue(self, issue_id):
     """Get the issue with the given ID."""
     raise NotImplementedError
+
+  def get_issue_or_raise(self, issue_id):
+    """Get the issue with the given ID, returning None if not found and
+    raising IssueTrackerError on retrieval failures."""
+    return self.get_issue(issue_id)
 
   def get_original_issue(self, issue_id, seen_issue_ids=None):
     """Retrieve the original issue object traversing the list of duplicates."""
