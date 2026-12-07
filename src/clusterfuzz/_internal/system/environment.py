@@ -1418,10 +1418,11 @@ def is_android_emulator():
 def uses_virtual_android_connection() -> bool:
   """Return True if the target Android device connects without host USB.
 
-  Intended for Android-specific paths (such as ADB USB lookup/reset) and does
-  not check is_android(), so callers with unset OS_OVERRIDE still classify a
-  physical ANDROID_SERIAL as USB. Cross-platform callers should use
-  is_android_real_device() instead.
+  Assumes `host:port` serials are virtual or Cuttlefish (TCP-forwarded physical
+  phones would also match). Intended for Android-specific paths (such as ADB USB
+  lookup/reset) and does not check is_android(), so callers with unset
+  OS_OVERRIDE still classify a physical ANDROID_SERIAL as USB. Cross-platform
+  callers should use is_android_real_device() instead.
   """
   if is_android_cuttlefish():
     return True
