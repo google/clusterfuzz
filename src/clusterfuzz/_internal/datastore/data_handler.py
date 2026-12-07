@@ -1012,8 +1012,14 @@ def set_initial_testcase_metadata(testcase: data_types.Testcase,
                                   platform_id: str | None = None) -> None:
   """Set various testcase metadata fields during testcase initialization."""
   set_build_metadata_to_testcase(testcase)
-  testcase.platform = (
-      platform.lower() if platform else environment.platform().lower())
+  platform = platform.strip() if platform else None
+  platform_id = platform_id.strip() if platform_id else None
+  if platform_id and not platform:
+    platform = environment.base_platform(platform_id)
+  elif platform and not platform_id:
+    platform_id = platform
+
+  testcase.platform = (platform or environment.platform()).lower()
   testcase.platform_id = (
       platform_id.lower() if platform_id else environment.get_platform_id())
 

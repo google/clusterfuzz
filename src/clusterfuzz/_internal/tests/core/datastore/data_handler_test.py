@@ -105,6 +105,23 @@ class SetInitialTestcaseMetadata(fake_filesystem_unittest.TestCase):
     self.assertIsNone(testcase.get_metadata('build_url'))
     self.assertEqual('is_asan = true', testcase.get_metadata('gn_args'))
 
+  @parameterized.parameterized.expand([
+      ('', 'ANDROID:sdk_gphone64_x86_64:35', 'android',
+       'android:sdk_gphone64_x86_64:35'),
+      ('WINDOWS', '', 'windows', 'windows'),
+  ])
+  def test_derives_missing_platform_field(
+      self, platform, platform_id, expected_platform, expected_platform_id):
+    """Tests single-sided platform/platform_id derivation over host defaults."""
+    os.environ['OS_OVERRIDE'] = 'LINUX'
+    testcase = data_types.Testcase()
+
+    data_handler.set_initial_testcase_metadata(
+        testcase, platform=platform, platform_id=platform_id)
+
+    self.assertEqual(testcase.platform, expected_platform)
+    self.assertEqual(testcase.platform_id, expected_platform_id)
+
 
 @test_utils.with_cloud_emulators('datastore')
 class DataHandlerTest(unittest.TestCase):
