@@ -250,7 +250,8 @@ def _build_rows(result, columns, rows, group_by):
           # Round all float values to single digits.
           _try_cast(cell, value, lambda s: round(float(s), 1), 0.0)
         else:
-          cell['v'] = value
+          first_column_value = first_column_value or value
+          cell['v'] = value if value is None else html.escape(str(value))
 
         first_column_value = first_column_value or cell['v']
       elif isinstance(column, BuiltinField):
