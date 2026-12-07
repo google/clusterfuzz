@@ -1210,13 +1210,22 @@ def get_task_lease_timeout(command: str | None = None) -> int:
   return task_utils.get_task_duration(command)
 
 
-def get_task_completion_deadline():
-  """Return task completion deadline. This gives an additional buffer over the
-  task lease deadline."""
+def get_task_completion_deadline() -> float:
+  """Returns the task completion deadline timestamp.
+
+  Gives an additional buffer before the task lease deadline or uworker output
+  upload URL expiry.
+
+  Returns:
+    The task completion deadline as a Unix timestamp in seconds.
+  """
   start_time = time.time()
-  task_lease_timeout = get_task_lease_timeout(
+  end_time = start_time + get_task_lease_timeout(
       environment.get_value_string('TASK_NAME'))
-  return start_time + task_lease_timeout - TASK_COMPLETION_BUFFER
+  upload_expiry = environment.get_value('UWORKER_OUTPUT_UPLOAD_EXPIRY')
+  if upload_expiry is not None:
+    end_time = min(end_time, upload_expiry)
+  return end_time - TASK_COMPLETION_BUFFER
 
 
 @functools.lru_cache
