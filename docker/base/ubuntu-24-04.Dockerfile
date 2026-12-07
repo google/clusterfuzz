@@ -128,10 +128,7 @@ RUN pip3.11 --no-cache-dir install pipenv==2022.8.5 virtualenv==21.15.1 && \
 RUN ln -s /usr/local/bin/python3.11 /usr/bin/python3.11 && \
     ln -s /usr/bin/python3.11 /usr/bin/python3
 
-# Install Node.js 22.x from binary to maintain version consistency. Only node
-# itself is kept: the bots run .js testcases with it, but nothing uses npm, and
-# npm bundles tar, glob and minimatch versions with known CVEs. Images that
-# need npm (ci) add it back.
+# Install Node.js 22.x from binary to maintain version consistency
 RUN cd /tmp && \
     curl -sSL https://nodejs.org/dist/v22.23.4/node-v22.23.4-linux-x64.tar.xz -o node.tar.xz && \
     tar -xJf node.tar.xz && \
@@ -183,8 +180,6 @@ RUN cd /data && \
     mv /usr/local/bin/pip3.11 /usr/local/bin/pip && \
     python3.11 -m pipenv install --deploy --system && \
     rm -rf /root/.cache/pipenv && \
-    # pipenv is only needed for the install above, and it's the only thing that
-    # needs setuptools 81 (for pkg_resources), so drop it and upgrade setuptools.
     pip uninstall -y pipenv && \
     pip --no-cache-dir install --upgrade setuptools==84.2.1
 
