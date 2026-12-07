@@ -27,6 +27,8 @@ from clusterfuzz._internal.crash_analysis import crash_analyzer
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.datastore import ndb_utils
+from clusterfuzz._internal.issue_management import \
+    issue_tracker as issue_tracker_lib
 from clusterfuzz._internal.issue_management import issue_filer
 from clusterfuzz._internal.issue_management import issue_tracker_policy
 from clusterfuzz._internal.issue_management import issue_tracker_utils
@@ -45,6 +47,7 @@ CONFIG_ERRORS = (
 _UNSET = object()
 DISABLED_ISSUE_TRACKER_NAME = 'disabled'
 MAX_BUGS_PER_PROJECT_PER_24HRS_DEFAULT = 100
+MAX_CONSECUTIVE_TRIAGE_FAILURES = 20
 REPRODUCIBLE_FRESHNESS_CONFIG_KEY = 'reproducible_testcase_freshness_deadline'
 STALE_REPRODUCIBLE_TRIAGE_MESSAGE = (
     'Skipping filing a bug since reproducible testcase has not crashed '
@@ -280,8 +283,20 @@ def _check_and_update_similar_bug(testcase, issue_tracker):
     if not similar_testcase.bug_information:
       continue
 
-    # Get the issue object given its ID.
-    issue = issue_tracker.get_issue(similar_testcase.bug_information)
+    # Get the issue object given its ID. Distinguish retrieval failures (e.g.
+    # HTTP 429 / transient errors) from missing issues so we delay filing
+    # instead of risking a duplicate bug.
+    try:
+      issue = issue_tracker.get_issue_or_raise(similar_testcase.bug_information)
+    except issue_tracker_lib.IssueTrackerError:
+      logs.warning(
+          f'Failed to retrieve similar issue {similar_testcase.bug_information}'
+          f' for testcase {testcase.key.id()}; delaying filing to avoid '
+          'duplicate bugs.')
+      _add_triage_message(
+          testcase, 'Delaying filing a bug since similar issue '
+          f'({similar_testcase.bug_information}) could not be retrieved.')
+      return True
     if not issue:
       continue
 
@@ -749,6 +764,8 @@ def main():
 
   throttler = Throttler()
 
+  consecutive_failures = 0
+  total_failures = 0
   for testcase_id in data_handler.get_open_testcase_id_iterator():
     try:
       testcase = data_handler.get_testcase_by_id(testcase_id)
@@ -760,9 +777,25 @@ def main():
 
     with logs.testcase_log_context(testcase, testcase.get_fuzz_target()):
       logs.info(f'Triaging {testcase_id}')
-      _triage_testcase(testcase, excluded_jobs, all_jobs, throttler)
+      try:
+        _triage_testcase(testcase, excluded_jobs, all_jobs, throttler)
+        consecutive_failures = 0
+      except Exception:  # pylint: disable=broad-except
+        consecutive_failures += 1
+        total_failures += 1
+        logs.error(f'Failed to triage testcase {testcase_id} '
+                   f'(consecutive failures: {consecutive_failures}, '
+                   f'total failures: {total_failures}).')
+        if consecutive_failures >= MAX_CONSECUTIVE_TRIAGE_FAILURES:
+          logs.error(
+              f'Aborting triage after {consecutive_failures} consecutive '
+              'failures.')
+          _emit_untriaged_testcase_count_metric()
+          return False
 
   _emit_untriaged_testcase_count_metric()
+  if total_failures:
+    logs.warning(f'Triage encountered {total_failures} testcase failures.')
   logs.info('Triage testcases succeeded.')
   return True
 
