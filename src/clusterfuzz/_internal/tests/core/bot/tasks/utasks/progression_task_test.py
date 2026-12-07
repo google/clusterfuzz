@@ -737,6 +737,49 @@ class UpdateIssueMetadataTest(unittest.TestCase):
     self.assertNotIn('last_tested_crash_revision', metadata)
     self.assertNotIn('last_progression_max', metadata)
 
+  def test_update_issue_metadata_predator_result_rejected(self):
+    """Test that untrusted issue metadata cannot set predator_result."""
+    progression_task._update_issue_metadata(self.testcase, {  # pylint: disable=protected-access
+        'predator_result': {
+            'result': {
+                'found': True,
+                'suspected_cls': [{
+                    'url': 'javascript:alert(1)'
+                }],
+                'feedback_url': 'javascript:alert(2)',
+            }
+        },
+        'issue_labels': 'label2',
+    })
+    testcase = self.testcase.key.get()
+    metadata = json.loads(testcase.additional_metadata)
+    self.assertNotIn('predator_result', metadata)
+    self.assertEqual(metadata.get('issue_labels'), 'label2')
+
+  def test_update_issue_metadata_predator_result_not_overwritten(self):
+    """Test that untrusted issue metadata cannot replace a predator_result."""
+    predator_result = {
+        'result': {
+            'found': True,
+            'suspected_cls': [{
+                'url': 'https://cl/1'
+            }],
+            'feedback_url': 'https://feedback/',
+        }
+    }
+    self.testcase.set_metadata('predator_result', predator_result)
+
+    progression_task._update_issue_metadata(self.testcase, {  # pylint: disable=protected-access
+        'predator_result': {
+            'result': {
+                'feedback_url': 'javascript:alert(1)'
+            }
+        },
+    })
+    testcase = self.testcase.key.get()
+    metadata = json.loads(testcase.additional_metadata)
+    self.assertEqual(predator_result, metadata.get('predator_result'))
+
 
 @test_utils.with_cloud_emulators('datastore')
 class StoreTestcaseForRegressionTesting(fake_filesystem_unittest.TestCase):

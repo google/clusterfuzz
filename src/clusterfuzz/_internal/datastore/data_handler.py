@@ -86,6 +86,7 @@ _BLOCKED_ISSUE_METADATA_KEYS = frozenset({
     'build_key',
     'env',
     'gn_args',
+    'predator_result',
 })
 
 # Value and dimension map for some crash types (timeout, ooms).
@@ -2039,7 +2040,11 @@ def clear_progression_pending(testcase):
 def sanitize_issue_metadata(metadata):
   """Return |metadata| with entries an untrusted worker must not control
   (e.g. env) dropped. Revision keys are coerced to int, and entries that cannot
-  be coerced are dropped."""
+  be coerced are dropped. Metadata that is not a mapping is dropped entirely."""
+  if not isinstance(metadata, Mapping):
+    logs.warning(f'Ignoring non-dict issue metadata: {type(metadata).__name__}')
+    return {}
+
   sanitized = {}
   for key, value in metadata.items():
     if not isinstance(key, str):

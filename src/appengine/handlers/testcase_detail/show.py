@@ -79,21 +79,50 @@ def _truncate_stacktrace(stacktrace):
   return stacktrace
 
 
+def _http_url_or_empty(url):
+  """Return |url| if it is a valid http(s) URL, otherwise an empty string. Used
+  for URLs that are rendered as links, so that e.g. javascript: URLs are never
+  linked."""
+  sanitized = data_handler.sanitize_build_url(url)
+  if sanitized and sanitized.startswith(('http://', 'https://')):
+    return sanitized
+
+  return ''
+
+
 def _parse_suspected_cls(predator_result):
-  """Parse raw suspected_cls into dict."""
-  if not predator_result:
+  """Parse raw suspected_cls into dict. The result is not trusted, as it could
+  have been forged by an untrusted worker."""
+  if not isinstance(predator_result, dict):
     return None
 
   # The raw result contains some additional information that we don't need here.
   # Everything we're concerned with is a part of the "result" object included
   # with the response.
-  predator_result = predator_result['result']
+  predator_result = predator_result.get('result')
+  if not isinstance(predator_result, dict):
+    return None
+
+  changelists = predator_result.get('suspected_cls')
+  if isinstance(changelists, list):
+    changelists = [
+        dict(changelist, url=_http_url_or_empty(changelist.get('url')))
+        if isinstance(changelist, dict) else changelist
+        for changelist in changelists
+    ]
+  else:
+    changelists = None
+
+  suspected_components = predator_result.get('suspected_components')
+  if not isinstance(suspected_components, list):
+    suspected_components = None
+
   return {
       'found': predator_result.get('found'),
       'suspected_project': predator_result.get('suspected_project'),
-      'suspected_components': predator_result.get('suspected_components'),
-      'changelists': predator_result.get('suspected_cls'),
-      'feedback_url': predator_result.get('feedback_url'),
+      'suspected_components': suspected_components,
+      'changelists': changelists,
+      'feedback_url': _http_url_or_empty(predator_result.get('feedback_url')),
       'error_message': predator_result.get('error_message'),
   }
 

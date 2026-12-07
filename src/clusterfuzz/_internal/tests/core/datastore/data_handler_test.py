@@ -742,10 +742,36 @@ class SanitizeIssueMetadataTest(unittest.TestCase):
     """Ensure non-string keys are dropped."""
     self.assertEqual({}, data_handler.sanitize_issue_metadata({1: 'a'}))
 
+  def test_non_mapping_dropped(self):
+    """Ensure metadata that is not a mapping, e.g. JSON from a worker that is
+    not an object, is dropped instead of raising."""
+    for metadata in [None, [], ['issue_labels'], 'issue_labels', 1]:
+      with self.subTest(metadata=metadata):
+        self.assertEqual({}, data_handler.sanitize_issue_metadata(metadata))
+
   def test_env_dropped(self):
     """Ensure env, which holds the memory tool options later tasks apply to
     their environment, is dropped."""
     metadata = {'env': {'ASAN_OPTIONS': {'redzone': 64}}, 'issue_labels': 'a'}
+    self.assertEqual({
+        'issue_labels': 'a'
+    }, data_handler.sanitize_issue_metadata(metadata))
+
+  def test_predator_result_dropped(self):
+    """Ensure predator_result, which holds the suspected CLs linked on the
+    testcase detail page, is dropped."""
+    metadata = {
+        'predator_result': {
+            'result': {
+                'found': True,
+                'suspected_cls': [{
+                    'url': 'javascript:alert(1)'
+                }],
+                'feedback_url': 'javascript:alert(2)',
+            }
+        },
+        'issue_labels': 'a',
+    }
     self.assertEqual({
         'issue_labels': 'a'
     }, data_handler.sanitize_issue_metadata(metadata))
