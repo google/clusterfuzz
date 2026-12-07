@@ -239,11 +239,12 @@ def factory_reset():
   # Reverting that can bring a device back to good state.
   revert_asan_device_setup_if_needed()
 
-  if not environment.is_android_emulator():
-    # Don't factory reset physical devices: MASTER_CLEAR deletes the stored
-    # ADB keys (/data/misc/adb/adb_keys), leaving the phone "unauthorized" so
-    # no ADB command (including reflashing) works until someone accepts the
-    # prompt on the device. Exit instead, as for Cuttlefish above.
+  if not environment.uses_virtual_android_connection():
+    # Don't factory reset physical devices (including Trusty phones sharing
+    # OS_OVERRIDE=ANDROID_EMULATOR): MASTER_CLEAR deletes the stored ADB keys
+    # (/data/misc/adb/adb_keys), leaving the phone "unauthorized" so no ADB
+    # command (including reflashing) works until someone accepts the prompt on
+    # the device. Exit instead, as for Cuttlefish above.
     bad_state_reached()
 
   run_as_root()
@@ -447,8 +448,8 @@ def hard_reset():
         timeout=RECOVERY_CMD_TIMEOUT,
         recover=False)
 
-  if environment.is_android_emulator():
-    logs.info('Platform ANDROID_EMULATOR detected.')
+  if environment.uses_virtual_android_connection():
+    logs.info('Virtual Android device detected.')
     restart_adb()
     state = get_device_state()
 
@@ -931,8 +932,8 @@ def wait_until_fully_booted():
     time.sleep(BOOT_WAIT_INTERVAL)
 
   factory_reset()
-  if environment.is_android_emulator():
-    #Device may be in recovery mode
+  if environment.uses_virtual_android_connection():
+    # Device may be in recovery mode.
     hard_reset()
   logs.log_fatal_and_exit(
       'Device failed to finish boot. Reset to factory settings and exited.')

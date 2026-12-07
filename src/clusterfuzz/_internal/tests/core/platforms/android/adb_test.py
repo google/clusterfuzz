@@ -227,22 +227,24 @@ class ResetSafetyTest(unittest.TestCase):
   def setUp(self):
     super().setUp()
     test_helpers.patch_environ(self)
+    for key in ('OS_OVERRIDE', 'QUEUE_OVERRIDE', 'ANDROID_SERIAL'):
+      os.environ.pop(key, None)
     test_helpers.patch(self, [
         'clusterfuzz._internal.platforms.android.adb.bad_state_reached',
         'clusterfuzz._internal.platforms.android.adb.execute_command',
         'clusterfuzz._internal.platforms.android.adb.execute_command_with_return_code',
         'clusterfuzz._internal.platforms.android.adb.get_adb_command_line',
+        'clusterfuzz._internal.platforms.android.adb.get_device_state',
+        'clusterfuzz._internal.platforms.android.adb.restart_adb',
         'clusterfuzz._internal.platforms.android.adb.revert_asan_device_setup_if_needed',
         'clusterfuzz._internal.platforms.android.adb.run_as_root',
+        'clusterfuzz._internal.platforms.android.adb.run_command',
         'clusterfuzz._internal.platforms.android.adb.run_shell_command',
-        'clusterfuzz._internal.system.environment.is_android_cuttlefish',
-        'clusterfuzz._internal.system.environment.is_android_emulator',
         'time.sleep',
     ])
     self.mock.bad_state_reached.side_effect = SystemExit
-    self.mock.is_android_cuttlefish.return_value = False
-    self.mock.is_android_emulator.return_value = False
     self.mock.get_adb_command_line.side_effect = lambda cmd: f'adb -s ser {cmd}'
+    self.mock.execute_command_with_return_code.return_value = (0, '')
 
   def test_hard_reset_skips_sysrq_when_graceful_reboot_succeeds(self):
     """Test that hard_reset syncs then reboots and skips sysrq-trigger on 0."""
@@ -286,6 +288,9 @@ class ResetSafetyTest(unittest.TestCase):
 
   def test_factory_reset_avoids_master_clear_on_physical_device(self):
     """Test that factory_reset calls bad_state_reached on physical devices."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['ANDROID_SERIAL'] = 'HT75A0200123'
+
     with self.assertRaises(SystemExit):
       adb.factory_reset()
 
@@ -295,7 +300,8 @@ class ResetSafetyTest(unittest.TestCase):
 
   def test_factory_reset_runs_master_clear_on_emulator(self):
     """Test that factory_reset still broadcasts MASTER_CLEAR on emulators."""
-    self.mock.is_android_emulator.return_value = True
+    os.environ['OS_OVERRIDE'] = 'ANDROID_EMULATOR'
+    os.environ['ANDROID_SERIAL'] = 'emulator-5554'
 
     adb.factory_reset()
 
@@ -305,6 +311,39 @@ class ResetSafetyTest(unittest.TestCase):
     self.assertIn('android.intent.action.MASTER_CLEAR',
                   self.mock.run_shell_command.call_args[0][0])
 
+  def test_factory_reset_avoids_master_clear_on_physical_trusty_phone(self):
+    """Physical Trusty phones under ANDROID_EMULATOR skip MASTER_CLEAR."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID_EMULATOR'
+    os.environ['ANDROID_SERIAL'] = 'HT75A0200123'
+
+    with self.assertRaises(SystemExit):
+      adb.factory_reset()
+
+    self.mock.bad_state_reached.assert_called_once()
+    self.mock.run_shell_command.assert_not_called()
+
+  def test_hard_reset_skips_restart_adb_and_wipe_on_physical_trusty_phone(self):
+    """Physical Trusty phones skip adb kill-server and recovery --wipe_data."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID_EMULATOR'
+    os.environ['ANDROID_SERIAL'] = 'HT75A0200123'
+
+    adb.hard_reset()
+
+    self.mock.restart_adb.assert_not_called()
+    self.mock.run_shell_command.assert_not_called()
+
+  def test_hard_reset_runs_recovery_wipe_on_virtual_emulator(self):
+    """Virtual emulators keep restart_adb and recovery --wipe_data."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID_EMULATOR'
+    os.environ['ANDROID_SERIAL'] = 'emulator-5554'
+    self.mock.get_device_state.return_value = 'recovery'
+
+    adb.hard_reset()
+
+    self.mock.restart_adb.assert_called_once()
+    self.mock.run_command.assert_called_once_with('root')
+    self.mock.run_shell_command.assert_called_once_with('recovery --wipe_data')
+
 
 class CommandExecutionSafetyTest(unittest.TestCase):
   """Tests that host subprocess execution does not evaluate shell syntax."""
@@ -312,6 +351,8 @@ class CommandExecutionSafetyTest(unittest.TestCase):
   def setUp(self):
     super().setUp()
     test_helpers.patch_environ(self)
+    for key in ('OS_OVERRIDE', 'QUEUE_OVERRIDE', 'ANDROID_SERIAL'):
+      os.environ.pop(key, None)
 
   def test_execute_command_does_not_evaluate_host_shell_substitutions(self):
     """Tests that $(...) metacharacters are passed literally, not executed."""
