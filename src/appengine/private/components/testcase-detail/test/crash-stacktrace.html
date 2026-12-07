@@ -83,6 +83,35 @@
           }
       );
 
+      test2(
+          'sanitize html',
+          () => {
+            $.panel.stacktrace = {
+              lines: [
+                {
+                  'type': 'Line',
+                  lineNumber: 1,
+                  content: '  #0 in f <a href="https://a/b#L1">a/b:1</a>' +
+                           '<img src=1 onerror=alert(1)>'
+                },
+                {
+                  'type': 'Line',
+                  lineNumber: 2,
+                  content: '<b onclick="alert(2)">c</b>' +
+                           '<a href="javascript:alert(3)">d</a>' +
+                           '<a href="//e" onmouseover="alert(4)">f</a>'
+                },
+              ]
+            };
+          },
+          () => {
+            const cells = $.selectAll('.stacktrace tr td.code');
+            expect(cells[0].innerHTML).to.be.eql(
+                '  #0 in f <a href="https://a/b#L1">a/b:1</a>');
+            expect(cells[1].innerHTML).to.be.eql('<b>c</b><a>d</a><a>f</a>');
+          }
+      );
+
     });
   </script>
 </body>
