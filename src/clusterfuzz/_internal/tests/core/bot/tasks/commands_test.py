@@ -475,19 +475,65 @@ class TworkerNonFuzzGuardsCommandTest(unittest.TestCase):
                                                'windows_gpu_chrome',
                                                'high-end-jobs-windows-gpu')
 
+  @mock.patch('clusterfuzz._internal.datastore.data_handler.update_task_status')
+  @mock.patch('clusterfuzz._internal.bot.tasks.impact_task.execute_task')
+  def test_tworker_swarming_trusted_task_dropped_when_flag_disabled(
+      self, mock_impact_execute, mock_update_status):
+    """Tests that a Swarming TrustedTask is dropped when the flag is off."""
+    os.environ['TWORKER'] = 'True'
+    data_types.FeatureFlag(id='swarming_remote_execution', enabled=False).put()
+
+    result = commands.run_command('impact', str(self.testcase.key.id()),
+                                  'android_emu_swarming', {})
+    self.assertIsNone(result)
+    mock_impact_execute.assert_not_called()
+    mock_update_status.assert_not_called()
+
   @mock.patch(
       'clusterfuzz._internal.datastore.data_handler.update_task_status',
       return_value=True)
   @mock.patch('clusterfuzz._internal.bot.tasks.impact_task.execute_task')
   def test_tworker_executes_swarming_trusted_task(self, mock_impact_execute,
                                                   mock_update_status):
-    """Tests that a Swarming TrustedTask executes in-process on a tworker even
-    when SWARMING_REMOTE_EXECUTION is disabled."""
+    """Tests that a Linux x86_64 tworker runs a Swarming TrustedTask through
+    full command processing."""
     os.environ['TWORKER'] = 'True'
-    data_types.FeatureFlag(id='swarming_remote_execution', enabled=False).put()
+    data_types.FeatureFlag(id='swarming_remote_execution', enabled=True).put()
 
-    commands.run_command('impact', str(self.testcase.key.id()),
-                         'android_emu_swarming', {})
+    commands.process_command_impl(
+        task_name='impact',
+        task_argument=str(self.testcase.key.id()),
+        job_name='android_emu_swarming',
+        high_end=False,
+        is_command_override=False,
+        queue='jobs-android-emulator')
+
+    self.mock.add_task.assert_not_called()
+    self.assertEqual('arm64', environment.get_value('CPU_ARCH'))
     mock_impact_execute.assert_called_once_with(
         str(self.testcase.key.id()), 'android_emu_swarming')
+    self.assertEqual(2, mock_update_status.call_count)
+
+  @mock.patch(
+      'clusterfuzz._internal.datastore.data_handler.update_task_status',
+      return_value=True)
+  @mock.patch('clusterfuzz._internal.bot.tasks.unpack_task.execute_task')
+  def test_tworker_executes_swarming_unpack_task(self, mock_unpack_execute,
+                                                 mock_update_status):
+    """Tests that a Linux x86_64 tworker runs non-testcase-based unpack through
+    full command processing."""
+    os.environ['TWORKER'] = 'True'
+    data_types.FeatureFlag(id='swarming_remote_execution', enabled=True).put()
+
+    commands.process_command_impl(
+        task_name='unpack',
+        task_argument='999',
+        job_name='android_emu_swarming',
+        high_end=False,
+        is_command_override=False,
+        queue='jobs-android-emulator')
+
+    self.mock.add_task.assert_not_called()
+    self.assertEqual('arm64', environment.get_value('CPU_ARCH'))
+    mock_unpack_execute.assert_called_once_with('999', 'android_emu_swarming')
     self.assertEqual(2, mock_update_status.call_count)

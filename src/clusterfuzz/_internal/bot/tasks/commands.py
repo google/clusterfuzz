@@ -210,7 +210,7 @@ def get_command_object(task_name):
 
   if isinstance(task, task_types.TrustedTask):
     # TrustedTasks have no utask split; run_command executes them in-process
-    # for Swarming jobs and drops them for non-Swarming jobs.
+    # for Swarming jobs when Swarming is enabled and drops them otherwise.
     return task
 
   # Force remote execution.
@@ -225,9 +225,10 @@ def run_command(task_name, task_argument, job_name, uworker_env):
     return None
 
   if (environment.is_tworker() and isinstance(task, task_types.TrustedTask) and
-      not swarming.is_swarming_job(job_name)):
+      not swarming.is_swarming_applicable(job_name)):
     # Returning (not raising) acks the message: dropped, not retried.
-    logs.error(f'Dropping TrustedTask "{task_name}" on tworker.')
+    logs.error(
+        f'Dropping TrustedTask "{task_name}" for job "{job_name}" on tworker.')
     return None
 
   # If applicable, ensure this is the only instance of the task running.
