@@ -54,7 +54,9 @@ class GetTaskRequisitesTest(unittest.TestCase):
 
   def test_corpus_pruning_returns_job(self):
     """Corpus pruning looks its argument up as a fuzz target, not a fuzzer."""
-    data_types.Job(name='libfuzzer_asan_v8').put()
+    data_types.Job(
+        name='libfuzzer_asan_v8',
+        environment_string='CORPUS_PRUNE = True').put()
     data_types.FuzzTarget(
         engine='libFuzzer', project='v8', binary='json_fuzzer').put()
 
@@ -63,6 +65,31 @@ class GetTaskRequisitesTest(unittest.TestCase):
 
     self.assertEqual('libfuzzer_asan_v8', requisites.job.name)
     self.assertIsNone(requisites.testcase)
+
+  def test_corpus_pruning_without_corpus_prune_raises(self):
+    """Corpus pruning is rejected when CORPUS_PRUNE is unset on the job."""
+    data_types.Job(name='libfuzzer_asan_v8').put()
+    data_types.FuzzTarget(
+        engine='libFuzzer', project='v8', binary='json_fuzzer').put()
+
+    with self.assertRaises(preprocess.PreprocessError):
+      preprocess.get_task_requisites(
+          'corpus_pruning', 'libFuzzer_v8_json_fuzzer', 'libfuzzer_asan_v8')
+
+  def test_corpus_pruning_with_corpus_prune_disabled_raises(self):
+    """Corpus pruning is rejected when CORPUS_PRUNE is false, zero, or empty."""
+    data_types.FuzzTarget(
+        engine='libFuzzer', project='v8', binary='json_fuzzer').put()
+
+    for index, value in enumerate(('False', 'false', '0', '')):
+      job_name = 'libfuzzer_asan_v8_%d' % index
+      with self.subTest(value=value):
+        data_types.Job(
+            name=job_name,
+            environment_string='CORPUS_PRUNE = %s' % value).put()
+        with self.assertRaises(preprocess.PreprocessError):
+          preprocess.get_task_requisites('corpus_pruning',
+                                         'libFuzzer_v8_json_fuzzer', job_name)
 
   def test_corpus_pruning_with_unknown_fuzz_target_raises(self):
     """Corpus pruning is rejected when no fuzz target matches the argument."""

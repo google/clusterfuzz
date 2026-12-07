@@ -17,6 +17,13 @@ would, and prints the signed URL of the input its uworker_main needs.
 Requires the identity running this script to have the
 `roles/secretmanager.secretAccessor` role in the target ClusterFuzz instance.
 
+WARNING: With --non-dry-run, this runs real utask_preprocess against the target
+instance's Datastore and GCS. Prefer dev instances, and schedule uworker_main
+with the returned input URL so utask_postprocess runs to clean up state;
+otherwise live Datastore/GCS side effects persist (testcase tasks also append
+STARTED comments). See _TASK_SIDE_EFFECT_WARNINGS or run in dry-run mode for
+task-specific side effects.
+
 Usage:
   butler.py run preprocess -c <config_dir> --non-dry-run --script_args \
       --task fuzz --fuzzer <fuzzer> --job <job>
@@ -32,6 +39,7 @@ import enum
 import uuid
 
 from clusterfuzz._internal.base import tasks
+from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.bot.fuzzers import init as fuzzers_init
 from clusterfuzz._internal.bot.tasks import commands
 from clusterfuzz._internal.bot.tasks import utasks
@@ -75,6 +83,19 @@ _TASK_TARGETS = {
     'regression': _TaskTarget.TESTCASE,
     'symbolize': _TaskTarget.TESTCASE,
     'variant': _TaskTarget.TESTCASE,
+}
+
+_TASK_SIDE_EFFECT_WARNINGS = {
+    'analyze':
+        'clears testcase crash_state and overwrites queue and upload metadata '
+        'bot_name (even on already-analyzed uploads).',
+    'corpus_pruning':
+        'acquires a 24h STARTED task lock (blocking real pruning and marking '
+        'the next run as failed), and immediately deletes excess corpus blobs '
+        'from GCS during preprocess if the last run failed.',
+    'progression':
+        'sets progression_pending=True on the testcase, blocking triaging '
+        'until a real progression task finishes.',
 }
 
 
@@ -235,6 +256,11 @@ def get_task_requisites(task_name: str,
         'Testcase %s was not uploaded by a user, analyze would delete it.' %
         task_argument)
 
+  if (task_name == 'corpus_pruning' and
+      not utils.string_is_true(job.get_environment().get('CORPUS_PRUNE'))):
+    raise PreprocessError(
+        'Job %s is not configured to prune the corpus.' % job_name)
+
   return TaskRequisites(job=job, testcase=testcase)
 
 
@@ -294,9 +320,14 @@ def execute(args):
 
   requisites = get_task_requisites(task_name, task_argument, script_args.job)
   if not args.non_dry_run:
-    print('Dry-run mode: would preprocess %s for argument: %s, job: %s. '
-          'Re-run with --non-dry-run before --script_args to execute.' %
+    print('Dry-run mode: would preprocess %s for argument: %s, job: %s.' %
           (task_name, task_argument, requisites.job.name))
+    warning = _TASK_SIDE_EFFECT_WARNINGS.get(task_name)
+    if warning:
+      print('WARNING: --non-dry-run mutates live state; schedule uworker_main '
+            'with the returned URL so utask_postprocess runs. Without '
+            'postprocess, %s %s' % (task_name, warning))
+    print('Re-run with --non-dry-run before --script_args to execute.')
     return
 
   fuzzers_init.run()
