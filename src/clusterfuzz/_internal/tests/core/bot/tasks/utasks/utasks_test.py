@@ -24,6 +24,7 @@ from google.protobuf import timestamp_pb2
 import parameterized
 
 from clusterfuzz._internal.base import errors
+from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot.tasks import utasks
 from clusterfuzz._internal.bot.tasks.utasks import analyze_task
@@ -477,6 +478,77 @@ class UworkerMainTest(unittest.TestCase):
 
     self.assertEqual([None], observed_expiries)
     self.assertIsNone(environment.get_value('UWORKER_OUTPUT_UPLOAD_EXPIRY'))
+
+  def test_uworker_main_caps_regression_deadline_at_upload_expiry_on_swarming(
+      self):
+    """Caps 24h regression completion deadline at upload expiry after queue wait."""
+    self.mock.is_running_on_swarming.return_value = True
+    preprocess_start_secs = 1700000000
+    queue_wait_secs = 3 * 60 * 60
+    helpers.patch(self, ['time.time'])
+    self.mock.time.return_value = float(preprocess_start_secs + queue_wait_secs)
+
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='job_type-value',
+        uworker_env={
+            'TASK_NAME': 'regression',
+            'TASK_LEASE_SECONDS': '86400',
+        },
+        uworker_output_upload_url=self.UWORKER_OUTPUT_UPLOAD_URL,
+        preprocess_start_time=timestamp_pb2.Timestamp(
+            seconds=preprocess_start_secs),
+    )
+    self.mock.download_and_deserialize_uworker_input.return_value = (
+        uworker_input)
+
+    observed_deadlines = []
+
+    def fake_utask_main(unused_uworker_input):
+      observed_deadlines.append(tasks.get_task_completion_deadline())
+      return uworker_msg_pb2.Output(crash_time=70.1)
+
+    self.module.utask_main.side_effect = fake_utask_main
+
+    utasks.uworker_main('http://input')
+
+    expected_expiry = (
+        preprocess_start_secs + storage.SIGNED_URL_EXPIRATION_MINUTES * 60)
+    self.assertEqual([expected_expiry - tasks.TASK_COMPLETION_BUFFER],
+                     observed_deadlines)
+
+  def test_uworker_main_uses_lease_deadline_for_minimize_on_swarming(self):
+    """Uses 6h lease deadline for minimize when upload expiry is much later."""
+    self.mock.is_running_on_swarming.return_value = True
+    preprocess_start_secs = 1700000000
+    now_secs = preprocess_start_secs + 3 * 60 * 60
+    helpers.patch(self, ['time.time'])
+    self.mock.time.return_value = float(now_secs)
+
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='job_type-value',
+        uworker_env={
+            'TASK_NAME': 'minimize',
+            'TASK_LEASE_SECONDS': '21600',
+        },
+        uworker_output_upload_url=self.UWORKER_OUTPUT_UPLOAD_URL,
+        preprocess_start_time=timestamp_pb2.Timestamp(
+            seconds=preprocess_start_secs),
+    )
+    self.mock.download_and_deserialize_uworker_input.return_value = (
+        uworker_input)
+
+    observed_deadlines = []
+
+    def fake_utask_main(unused_uworker_input):
+      observed_deadlines.append(tasks.get_task_completion_deadline())
+      return uworker_msg_pb2.Output(crash_time=70.1)
+
+    self.module.utask_main.side_effect = fake_utask_main
+
+    utasks.uworker_main('http://input')
+
+    self.assertEqual([now_secs + 21600 - tasks.TASK_COMPLETION_BUFFER],
+                     observed_deadlines)
 
 
 class GetUtaskModuleTest(unittest.TestCase):
