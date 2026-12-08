@@ -156,7 +156,7 @@ def _trigger_shutdown_cleanup():
     except Exception as e:
       logs.error(f'Error in callback: {e}')
   logs.info('Stopping monitoring daemon.')
-  stop()
+  stop(force=True)
 
 
 def handle_sigterm(signo, stack_frame):  #pylint: disable=unused-argument
@@ -168,8 +168,8 @@ def handle_sigterm(signo, stack_frame):  #pylint: disable=unused-argument
 @contextlib.contextmanager
 def wrap_with_monitoring():
   """Wraps execution so we flush metrics on exit"""
+  initialize()
   try:
-    initialize()
     # Signals can only be handled in the main thread/interpreter
     # GAE crons do not satisfy this condition
     if not environment.is_running_on_app_engine():
@@ -182,26 +182,35 @@ def wrap_with_monitoring():
 class _MonitoringDaemon():
   """Wrapper for the daemon threads responsible for flushing metrics."""
 
+  _flush_lock = threading.Lock()
+
   def __init__(self, flush_function, tick_interval):
     self._tick_interval = tick_interval
     self._flush_function = flush_function
     self._flushing_thread = threading.Thread(
         name='flushing_thread', target=self._flush_loop, daemon=True)
-    self._flushing_thread_stop_event = threading.Event()
+    self._wake_event = threading.Event()
+    self._should_stop = False
 
   def _flush_loop(self):
     while True:
-      should_stop = self._flushing_thread_stop_event.wait(
-          timeout=self._tick_interval)
-      self._flush_function()
+      self._wake_event.wait(timeout=self._tick_interval)
+      self._wake_event.clear()
+      should_stop = self._should_stop
+      with _MonitoringDaemon._flush_lock:
+        self._flush_function()
       if should_stop:
         break
 
   def start(self):
     self._flushing_thread.start()
 
+  def flush(self):
+    self._wake_event.set()
+
   def stop(self):
-    self._flushing_thread_stop_event.set()
+    self._should_stop = True
+    self._wake_event.set()
     self._flushing_thread.join()
 
 
@@ -763,6 +772,9 @@ _monitoring_v3_client = None
 _monitoring_daemon = None
 _preemption_poller = None
 _monitored_resource = None
+_active_monitoring_count = 0
+# This is reentrant in order to avoid deadlock in signal handler
+_monitoring_lock = threading.RLock()
 
 # Add fields very conservatively here. There is a limit of 10 labels per metric
 # descriptor, and metrics should be low in cardinality. That is, only add fields
@@ -797,24 +809,25 @@ def stub_unavailable(module):
 def _initialize_monitored_resource():
   """Monitored resources."""
   global _monitored_resource
-  _monitored_resource = monitored_resource_pb2.MonitoredResource()  # pylint: disable=no-member
+  resource = monitored_resource_pb2.MonitoredResource()  # pylint: disable=no-member
 
   # TODO(ochang): Use generic_node when that is available.
-  _monitored_resource.type = 'gce_instance'
+  resource.type = 'gce_instance'
 
   # The project ID must be the same as the one we write metrics to, not the ID
   # where the instance lives.
-  _monitored_resource.labels['project_id'] = utils.get_application_id()
+  resource.labels['project_id'] = utils.get_application_id()
 
-  _monitored_resource.labels['instance_id'] = utils.get_instance_name()
+  resource.labels['instance_id'] = utils.get_instance_name()
 
   if compute_metadata.is_gce():
     # Returned in the form projects/{id}/zones/{zone}
     zone = compute_metadata.get('instance/zone').split('/')[-1]
-    _monitored_resource.labels['zone'] = zone
+    resource.labels['zone'] = zone
   else:
     # Default zone for instances not on GCE.
-    _monitored_resource.labels['zone'] = 'us-central1-f'
+    resource.labels['zone'] = 'us-central1-f'
+  _monitored_resource = resource
 
 
 def _time_to_timestamp(interval, attr, time_seconds):
@@ -826,7 +839,13 @@ def _time_to_timestamp(interval, attr, time_seconds):
 
 
 def initialize():
-  """Initialize if monitoring is enabled for this bot."""
+  """Initializes monitoring if enabled.
+
+  Reference-counted across concurrent callers: only the first active caller
+  initializes the client, monitored resource, and background daemons. Each call
+  should be paired with a corresponding stop() call.
+  """
+  global _active_monitoring_count
   global _monitoring_v3_client
   global _monitoring_daemon
   global _preemption_poller
@@ -837,25 +856,65 @@ def initialize():
   if not local_config.ProjectConfig().get('monitoring.enabled'):
     return
 
-  if check_module_loaded(monitoring_v3):
-    _initialize_monitored_resource()
-    _monitoring_v3_client = monitoring_v3.MetricServiceClient(
-        credentials=credentials.get_default()[0])
-    _monitoring_daemon = _MonitoringDaemon(_flush_metrics,
-                                           FLUSH_INTERVAL_SECONDS)
-    _monitoring_daemon.start()
+  if not check_module_loaded(monitoring_v3):
+    return
 
-    if compute_metadata.is_preemptible():
-      _preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
-      _preemption_poller.start()
+  with _monitoring_lock:
+    if _active_monitoring_count == 0:
+      _initialize_monitored_resource()
+      _monitoring_v3_client = monitoring_v3.MetricServiceClient(
+          credentials=credentials.get_default()[0])
+      monitoring_daemon = _MonitoringDaemon(_flush_metrics,
+                                            FLUSH_INTERVAL_SECONDS)
+      monitoring_daemon.start()
+
+      try:
+        if compute_metadata.is_preemptible():
+          preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
+          preemption_poller.start()
+          _preemption_poller = preemption_poller
+        _monitoring_daemon = monitoring_daemon
+      except:
+        monitoring_daemon.stop()
+        raise
+
+    _active_monitoring_count += 1
 
 
-def stop():
-  """Stops monitoring and cleans up (only if monitoring is enabled)."""
-  if _monitoring_daemon:
-    _monitoring_daemon.stop()
-  if _preemption_poller:
-    _preemption_poller.stop()
+def stop(force=False):
+  """Stops monitoring and flushes metrics (only if monitoring is enabled).
+
+  Decrements the active caller count and flushes metrics. When the count
+  reaches 0 (or when |force| is True), stops and cleans up the background
+  daemons.
+  """
+  global _active_monitoring_count
+  global _monitoring_daemon
+  global _preemption_poller
+  daemon_to_stop = None
+  poller_to_stop = None
+  daemon_to_flush = None
+  with _monitoring_lock:
+    if force:
+      _active_monitoring_count = 0
+    elif _active_monitoring_count > 0:
+      _active_monitoring_count -= 1
+
+    if _active_monitoring_count == 0:
+      daemon_to_stop = _monitoring_daemon
+      poller_to_stop = _preemption_poller
+      _monitoring_daemon = None
+      _preemption_poller = None
+    else:
+      daemon_to_flush = _monitoring_daemon
+
+  # This is done outside of the lock to make sure it does not deadlock.
+  if daemon_to_stop:
+    daemon_to_stop.stop()
+  if poller_to_stop:
+    poller_to_stop.stop()
+  if daemon_to_flush:
+    daemon_to_flush.flush()
 
 
 def metrics_store():
