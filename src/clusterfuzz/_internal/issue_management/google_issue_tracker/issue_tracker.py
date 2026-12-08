@@ -1064,7 +1064,6 @@ class IssueTracker(issue_tracker.IssueTracker):
   def _execute(self, request):
     """Executes a request."""
     http = None
-    is_get = getattr(request, 'method', None) == 'GET'
     for attempt in range(2):
       try:
         return request.execute(num_retries=_NUM_RETRIES, http=http)
@@ -1075,7 +1074,7 @@ class IssueTracker(issue_tracker.IssueTracker):
         http = client.build_http()
         self._client = client.build('issuetracker', http=http)
       except (OSError, httplib2.HttpLib2Error, exceptions.TransportError) as e:
-        if attempt == 1 or not is_get:
+        if attempt == 1 or getattr(request, 'method', None) != 'GET':
           raise IssueTrackerError(str(e)) from e
         # Rebuild client and retry read-only GET requests once.
         http = client.build_http()
