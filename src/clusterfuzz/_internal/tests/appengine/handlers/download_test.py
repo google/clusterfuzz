@@ -737,7 +737,8 @@ class DownloadIssueTrackerReadCountTest(unittest.TestCase):
 
   def test_signed_in_unauthorized_download_fetches_issue_once(self):
     """Signed-in unauthorized /download reuses the access-check issue read."""
-    self.mock.get_current_user.return_value = auth.User('other@example.com')
+    self.mock.get_current_user.return_value = auth.User(
+        'other@example.com', email_verified=True)
     resp = self.app.get(
         '/download?testcase_id=%s' % self.testcase.key.id(), expect_errors=True)
     self.assertEqual(302, resp.status_int)

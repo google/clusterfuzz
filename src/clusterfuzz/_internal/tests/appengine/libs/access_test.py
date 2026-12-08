@@ -635,7 +635,7 @@ class CanUserAccessTestcaseTest(unittest.TestCase):
 
     self.assertTrue(access.can_user_access_testcase(self.testcase))
     self.get_issue.assert_called_once_with(1234)
-    self.mock.get_original_issue.assert_called_once_with(5678)
+    self.mock.get_original_issue.assert_called_once_with(mock.ANY, 5678)
 
   def test_populates_issue_cache(self):
     """Ensure issue_cache is populated with the fetched issue (or None)."""
