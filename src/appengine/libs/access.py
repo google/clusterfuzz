@@ -201,10 +201,9 @@ def can_user_access_testcase(testcase, issue_cache=None):
   # Look at both associated issue and original issue (if the associated one
   # is a duplicate of the original issue).
   issues_to_check = [associated_issue]
-  if (associated_issue.merged_into and
-      str(associated_issue.merged_into) != str(issue_id)):
+  if associated_issue.merged_into:
     original_issue = issue_tracker.get_original_issue(
-        associated_issue.merged_into)
+        associated_issue.merged_into, seen_issue_ids=[str(issue_id)])
     if original_issue:
       issues_to_check.append(original_issue)
 
