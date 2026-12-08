@@ -13,8 +13,10 @@
 # limitations under the License.
 """Used to download Android symbols."""
 
+import functools
 import os
 import re
+import struct
 import zipfile
 
 from clusterfuzz._internal.base import utils
@@ -261,6 +263,15 @@ _VALID_DEVICE_BINARY_PATH_REGEX = re.compile(r'^/[A-Za-z0-9._+@~=/-]+\Z')
 _DOWNLOADED_SYMBOLS_SUBDIR = 'downloaded'
 _DEVICE_FILES_SUBDIR = 'device'
 _UNSTRIPPED_BUILD_SUBDIRS = ('lib.unstripped', 'exe.unstripped')
+_ZIP_LOCAL_HEADER_SIGNATURE = b'PK\x03\x04'
+_ZIP_LOCAL_HEADER_SIZE = 30
+_ELF_MAGIC = b'\x7fELF'
+_ELF_CLASS_32 = 1
+_ELF_CLASS_64 = 2
+_ELF_DATA_LSB = 1
+_ELF_DATA_MSB = 2
+_ELF_PT_LOAD = 1
+_ELF_PF_X = 1
 
 
 def _is_valid_device_binary_path(binary_path):
@@ -449,3 +460,370 @@ def filter_binary_path(binary_path: str) -> str:
 
   logs.error(f'Unable to find library {binary_path} for symbolization.')
   return ''
+
+
+@functools.lru_cache(maxsize=8)
+def _read_apk_so_entries_cached(
+    apk_path: str,
+    st_ino: int,
+    st_mtime_ns: int,
+    st_size: int,
+) -> tuple[tuple[int, int, str], ...]:
+  """Reads uncompressed STORED ``.so`` data ranges from an APK archive.
+
+  Reads each entry's 30-byte ZIP Local File Header at ``info.header_offset``
+  so zipalign extra-field padding is reflected in the computed data offset.
+
+  Args:
+    apk_path: Path to the local APK archive.
+    st_ino: File inode number for cache invalidation.
+    st_mtime_ns: File modification time in nanoseconds for cache invalidation.
+    st_size: File size in bytes for cache invalidation.
+
+  Returns:
+    Tuple of ``(data_offset, end_offset, member_filename)`` for every STORED
+    non-empty ``.so`` entry in the archive.
+  """
+  del st_ino, st_mtime_ns, st_size
+  entries = []
+  try:
+    with open(apk_path, 'rb') as apk_file:
+      with zipfile.ZipFile(apk_file, 'r') as apk_zip:
+        candidates = [(info.header_offset, info.file_size, info.filename)
+                      for info in apk_zip.infolist()
+                      if (info.compress_type == zipfile.ZIP_STORED and
+                          info.file_size > 0 and info.filename.endswith('.so'))]
+      for header_offset, file_size, filename in candidates:
+        apk_file.seek(header_offset)
+        local_header = apk_file.read(_ZIP_LOCAL_HEADER_SIZE)
+        if (len(local_header) < _ZIP_LOCAL_HEADER_SIZE or
+            local_header[:4] != _ZIP_LOCAL_HEADER_SIGNATURE):
+          continue
+        name_len, extra_len = struct.unpack_from('<HH', local_header, 26)
+        data_offset = (
+            header_offset + _ZIP_LOCAL_HEADER_SIZE + name_len + extra_len)
+        entries.append((data_offset, data_offset + file_size, filename))
+  except (OSError, zipfile.BadZipFile, struct.error) as exc:
+    logs.warning(f'Failed to index APK {apk_path}: {exc}')
+    return ()
+  return tuple(entries)
+
+
+def _get_apk_so_entries(apk_path: str) -> tuple[tuple[int, int, str], ...]:
+  """Returns cached STORED ``.so`` ``(data_offset, end_offset, name)`` tuples.
+
+  Args:
+    apk_path: Path to the local APK archive.
+
+  Returns:
+    Tuple of ``(data_offset, end_offset, member_filename)`` entries, or empty
+    tuple if ``apk_path`` cannot be read.
+  """
+  try:
+    st = os.stat(apk_path)
+  except OSError:
+    return ()
+  return _read_apk_so_entries_cached(apk_path, st.st_ino, st.st_mtime_ns,
+                                     st.st_size)
+
+
+@functools.lru_cache(maxsize=32)
+def _read_elf_load_segments_cached(
+    elf_path: str,
+    st_ino: int,
+    st_mtime_ns: int,
+    st_size: int,
+) -> tuple[tuple[int, int, int, int], ...]:
+  """Parses ``PT_LOAD`` program headers from an ELF32 or ELF64 binary.
+
+  Args:
+    elf_path: Path to the local ELF binary.
+    st_ino: File inode number for cache invalidation.
+    st_mtime_ns: File modification time in nanoseconds for cache invalidation.
+    st_size: File size in bytes for cache invalidation and bounds checks.
+
+  Returns:
+    Tuple of ``(p_offset, p_vaddr, p_filesz, p_flags)`` for each ``PT_LOAD``
+    segment, or empty tuple if the file is not a valid ELF binary.
+  """
+  del st_ino, st_mtime_ns
+  try:
+    with open(elf_path, 'rb') as elf_file:
+      ehdr = elf_file.read(64)
+      if len(ehdr) < 52 or ehdr[:4] != _ELF_MAGIC:
+        return ()
+
+      ei_class = ehdr[4]
+      ei_data = ehdr[5]
+      if ei_data == _ELF_DATA_LSB:
+        endian = '<'
+      elif ei_data == _ELF_DATA_MSB:
+        endian = '>'
+      else:
+        return ()
+
+      if ei_class == _ELF_CLASS_32:
+        (e_phoff,) = struct.unpack_from('%sI' % endian, ehdr, 28)
+        e_phentsize, e_phnum = struct.unpack_from('%sHH' % endian, ehdr, 42)
+        min_phentsize = 32
+      elif ei_class == _ELF_CLASS_64:
+        if len(ehdr) < 64:
+          return ()
+        (e_phoff,) = struct.unpack_from('%sQ' % endian, ehdr, 32)
+        e_phentsize, e_phnum = struct.unpack_from('%sHH' % endian, ehdr, 54)
+        min_phentsize = 56
+      else:
+        return ()
+
+      if (e_phentsize < min_phentsize or e_phnum == 0 or
+          e_phoff + e_phentsize * e_phnum > st_size):
+        return ()
+
+      elf_file.seek(e_phoff)
+      phdr_table = elf_file.read(e_phentsize * e_phnum)
+  except (OSError, struct.error) as exc:
+    logs.warning(f'Failed to read ELF headers from {elf_path}: {exc}')
+    return ()
+
+  segments = []
+  phdr_fmt = '%sIIIIIII' % endian if ei_class == _ELF_CLASS_32 else (
+      '%sIIQQQQ' % endian)
+  for index in range(e_phnum):
+    entry_offset = index * e_phentsize
+    if entry_offset + min_phentsize > len(phdr_table):
+      break
+    if ei_class == _ELF_CLASS_32:
+      (p_type, p_offset, p_vaddr, _, p_filesz, _, p_flags) = struct.unpack_from(
+          phdr_fmt, phdr_table, entry_offset)
+    else:
+      p_type, p_flags, p_offset, p_vaddr, _, p_filesz = struct.unpack_from(
+          phdr_fmt, phdr_table, entry_offset)
+    if p_type == _ELF_PT_LOAD:
+      segments.append((p_offset, p_vaddr, p_filesz, p_flags))
+  return tuple(segments)
+
+
+def _get_elf_load_segments(elf_path: str,
+                          ) -> tuple[tuple[int, int, int, int], ...]:
+  """Returns cached ``PT_LOAD`` segments for ``elf_path``.
+
+  Args:
+    elf_path: Path to the local ELF binary.
+
+  Returns:
+    Tuple of ``(p_offset, p_vaddr, p_filesz, p_flags)`` entries, or empty tuple
+    if the file cannot be read or is not a valid ELF binary.
+  """
+  try:
+    st = os.stat(elf_path)
+  except OSError:
+    return ()
+  return _read_elf_load_segments_cached(elf_path, st.st_ino, st.st_mtime_ns,
+                                        st.st_size)
+
+
+def _elf_file_offset_to_vaddr(elf_path: str, file_offset: int) -> int | None:
+  """Translates an ELF file offset to a virtual address via ``PT_LOAD``.
+
+  Prefers executable (``PF_X``) segments when multiple ``PT_LOAD`` segments
+  cover ``file_offset``.
+
+  Args:
+    elf_path: Path to the local ELF binary.
+    file_offset: Byte offset within the ELF file.
+
+  Returns:
+    Virtual address corresponding to ``file_offset``, or ``None`` if no
+    ``PT_LOAD`` segment covers ``file_offset`` or the ELF cannot be parsed.
+  """
+  fallback_vaddr = None
+  for p_offset, p_vaddr, p_filesz, p_flags in _get_elf_load_segments(elf_path):
+    if p_offset <= file_offset < p_offset + p_filesz:
+      vaddr = p_vaddr + (file_offset - p_offset)
+      if p_flags & _ELF_PF_X:
+        return vaddr
+      if fallback_vaddr is None:
+        fallback_vaddr = vaddr
+  return fallback_vaddr
+
+
+def _is_valid_elf_vaddr(elf_path: str, vaddr: int) -> bool:
+  """Returns whether ``vaddr`` falls within a ``PT_LOAD`` segment.
+
+  Args:
+    elf_path: Path to the local ELF binary.
+    vaddr: Virtual address to validate.
+
+  Returns:
+    True if any ``PT_LOAD`` segment covers ``vaddr``, otherwise False.
+  """
+  return any(p_vaddr <= vaddr < p_vaddr + p_filesz
+             for _, p_vaddr, p_filesz, _ in _get_elf_load_segments(elf_path))
+
+
+def _resolve_local_apk_path(device_apk_path: str) -> str | None:
+  """Resolves a device ``/data/app/.../*.apk`` path to a local APK file.
+
+  Never resolves system/APEX/vendor/product APKs and never falls back to
+  ``APP_PATH`` for non-``base.apk`` files (such as ``split_*.apk``).
+
+  Args:
+    device_apk_path: Validated absolute device path ending in ``.apk``.
+
+  Returns:
+    Local APK path if resolved, otherwise ``None``.
+  """
+  if (not device_apk_path.startswith('/data/app/') or
+      not device_apk_path.endswith('.apk')):
+    return None
+
+  pkg_name = environment.get_value('PKG_NAME')
+  if pkg_name:
+    path_segments = device_apk_path.split('/')[3:-1]
+    pkg_prefix = '%s-' % pkg_name
+    if not any(part == pkg_name or part.startswith(pkg_prefix)
+               for part in path_segments):
+      return None
+
+  apk_basename = os.path.basename(device_apk_path)
+  if apk_basename == 'base.apk':
+    app_path = environment.get_value('APP_PATH')
+    if app_path and app_path.endswith('.apk') and os.path.isfile(app_path):
+      return app_path
+    return None
+
+  build_directory = environment.get_value('BUILD_DIR')
+  if not build_directory:
+    return None
+  local_apk_path = utils.find_binary_path(build_directory, apk_basename)
+  if local_apk_path and os.path.isfile(local_apk_path):
+    return local_apk_path
+  return None
+
+
+def _find_apk_so_for_offset(
+    apk_path: str,
+    offset: int,
+    apk_offset: int | None,
+) -> tuple[str, int, bool] | None:
+  """Maps an APK frame offset to ``(member_filename, elf_offset, is_vaddr)``.
+
+  Args:
+    apk_path: Path to the local APK archive.
+    offset: Frame offset parsed from ``(<binary>+<offset>)``.
+    apk_offset: Optional APK mmap offset from trailing ``(offset 0x...)``.
+
+  Returns:
+    ``(member_filename, elf_offset, is_vaddr)`` if a STORED ``.so`` entry
+    covers the lookup offset, otherwise ``None``. When ``is_vaddr`` is True
+    (``apk_offset == data_offset``), ``elf_offset`` is already an ELF virtual
+    address; otherwise it is an ELF file offset bounded by the entry's size.
+  """
+  lookup_offset = apk_offset if apk_offset is not None else offset
+  for data_offset, end_offset, member_filename in _get_apk_so_entries(apk_path):
+    if data_offset <= lookup_offset < end_offset:
+      if apk_offset is not None and apk_offset == data_offset:
+        if offset >= 0:
+          return member_filename, offset, True
+        return None
+      file_size = end_offset - data_offset
+      if apk_offset is not None:
+        elf_file_offset = (apk_offset - data_offset) + offset
+      else:
+        elf_file_offset = offset - data_offset
+      if 0 <= elf_file_offset < file_size:
+        return member_filename, elf_file_offset, False
+      return None
+  return None
+
+
+def resolve_binary_and_offset(
+    binary_path: str,
+    offset: str,
+    apk_offset: str | None = None,
+) -> tuple[str, str]:
+  """Resolves a binary path and frame offset for offline symbolization.
+
+  On Android, translates ``.apk`` frames to the corresponding local ``.so`` in
+  ``BUILD_DIR`` and its ELF virtual address without pulling APKs from the
+  device. Supports three APK offset conventions:
+    - ``apk_offset == data_offset``: ``offset`` is already an ELF virtual
+      address (e.g., ``debuggerd``/``libunwindstack`` ``map_elf_start_offset``
+      or VMA 0 at ``p_offset == 0``), validated against ``PT_LOAD`` ranges.
+    - ``apk_offset > data_offset``: ``offset`` is VMA-relative to an intra-ELF
+      mmap (Chrome ``base::debug::StackTrace``), mapped via
+      ``(apk_offset - data_offset) + offset`` and ``PT_LOAD``.
+    - ``apk_offset is None``: ``offset`` is APK-file-relative (ASan), mapped
+      via ``offset - data_offset`` and ``PT_LOAD``.
+
+  All other paths delegate to ``filter_binary_path``.
+
+  Args:
+    binary_path: Binary path parsed from a stack trace frame.
+    offset: Hexadecimal frame offset from ``(<binary>+<offset>)``.
+    apk_offset: Optional hexadecimal APK mmap offset from ``(offset 0x...)``.
+
+  Returns:
+    ``(local_binary_path, symbolizer_offset)`` tuple; ``local_binary_path`` is
+    ``''`` when the binary or APK offset cannot be resolved.
+  """
+  if (environment.is_android() and '!' not in binary_path and
+      binary_path.endswith('.apk')):
+    if not _is_valid_device_binary_path(binary_path):
+      return '', offset
+
+    local_apk_path = _resolve_local_apk_path(binary_path)
+    if not local_apk_path:
+      logs.warning(f'Unable to resolve local APK for {binary_path}.')
+      return '', offset
+
+    try:
+      parsed_offset = int(offset, 16)
+      parsed_apk_offset = int(apk_offset,
+                              16) if apk_offset is not None else None
+    except ValueError:
+      return '', offset
+
+    if parsed_offset < 0 or (parsed_apk_offset is not None and
+                             parsed_apk_offset < 0):
+      return '', offset
+
+    matched = _find_apk_so_for_offset(local_apk_path, parsed_offset,
+                                      parsed_apk_offset)
+    if not matched:
+      logs.warning(
+          f'Unable to map APK offset {offset} (apk_offset={apk_offset}) in '
+          f'{local_apk_path}.')
+      return '', offset
+
+    member_filename, elf_offset, is_vaddr = matched
+    member_subpath = member_filename.removeprefix('/')
+    if not _is_valid_device_binary_path('/%s' % member_subpath):
+      return '', offset
+
+    build_directory = environment.get_value('BUILD_DIR')
+    local_so_path = (
+        _find_binary_in_build_dir(
+            build_directory, member_subpath, prefer_unstripped=True)
+        if build_directory else None)
+    if not local_so_path:
+      logs.error(f'Unable to find library {binary_path}!/{member_subpath} for '
+                 'symbolization.')
+      return '', offset
+
+    if is_vaddr:
+      if not _is_valid_elf_vaddr(local_so_path, elf_offset):
+        logs.warning(f'Unable to validate ELF vaddr {hex(elf_offset)} in '
+                     f'{local_so_path}.')
+        return '', offset
+      return local_so_path, hex(elf_offset)
+
+    elf_vaddr = _elf_file_offset_to_vaddr(local_so_path, elf_offset)
+    if elf_vaddr is None:
+      logs.warning(f'Unable to map file offset {hex(elf_offset)} in '
+                   f'{local_so_path}.')
+      return '', offset
+
+    return local_so_path, hex(elf_vaddr)
+
+  return filter_binary_path(binary_path), offset
