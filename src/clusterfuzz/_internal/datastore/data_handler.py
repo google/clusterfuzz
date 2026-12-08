@@ -795,12 +795,30 @@ def _get_security_severity(crash, job_type, gestures):
   return None
 
 
-def store_testcase(crash, fuzzed_keys, minimized_keys, regression, fixed,
-                   one_time_crasher_flag, crash_revision, comment,
-                   absolute_path, fuzzer_name, fully_qualified_fuzzer_name,
-                   job_type, archived, archive_filename, http_flag, gestures,
-                   redzone, disable_ubsan, window_argument, timeout_multiplier,
-                   minimized_arguments, trusted):
+def store_testcase(crash,
+                   fuzzed_keys,
+                   minimized_keys,
+                   regression,
+                   fixed,
+                   one_time_crasher_flag,
+                   crash_revision,
+                   comment,
+                   absolute_path,
+                   fuzzer_name,
+                   fully_qualified_fuzzer_name,
+                   job_type,
+                   archived,
+                   archive_filename,
+                   http_flag,
+                   gestures,
+                   redzone,
+                   disable_ubsan,
+                   window_argument,
+                   timeout_multiplier,
+                   minimized_arguments,
+                   trusted,
+                   platform=None,
+                   platform_id=None):
   """Create a testcase and store it in the datastore using remote api."""
   # Initialize variable to prevent invalid values.
   if archived:
@@ -848,7 +866,8 @@ def store_testcase(crash, fuzzed_keys, minimized_keys, regression, fixed,
   testcase.trusted = trusted
 
   # Set metadata fields (e.g. build url, build key, platform string, etc).
-  set_initial_testcase_metadata(testcase)
+  set_initial_testcase_metadata(
+      testcase, platform=platform, platform_id=platform_id)
 
   # Set crash metadata.
   # TODO(https://github.com/google/clusterfuzz/pull/3333#discussion_r1369199761)
@@ -989,11 +1008,21 @@ def set_build_metadata_to_testcase(testcase: data_types.Testcase,
     testcase.put()
 
 
-def set_initial_testcase_metadata(testcase: data_types.Testcase) -> None:
+def set_initial_testcase_metadata(testcase: data_types.Testcase,
+                                  platform: str | None = None,
+                                  platform_id: str | None = None) -> None:
   """Set various testcase metadata fields during testcase initialization."""
   set_build_metadata_to_testcase(testcase)
-  testcase.platform = environment.platform().lower()
-  testcase.platform_id = environment.get_platform_id()
+  platform = platform.strip() if platform else None
+  platform_id = platform_id.strip() if platform_id else None
+  if platform_id and not platform:
+    platform = environment.base_platform(platform_id)
+  elif platform and not platform_id:
+    platform_id = platform
+
+  testcase.platform = (platform or environment.platform()).lower()
+  testcase.platform_id = (
+      platform_id.lower() if platform_id else environment.get_platform_id())
 
 
 def update_testcase_comment(testcase, task_state, message=None):

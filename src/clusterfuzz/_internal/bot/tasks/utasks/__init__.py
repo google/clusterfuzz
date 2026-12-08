@@ -390,6 +390,7 @@ def uworker_main_no_io(utask_module, serialized_uworker_input):
       recorder.utask_main_failure = uworker_output.error_type
     uworker_output.bot_name = environment.get_value('BOT_NAME', '')
     uworker_output.platform_id = environment.get_platform_id()
+    uworker_output.platform = environment.platform().lower()
 
     return uworker_io.serialize_uworker_output(uworker_output)
 
@@ -502,6 +503,7 @@ def uworker_main(input_download_url) -> None:
     # NOTE: Keep this in sync with `uworker_main_no_io()`.
     uworker_output.bot_name = environment.get_value('BOT_NAME', '')
     uworker_output.platform_id = environment.get_platform_id()
+    uworker_output.platform = environment.platform().lower()
 
     uworker_io.serialize_and_upload_uworker_output(uworker_output,
                                                    uworker_output_upload_url)
