@@ -153,7 +153,11 @@ def _get_stage_attempt_count(testcase: data_types.Testcase,
   if (stored_stage or 'minimize') != task_name:
     return 0
   value = testcase.get_metadata(RETRY_ATTEMPT_COUNT_KEY)
+  if value is None:
+    return 0
   if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+    logs.warning(f'Invalid {RETRY_ATTEMPT_COUNT_KEY} metadata {value!r} for '
+                 f'testcase {_get_testcase_id(testcase)}; treating as 0.')
     return 0
   return value
 
@@ -195,7 +199,12 @@ def _is_past_stuck_deadline(testcase: data_types.Testcase,
   """Returns whether the testcase is old enough to be considered stuck."""
   reference_time = dates.normalize_utc_naive(testcase.timestamp or
                                              testcase.get_created_time())
-  return reference_time is not None and reference_time < config.stuck_deadline
+  if reference_time is None:
+    logs.warning(
+        f'Testcase {_get_testcase_id(testcase)} has no valid timestamp or '
+        'created time; treating as past stuck deadline.')
+    return True
+  return reference_time < config.stuck_deadline
 
 
 def _has_associated_bug(testcase: data_types.Testcase) -> bool:
@@ -218,7 +227,12 @@ def _should_expire_stuck_testcase(testcase: data_types.Testcase, task_name: str,
   if _get_stage_attempt_count(testcase, task_name) < config.max_retry_attempts:
     return False
   created_at = dates.normalize_utc_naive(testcase.get_created_time())
-  return created_at is not None and created_at < config.expiry_deadline
+  if created_at is None:
+    logs.warning(
+        f'Testcase {_get_testcase_id(testcase)} has no valid created time; '
+        'treating as past expiry deadline.')
+    return True
+  return created_at < config.expiry_deadline
 
 
 def _is_open_reproducible_processed(testcase: data_types.Testcase) -> bool:
@@ -302,14 +316,20 @@ def restart_analysis_for_testcases(
                    f'{testcase_id}: {exc}')
         continue
 
+      restarted_count += 1
       target.set_metadata(RETRY_STAGE_KEY, task_name, update_testcase=False)
       target.set_metadata(
           RETRY_ATTEMPT_COUNT_KEY, attempt_count + 1, update_testcase=False)
       target.set_metadata(
           RETRY_LAST_ATTEMPT_TIME_KEY, utils.utcnow(), update_testcase=False)
-      target.put()
-
-    restarted_count += 1
+      try:
+        target.put()
+      except Exception as exc:  # pylint: disable=broad-except
+        logs.error(f'Failed to persist retry metadata for stuck testcase '
+                   f'{testcase_id}: {exc}')
+        continue
+    else:
+      restarted_count += 1
   return restarted_count
 
 
@@ -363,7 +383,11 @@ def expire_stuck_testcases(testcases_to_expire: list[data_types.Testcase],
       if len(target.comments) > data_types.TESTCASE_COMMENTS_LENGTH_LIMIT:
         target.comments = target.comments[
             -data_types.TESTCASE_COMMENTS_LENGTH_LIMIT:]
-      target.put()
+      try:
+        target.put()
+      except Exception as exc:  # pylint: disable=broad-except
+        logs.error(f'Failed to close stuck testcase {testcase_id}: {exc}')
+        continue
       events.emit(
           events.TestcaseRejectionEvent(
               testcase=target,

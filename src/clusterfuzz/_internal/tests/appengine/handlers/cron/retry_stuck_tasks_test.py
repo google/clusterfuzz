@@ -318,10 +318,16 @@ class RetryStuckTasksTest(unittest.TestCase):
         tc_ready.key.get().get_metadata(
             retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY), 2)
 
-  def test_malformed_attempt_count_treated_as_zero(self):
-    """Treats boolean, string, and negative attempt metadata as zero."""
+  def test_malformed_attempt_count_logs_warning_and_treated_as_zero(self):
+    """Logs a warning for malformed attempt metadata and returns zero."""
+    tc_none = self._create_testcase(age_hours=48)
+    self.assertEqual(
+        retry_stuck_tasks._get_stage_attempt_count(tc_none, 'minimize'), 0)  # pylint: disable=protected-access
+    self.mock.logs.warning.assert_not_called()
+
     for bad_value in (True, '3', -2):
       with self.subTest(bad_value=bad_value):
+        self.mock.logs.warning.reset_mock()
         tc = self._create_testcase(
             age_hours=48,
             metadata={
@@ -330,6 +336,7 @@ class RetryStuckTasksTest(unittest.TestCase):
             })
         self.assertEqual(
             retry_stuck_tasks._get_stage_attempt_count(tc, 'minimize'), 0)  # pylint: disable=protected-access
+        self.mock.logs.warning.assert_called_once()
 
   def test_restart_skips_metadata_update_on_enqueue_error(self):
     """Enqueue error skips metadata update and proceeds to next testcase."""
@@ -573,3 +580,106 @@ class RetryStuckTasksTest(unittest.TestCase):
     self.assertEqual(expired, 0)
     self.assertTrue(stale_tc.key.get().open)
     self.mock.emit.assert_not_called()
+
+  def test_missing_timestamps_treated_as_past_deadlines_with_warning(self):
+    """Logs and retries/expires testcases missing timestamp and created."""
+    tc_retry = self._create_testcase(age_hours=48)
+    tc_retry.timestamp = None
+    tc_retry.created = None
+    tc_retry.put()
+
+    tc_expire = self._create_testcase(
+        age_hours=48,
+        metadata={
+            retry_stuck_tasks.RETRY_STAGE_KEY:
+                'minimize',
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+                3,
+            retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+                self.now - datetime.timedelta(hours=24),
+        })
+    tc_expire.timestamp = None
+    tc_expire.created = None
+    tc_expire.put()
+
+    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+
+    self.mock.add_task.assert_called_once_with(
+        'minimize', tc_retry.key.id(), 'mac_asan_job', queue='jobs-mac')
+    self.assertEqual(
+        tc_retry.key.get().get_metadata(
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY), 1)
+    expired = tc_expire.key.get()
+    self.assertFalse(expired.open)
+    self.assertEqual(expired.fixed, 'NA')
+    warning_messages = [
+        call.args[0] for call in self.mock.logs.warning.call_args_list
+    ]
+    self.assertTrue(
+        any('no valid timestamp or created time' in msg
+            for msg in warning_messages))
+    self.assertTrue(
+        any('no valid created time' in msg for msg in warning_messages))
+
+  def test_restart_logs_and_continues_on_put_error(self):
+    """Logs Datastore put error on restart, keeps cap, and continues loop."""
+    tc1 = self._create_testcase(age_hours=48)
+    tc2 = self._create_testcase(age_hours=48)
+    tc3 = self._create_testcase(age_hours=48)
+    original_put = data_types.Testcase.put
+
+    def flaky_put(entity, *args, **kwargs):
+      if entity.key.id() == tc1.key.id():
+        raise RuntimeError('datastore contention')
+      return original_put(entity, *args, **kwargs)
+
+    config = retry_stuck_tasks.get_script_config(
+        retry_stuck_tasks.parse_script_args(
+            ['--non-dry-run', '--restarts-per-run-limit=2']))
+    with mock.patch.object(
+        data_types.Testcase, 'put', autospec=True, side_effect=flaky_put):
+      restarted = retry_stuck_tasks.restart_analysis_for_testcases(
+          [tc1, tc2, tc3], config)
+
+    self.assertEqual(restarted, 2)
+    self.assertEqual(self.mock.add_task.call_count, 2)
+    self.mock.logs.error.assert_called_once()
+    self.assertIsNone(tc1.key.get().get_metadata(
+        retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY))
+    self.assertEqual(
+        tc2.key.get().get_metadata(retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY),
+        1)
+    self.assertIsNone(tc3.key.get().get_metadata(
+        retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY))
+
+  def test_expire_logs_and_continues_on_put_error(self):
+    """Logs Datastore put error on expiry, skips event, and continues loop."""
+    exhausted_meta = {
+        retry_stuck_tasks.RETRY_STAGE_KEY:
+            'minimize',
+        retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+            3,
+        retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+            self.now - datetime.timedelta(hours=24),
+    }
+    tc1 = self._create_testcase(age_hours=8 * 24, metadata=exhausted_meta)
+    tc2 = self._create_testcase(age_hours=8 * 24, metadata=exhausted_meta)
+    original_put = data_types.Testcase.put
+
+    def flaky_put(entity, *args, **kwargs):
+      if entity.key.id() == tc1.key.id():
+        raise RuntimeError('datastore contention')
+      return original_put(entity, *args, **kwargs)
+
+    config = retry_stuck_tasks.get_script_config(
+        retry_stuck_tasks.parse_script_args(['--non-dry-run']))
+    with mock.patch.object(
+        data_types.Testcase, 'put', autospec=True, side_effect=flaky_put):
+      expired = retry_stuck_tasks.expire_stuck_testcases([tc1, tc2], config)
+
+    self.assertEqual(expired, 1)
+    self.mock.logs.error.assert_called_once()
+    self.assertTrue(tc1.key.get().open)
+    self.assertFalse(tc2.key.get().open)
+    self.mock.emit.assert_called_once()
+    self.assertEqual(self.mock.emit.call_args[0][0].testcase_id, tc2.key.id())
