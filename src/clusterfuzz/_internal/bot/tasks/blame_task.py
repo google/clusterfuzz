@@ -126,7 +126,7 @@ def _filter_stacktrace(stacktrace):
   return '\n'.join(reversed(filtered_stacktrace_lines))
 
 
-def _prepare_component_revisions_dict(revision, job_type, platform_id=None):
+def _prepare_component_revisions_dict(revision, job_type, platform_id):
   """Get a component revisions dict and git sha for a revision and job type.
 
   Revision is expected to be a commit position."""
@@ -148,7 +148,7 @@ def _normalize_platform_for_predator(platform):
     return platform
 
   platform = environment.base_platform(platform).lower()
-  if environment.is_android(platform.upper()):
+  if platform.startswith('android'):
     return 'android'
   if platform.startswith('linux'):
     return 'linux'

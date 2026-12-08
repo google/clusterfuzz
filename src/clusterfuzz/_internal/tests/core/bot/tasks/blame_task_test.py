@@ -514,6 +514,44 @@ class PreparePredatorRequestBodyTest(ComponentRevisionPatchingTest):
     self.assertEqual('missing platform_id',
                      predator_result['result']['error_message'])
 
+  def test_missing_job_normalizes_variant_testcase_platform(self):
+    """Test fallback to testcase.platform still normalizes variant names."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 398287
+    testcase.regression = '398287:399171'
+    testcase.platform = 'android_emulator'
+    testcase.platform_id = 'android_emulator'
+    testcase.put()
+
+    actual_message = blame_task._prepare_predator_message(testcase)
+
+    self.assertIsNotNone(actual_message)
+    self.assertEqual('android', json.loads(actual_message.data)['platform'])
+
+
+class NormalizePlatformForPredatorTest(unittest.TestCase):
+  """Tests for _normalize_platform_for_predator."""
+
+  def test_variants_subqueues_passthrough_and_empty(self):
+    """Test platform normalization across variants, subqueues, and edge cases."""
+    cases = [
+        ('ANDROID:GPU', 'android'),
+        ('ANDROID_EMULATOR', 'android'),
+        ('LINUX:WITH_GPU', 'linux'),
+        ('LINUX_WITH_GPU', 'linux'),
+        ('WINDOWS_GPU', 'windows'),
+        ('MAC_ARM64', 'mac'),
+        ('CHROMEOS', 'chromeos'),
+        ('FUCHSIA', 'fuchsia'),
+        (':subqueue', ''),
+        ('', ''),
+        (None, None),
+    ]
+    for raw_platform, expected in cases:
+      with self.subTest(raw_platform=raw_platform):
+        self.assertEqual(
+            expected, blame_task._normalize_platform_for_predator(raw_platform))
+
 
 class FilterStacktraceTest(unittest.TestCase):
   """Tests for the _filter_stacktrace helper function."""
