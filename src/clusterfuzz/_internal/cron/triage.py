@@ -467,7 +467,13 @@ def _get_issue_tracker(testcase: data_types.Testcase):
   """Returns the configured issue tracker for a testcase, or None."""
   try:
     return issue_tracker_utils.get_issue_tracker_for_testcase(testcase)
-  except ValueError:
+  except ValueError as e:
+    # Only treat unconfigured/invalid tracker config as trackerless; let
+    # transient lookup errors fail loudly instead of falling into the
+    # Pub/Sub-only no-tracker branch in _triage_testcase.
+    logs.warning(
+        f'Invalid issue tracker for testcase {logs.get_testcase_id(testcase)}:'
+        f' {e}')
     return None
 
 
@@ -796,9 +802,12 @@ def main():
       if blocked_step and _is_stuck_untriaged_testcase(testcase):
         security = bool(testcase.security_flag)
         stuck_counts[(security, blocked_step)] += 1
-        logs.warning(f'Testcase {testcase_id} is stuck unfiled past '
-                     f'{STUCK_TESTCASE_DEADLINE_DAYS}d (step={blocked_step}, '
-                     f'security={security}, job={testcase.job_type}).')
+        logs.warning(
+            f'Testcase {testcase_id} is stuck unfiled past '
+            f'{STUCK_TESTCASE_DEADLINE_DAYS}d.',
+            step=blocked_step,
+            security=security,
+            job=testcase.job_type)
 
   _emit_untriaged_testcase_count_metric()
   for (security, step), count in stuck_counts.items():
