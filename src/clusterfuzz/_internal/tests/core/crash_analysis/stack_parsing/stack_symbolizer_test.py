@@ -998,3 +998,121 @@ class DarwinMixedArchSymbolizerReuseTest(unittest.TestCase):
         '0x100001000', '/build/universal.dylib', '0x1000')
     sym_arm64e.symbolize.assert_called_once_with(
         '0x100002000', '/build/universal.dylib', '0x2000')
+
+
+class StackTraceLineParsingAndFilterGuardTest(unittest.TestCase):
+  """Tests STACK_TRACE_LINE_REGEX edge cases and empty filtered binary guard."""
+
+  def test_line_parser_handles_plus_in_binary_and_uppercase_hex(self):
+    """Parses library paths containing '+' and uppercase hex offsets while
+    returning the 5-tuple (frameno_str, addr, binary, offset, arch)."""
+    loop = stack_symbolizer.SymbolizationLoop()
+    line = '    #3 0x7F6E35CF2E45  (/system/lib64/libc++_chrome.so+0x1A2B)'
+
+    with mock.patch(
+        'clusterfuzz._internal.system.environment.get_host_cpu_arch',
+        return_value='x86_64'):
+      parsed = loop._line_parser(line)  # pylint: disable=protected-access
+
+    self.assertEqual(('3', '0x7F6E35CF2E45', '/system/lib64/libc++_chrome.so',
+                      '0x1A2B', 'x86_64'), parsed)
+
+  def test_line_parser_handles_windows_parentheses_in_path(self):
+    """Parses Windows binary paths containing parentheses like (x86)."""
+    loop = stack_symbolizer.SymbolizationLoop()
+    line = (r'    #0 0x7ff60660c969  '
+            r'(C:\Program Files (x86)\chrome.dll+0x1234)')
+
+    with mock.patch(
+        'clusterfuzz._internal.system.environment.get_host_cpu_arch',
+        return_value='x86_64'):
+      parsed = loop._line_parser(line)  # pylint: disable=protected-access
+
+    self.assertEqual(('0', '0x7ff60660c969',
+                      r'C:\Program Files (x86)\chrome.dll', '0x1234', 'x86_64'),
+                     parsed)
+
+  def test_line_parser_handles_apk_member_path_with_plus_and_build_id(self):
+    """Parses Android APK member paths containing '!' and '+' with uppercase
+    hex offsets and trailing BuildId metadata."""
+    loop = stack_symbolizer.SymbolizationLoop()
+    line = ('    #0 0x6ef8caf5f115  (/data/app/~~abc==/org.chromium.chrome-1/'
+            'base.apk!/lib/x86_64/libc++_chrome.so+0xDEAD) (BuildId: 1234abcd)')
+
+    with mock.patch(
+        'clusterfuzz._internal.system.environment.get_host_cpu_arch',
+        return_value='x86_64'):
+      parsed = loop._line_parser(line)  # pylint: disable=protected-access
+
+    self.assertEqual(
+        ('0', '0x6ef8caf5f115',
+         '/data/app/~~abc==/org.chromium.chrome-1/base.apk!/lib/x86_64/'
+         'libc++_chrome.so', '0xDEAD', 'x86_64'), parsed)
+
+  def test_process_stacktrace_preserves_line_when_filter_returns_empty(self):
+    """When binary_path_filter returns '', process_stacktrace preserves the
+    original frame line, advances frame_no, and does not call symbolize_address."""
+    stacktrace = (
+        '    #0 0x6ef8caf5f115  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x100)\n'
+        '    #1 0x6ef8caf5f200  (/data/app/x/base.apk!/lib/x86_64/libchrome.so+0x200)\n'
+    )
+
+    def fake_filter(binary):
+      if binary.endswith('libmissing.so'):
+        return ''
+      return '/build/lib.unstripped/libchrome.so'
+
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=fake_filter)
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        return_value=['0x6ef8caf5f200 in Foo foo.cc:42']) as mock_symbolize:
+      actual = loop.process_stacktrace(stacktrace)
+
+    expected = (
+        '    #0 0x6ef8caf5f115  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x100)\n'
+        '    #1 0x6ef8caf5f200 in Foo foo.cc:42\n')
+    self.assertEqual(expected, actual)
+    mock_symbolize.assert_called_once_with(
+        '0x6ef8caf5f200', '/build/lib.unstripped/libchrome.so', '0x200',
+        mock.ANY)
+
+  def test_process_stacktrace_renumbers_skipped_frame_after_inline_frames(self):
+    """When a frame inline-expands into multiple frames before a skipped frame,
+    the skipped frame and subsequent symbolized frame stay strictly increasing."""
+    stacktrace = (
+        '    #0 0x6ef8caf5f100  (/data/app/x/base.apk!/lib/x86_64/libchrome.so+0x100)\n'
+        '    #1 0x6ef8caf5f200  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x200)\n'
+        '    #2 0x6ef8caf5f300  (/data/app/x/base.apk!/lib/x86_64/libchrome.so+0x300)\n'
+    )
+
+    def fake_filter(binary):
+      if binary.endswith('libmissing.so'):
+        return ''
+      return '/build/lib.unstripped/libchrome.so'
+
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=fake_filter)
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        side_effect=[
+            [
+                '0x6ef8caf5f100 in InlinedFunc inline.h:10',
+                '0x6ef8caf5f100 in CallerFunc caller.cc:20',
+            ],
+            ['0x6ef8caf5f300 in OuterFunc outer.cc:30'],
+        ]) as mock_symbolize:
+      actual = loop.process_stacktrace(stacktrace)
+
+    expected = (
+        '    #0 0x6ef8caf5f100 in InlinedFunc inline.h:10\n'
+        '    #1 0x6ef8caf5f100 in CallerFunc caller.cc:20\n'
+        '    #2 0x6ef8caf5f200  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x200)\n'
+        '    #3 0x6ef8caf5f300 in OuterFunc outer.cc:30\n')
+    self.assertEqual(expected, actual)
+    self.assertEqual([
+        mock.call('0x6ef8caf5f100', '/build/lib.unstripped/libchrome.so',
+                  '0x100', mock.ANY),
+        mock.call('0x6ef8caf5f300', '/build/lib.unstripped/libchrome.so',
+                  '0x300', mock.ANY),
+    ], mock_symbolize.call_args_list)

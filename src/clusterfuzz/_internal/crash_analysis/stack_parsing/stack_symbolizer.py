@@ -62,7 +62,7 @@ symbolizers = {}
 
 # 0 0x7f6e35cf2e45  (/blah/foo.so+0x11fe45)
 STACK_TRACE_LINE_REGEX = re.compile(
-    r'^( *#([0-9]+) *)(0x[0-9a-f]+) *\(([^+]*)\+(0x[0-9a-f]+)\)')
+    r'^( *#([0-9]+) *)(0x[0-9a-fA-F]+) *\((.+?)\+(0x[0-9a-fA-F]+)\)')
 # [    0.058680] #0 [<0x000000000062a66a>] print_address_description+0x6a/0x5c0
 STACK_TRACE_LINE_REGEX_LKL = re.compile(
     r'^\[ *\d+\.\d+\]( *#([0-9]+) *)\[\<([x0-9a-fA-F]+)\>\] *'
@@ -742,6 +742,11 @@ class SymbolizationLoop:
       original_binary = binary
       if self.binary_path_filter:
         binary = self.binary_path_filter(binary)
+      if not binary:
+        symbolized_crash_stacktrace += '%s\n' % re.sub(
+            r'#\d+', '#%d' % self.frame_no, self.current_line, count=1)
+        self.frame_no += 1
+        continue
       symbolized_line = self.symbolize_address(addr, binary, offset, arch)
       if not symbolized_line:
         if original_binary != binary:
