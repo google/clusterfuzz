@@ -68,8 +68,121 @@ def _get_extracted_testcase_path(testcases_directory, member_name):
   return file_path
 
 
-def execute_task(metadata_id, job_type):
-  """Unpack a bundled testcase archive and create analyze jobs for each item."""
+def _unpack_bundle(
+    metadata_id: str | int,
+    job_type: str,
+    metadata: data_types.BundledArchiveMetadata,
+    upload_metadata: data_types.TestcaseUploadMetadata,
+    job: data_types.Job,
+    extract_directory: str,
+) -> None:
+  """Downloads, extracts, and creates testcases for a bundled archive.
+
+  Re-queues the unpack task if downloading fails or opening/unpacking the
+  archive raises an error. Partial extraction failures log a warning and
+  continue with whichever members extracted. Deletes `upload_metadata` once
+  all extracted members have been processed.
+
+  Args:
+    metadata_id: ID of the `BundledArchiveMetadata` entity, used for logging
+      and re-queueing retries.
+    job_type: Job name associated with the unpack task, used when re-queueing.
+    metadata: Bundle metadata describing the archive blob and testcase fields.
+    upload_metadata: Upload metadata for the archive, deleted on completion.
+    job: Target `Job` entity for the created testcases.
+    extract_directory: Per-task temporary directory where the archive is
+      downloaded and extracted.
+  """
+  # Retrieve multi-testcase archive.
+  archive_path = os.path.join(extract_directory, metadata.archive_filename)
+  if not blobs.read_blob_to_disk(metadata.blobstore_key, archive_path):
+    logs.error(f'Could not retrieve archive for bundle {metadata_id}.')
+    tasks.add_task('unpack', metadata_id, job_type)
+    return
+
+  try:
+    with archive.open(archive_path) as reader:
+      if not reader.extract_all(extract_directory):
+        logs.warning(
+            f'Some members of the archive for bundle {metadata_id} could not '
+            'be extracted. Only the extracted ones will be unpacked.')
+      members = reader.list_members()
+  except:
+    logs.error(f'Could not unpack archive for bundle {metadata_id}.')
+    tasks.add_task('unpack', metadata_id, job_type)
+    return
+
+  # Get additional testcase metadata (if any).
+  additional_metadata = None
+  if upload_metadata.additional_metadata_string:
+    additional_metadata = json.loads(upload_metadata.additional_metadata_string)
+
+  archive_state = data_types.ArchiveStatus.NONE
+  bundled = True
+
+  for f in members:
+    if f.is_dir:
+      continue
+
+    absolute_file_path = _get_extracted_testcase_path(extract_directory, f.name)
+    if not absolute_file_path:
+      continue
+
+    filename = os.path.basename(f.name)
+
+    try:
+      with open(absolute_file_path, 'rb') as file_handle:
+        blob_key = blobs.write_blob(file_handle)
+    except:
+      blob_key = None
+
+    if not blob_key:
+      logs.error(
+          'Could not write testcase %s to blobstore.' % absolute_file_path)
+      continue
+
+    data_handler.create_user_uploaded_testcase(
+        blob_key,
+        metadata.blobstore_key,
+        archive_state,
+        metadata.archive_filename,
+        filename,
+        metadata.timeout,
+        job,
+        metadata.job_queue,
+        metadata.http_flag,
+        metadata.gestures,
+        metadata.additional_arguments,
+        metadata.bug_information,
+        metadata.crash_revision,
+        metadata.uploader_email,
+        metadata.platform_id,
+        metadata.app_launch_command,
+        metadata.fuzzer_name,
+        metadata.overridden_fuzzer_name,
+        metadata.fuzzer_binary_name,
+        bundled,
+        upload_metadata.retries,
+        upload_metadata.bug_summary_update_flag,
+        upload_metadata.quiet_flag,
+        additional_metadata,
+        trusted=bool(metadata.trusted))
+
+  # The upload metadata for the archive is not needed anymore since we created
+  # one for each testcase.
+  upload_metadata.key.delete()
+
+
+def execute_task(metadata_id: str | int, job_type: str) -> None:
+  """Unpacks a bundled testcase archive and queues analyze tasks for each item.
+
+  Downloads and extracts the archive inside a per-task temporary directory under
+  `FUZZ_INPUTS_DISK` and always clears testcase directories before returning.
+
+  Args:
+    metadata_id: ID of the `BundledArchiveMetadata` entity to unpack.
+    job_type: Job name associated with the unpack task.
+  """
   metadata = ndb.Key(data_types.BundledArchiveMetadata, int(metadata_id)).get()
   if not metadata:
     logs.error('Invalid bundle metadata id %s.' % metadata_id)
@@ -100,85 +213,7 @@ def execute_task(metadata_id, job_type):
   try:
     with tempfile.TemporaryDirectory(
         dir=testcases_directory) as extract_directory:
-      # Retrieve multi-testcase archive.
-      archive_path = os.path.join(extract_directory, metadata.archive_filename)
-      if not blobs.read_blob_to_disk(metadata.blobstore_key, archive_path):
-        logs.error(f'Could not retrieve archive for bundle {metadata_id}.')
-        tasks.add_task('unpack', metadata_id, job_type)
-        return
-
-      try:
-        with archive.open(archive_path) as reader:
-          if not reader.extract_all(extract_directory):
-            logs.warning(
-                f'Some members of the archive for bundle {metadata_id} could '
-                'not be extracted. Only the extracted ones will be unpacked.')
-          members = reader.list_members()
-      except:
-        logs.error(f'Could not unpack archive for bundle {metadata_id}.')
-        tasks.add_task('unpack', metadata_id, job_type)
-        return
-
-      # Get additional testcase metadata (if any).
-      additional_metadata = None
-      if upload_metadata.additional_metadata_string:
-        additional_metadata = json.loads(
-            upload_metadata.additional_metadata_string)
-
-      archive_state = data_types.ArchiveStatus.NONE
-      bundled = True
-
-      for f in members:
-        if f.is_dir:
-          continue
-
-        absolute_file_path = _get_extracted_testcase_path(
-            extract_directory, f.name)
-        if not absolute_file_path:
-          continue
-
-        filename = os.path.basename(f.name)
-
-        try:
-          with open(absolute_file_path, 'rb') as file_handle:
-            blob_key = blobs.write_blob(file_handle)
-        except:
-          blob_key = None
-
-        if not blob_key:
-          logs.error(
-              'Could not write testcase %s to blobstore.' % absolute_file_path)
-          continue
-
-        data_handler.create_user_uploaded_testcase(
-            blob_key,
-            metadata.blobstore_key,
-            archive_state,
-            metadata.archive_filename,
-            filename,
-            metadata.timeout,
-            job,
-            metadata.job_queue,
-            metadata.http_flag,
-            metadata.gestures,
-            metadata.additional_arguments,
-            metadata.bug_information,
-            metadata.crash_revision,
-            metadata.uploader_email,
-            metadata.platform_id,
-            metadata.app_launch_command,
-            metadata.fuzzer_name,
-            metadata.overridden_fuzzer_name,
-            metadata.fuzzer_binary_name,
-            bundled,
-            upload_metadata.retries,
-            upload_metadata.bug_summary_update_flag,
-            upload_metadata.quiet_flag,
-            additional_metadata,
-            trusted=bool(metadata.trusted))
-
-      # The upload metadata for the archive is not needed anymore since we
-      # created one for each testcase.
-      upload_metadata.key.delete()
+      _unpack_bundle(metadata_id, job_type, metadata, upload_metadata, job,
+                     extract_directory)
   finally:
     shell.clear_testcase_directories()
