@@ -19,6 +19,7 @@ import unittest
 from unittest import mock
 
 from clusterfuzz._internal.bot.tasks import blame_task
+from clusterfuzz._internal.build_management import overrides
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.system import environment
@@ -490,6 +491,28 @@ class PreparePredatorRequestBodyTest(ComponentRevisionPatchingTest):
     job.put()
     gpu_message = blame_task._prepare_predator_message(testcase)
     self.assertEqual('linux', json.loads(gpu_message.data)['platform'])
+
+  def test_build_override_error_sets_predator_error_and_returns_none(self):
+    """Test BuildOverrideError records error, clears pending, and returns None."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 398287
+    testcase.regression = '398287:399171'
+    testcase.platform_id = 'android:missing'
+    testcase.set_metadata('blame_pending', True, update_testcase=False)
+    testcase.put()
+
+    self.mock.get_component_revisions_dict.side_effect = (
+        overrides.BuildOverrideError('missing platform_id'))
+
+    actual_message = blame_task._prepare_predator_message(testcase)
+
+    self.assertIsNone(actual_message)
+    testcase = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertIsNone(testcase.get_metadata('blame_pending'))
+    predator_result = testcase.get_metadata('predator_result')
+    self.assertFalse(predator_result['result']['found'])
+    self.assertEqual('missing platform_id',
+                     predator_result['result']['error_message'])
 
 
 class FilterStacktraceTest(unittest.TestCase):

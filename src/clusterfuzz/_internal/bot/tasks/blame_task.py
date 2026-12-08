@@ -17,6 +17,7 @@ import json
 import re
 
 from clusterfuzz._internal.build_management import build_manager
+from clusterfuzz._internal.build_management import overrides
 from clusterfuzz._internal.build_management import revisions
 from clusterfuzz._internal.config import db_config
 from clusterfuzz._internal.datastore import data_handler
@@ -185,48 +186,58 @@ def _prepare_predator_message(testcase):
     _set_predator_result_with_error(testcase, error_message)
     return None
 
-  crash_revisions_dict, crash_revision_hash = _prepare_component_revisions_dict(
-      testcase.crash_revision,
-      testcase.job_type,
-      platform_id=testcase.platform_id)
-  # Do a None check since we can return {} for revision = 0.
-  if crash_revisions_dict is None:
-    _set_predator_result_with_error(
-        testcase, 'Failed to fetch component revisions for revision %s.' %
-        testcase.crash_revision)
-    return None
-
-  dependency_rolls = []
-  start_revision_hash = end_revision_hash = None
-  if ':' in testcase.regression:
-    regression_parts = testcase.regression.split(':', 1)
-    start_revision = int(regression_parts[0])
-    end_revision = int(regression_parts[1])
-
-    start_revisions_dict, start_revision_hash = (
+  try:
+    crash_revisions_dict, crash_revision_hash = (
         _prepare_component_revisions_dict(
-            start_revision, testcase.job_type,
+            testcase.crash_revision,
+            testcase.job_type,
             platform_id=testcase.platform_id))
     # Do a None check since we can return {} for revision = 0.
-    if start_revisions_dict is None:
+    if crash_revisions_dict is None:
       _set_predator_result_with_error(
           testcase, 'Failed to fetch component revisions for revision %s.' %
-          start_revision)
+          testcase.crash_revision)
       return None
 
-    end_revisions_dict, end_revision_hash = (
-        _prepare_component_revisions_dict(
-            end_revision, testcase.job_type, platform_id=testcase.platform_id))
-    # Do a None check since we can return {} for revision = 0.
-    if end_revisions_dict is None:
-      _set_predator_result_with_error(
-          testcase,
-          'Failed to fetch component revisions for revision %s.' % end_revision)
-      return None
+    dependency_rolls = []
+    start_revision_hash = end_revision_hash = None
+    if ':' in testcase.regression:
+      regression_parts = testcase.regression.split(':', 1)
+      start_revision = int(regression_parts[0])
+      end_revision = int(regression_parts[1])
 
-    if start_revision != 0:
-      dependency_rolls = _compute_rolls(start_revisions_dict,
-                                        end_revisions_dict)
+      start_revisions_dict, start_revision_hash = (
+          _prepare_component_revisions_dict(
+              start_revision,
+              testcase.job_type,
+              platform_id=testcase.platform_id))
+      # Do a None check since we can return {} for revision = 0.
+      if start_revisions_dict is None:
+        _set_predator_result_with_error(
+            testcase, 'Failed to fetch component revisions for revision %s.' %
+            start_revision)
+        return None
+
+      end_revisions_dict, end_revision_hash = (
+          _prepare_component_revisions_dict(
+              end_revision, testcase.job_type,
+              platform_id=testcase.platform_id))
+      # Do a None check since we can return {} for revision = 0.
+      if end_revisions_dict is None:
+        _set_predator_result_with_error(
+            testcase, 'Failed to fetch component revisions for revision %s.' %
+            end_revision)
+        return None
+
+      if start_revision != 0:
+        dependency_rolls = _compute_rolls(start_revisions_dict,
+                                          end_revisions_dict)
+  # Jobs with config.json overrides raise BuildOverrideError when the config is
+  # missing or lacks testcase.platform_id. Recording the error and returning
+  # None ACKs instead of looping; transient GCS errors still propagate.
+  except overrides.BuildOverrideError as e:
+    _set_predator_result_with_error(testcase, str(e))
+    return None
 
   # Put the current revisions dictionary in the format predator expects.
   crash_revision_component_revisions_list = (
