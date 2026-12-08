@@ -1077,6 +1077,9 @@ class StuckUntriagedTestcaseMetricTest(unittest.TestCase):
       with self.subTest(reason=reason):
         self.assertFalse(triage._is_stuck_untriaged_testcase(testcase))
 
+    self.mock.warning.assert_called_once()
+    self.assertIn('missing-tracker', self.mock.warning.call_args.args[0])
+
   def test_triage_testcase_returns_blocking_step(self):
     """Tests _triage_testcase returns each blocking step and None otherwise."""
     throttler = triage.Throttler()
@@ -1147,10 +1150,20 @@ class StuckUntriagedTestcaseMetricTest(unittest.TestCase):
     expected[(False, triage.PENDING_CRITICAL_TASKS)] = 1
     expected[(True, triage.STALE_UNVERIFIED)] = 1
     self.assertEqual(self._get_stuck_counts(), expected)
-    self.assertEqual(self.mock.warning.call_count, 2)
-    logged = ' '.join(call.args[0] for call in self.mock.warning.call_args_list)
-    self.assertIn(str(stuck_non_sec.key.id()), logged)
-    self.assertIn(str(stuck_sec.key.id()), logged)
+    self.assertCountEqual(self.mock.warning.call_args_list, [
+        mock.call(
+            f'Testcase {stuck_non_sec.key.id()} is stuck unfiled past '
+            f'{triage.STUCK_TESTCASE_DEADLINE_DAYS}d.',
+            step=triage.PENDING_CRITICAL_TASKS,
+            security=False,
+            job=stuck_non_sec.job_type),
+        mock.call(
+            f'Testcase {stuck_sec.key.id()} is stuck unfiled past '
+            f'{triage.STUCK_TESTCASE_DEADLINE_DAYS}d.',
+            step=triage.STALE_UNVERIFIED,
+            security=True,
+            job=stuck_sec.job_type),
+    ])
 
     # Resolving stuck testcases must overwrite prior non-zero buckets to 0
     # without resetting metrics_store between runs.
