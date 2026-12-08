@@ -49,7 +49,9 @@ class LibFuzzerMinimizeTaskTest(unittest.TestCase):
     helpers.patch(self, [
         'clusterfuzz._internal.bot.tasks.utasks.minimize_task._run_libfuzzer_testcase',
         'clusterfuzz._internal.bot.tasks.utasks.minimize_task._run_libfuzzer_tool',
+        'clusterfuzz._internal.system.environment.platform',
     ])
+    self.mock.platform.return_value = 'LINUX'
 
     test_utils.setup_pubsub(utils.get_application_id())
 
@@ -133,9 +135,9 @@ class LibFuzzerMinimizeTaskTest(unittest.TestCase):
         'ASAN_OPTIONS', 'alloc_dealloc_mismatch=0:handle_sigill=1:symbolize=0')
 
     minimize_task_input = uworker_msg_pb2.MinimizeTaskInput()
-    with mock.patch.object(environment, 'platform', return_value='WINDOWS'):
-      output = minimize_task.do_libfuzzer_minimization(
-          None, minimize_task_input, testcase, '/testcase_file_path')
+    self.mock.platform.return_value = 'WINDOWS'
+    output = minimize_task.do_libfuzzer_minimization(
+        None, minimize_task_input, testcase, '/testcase_file_path')
 
     self.assertEqual(
         'handle_sigill=1:symbolize=0',
@@ -148,6 +150,53 @@ class LibFuzzerMinimizeTaskTest(unittest.TestCase):
     self.assertEqual('handle_sigill=1:symbolize=0', os.environ['ASAN_OPTIONS'])
     # Initial crash run + one run testing removal of alloc_dealloc_mismatch.
     self.assertEqual(2, self.mock._run_libfuzzer_testcase.call_count)  # pylint: disable=protected-access
+
+  def test_libfuzzer_minimization_minimizes_options_outside_windows_asan(self):
+    """Test that handle_sigill and symbolize are still minimized on non-Windows
+    and in non-ASAN_OPTIONS variables on Windows."""
+    from clusterfuzz._internal.crash_analysis.crash_result import CrashResult
+
+    data_types.Job(name='libfuzzer_asan_job').put()
+    stacktrace = (
+        '==14970==ERROR: AddressSanitizer: heap-buffer-overflow on address '
+        '0x61b00001f7d0 at pc 0x00000064801b bp 0x7ffce478dbd0 sp '
+        '0x7ffce478dbc8 READ of size 4 at 0x61b00001f7d0 thread T0\n'
+        '#0 0x64801a in frame0() src/test.cpp:1819:15\n'
+        '#1 0x647ac5 in frame1() src/test.cpp:1954:25\n'
+        '#2 0xb1dee7 in frame2() src/test.cpp:160:9\n')
+    self.mock._run_libfuzzer_testcase.return_value = CrashResult(  # pylint: disable=protected-access
+        1, 1.0, stacktrace)
+    self.mock._run_libfuzzer_tool.return_value = (None, None, None)  # pylint: disable=protected-access
+
+    for platform_name, options_env_var in (
+        ('LINUX', 'ASAN_OPTIONS'),
+        ('WINDOWS', 'UBSAN_OPTIONS'),
+    ):
+      with self.subTest(
+          platform=platform_name, options_env_var=options_env_var):
+        os.environ.pop('ASAN_OPTIONS', None)
+        os.environ.pop('UBSAN_OPTIONS', None)
+        self.mock._run_libfuzzer_testcase.reset_mock()  # pylint: disable=protected-access
+        self.mock.platform.return_value = platform_name
+        environment.set_value(options_env_var, 'handle_sigill=1:symbolize=0')
+        testcase = data_types.Testcase(
+            minimized_keys='',
+            fuzzed_keys='FUZZED_KEY',
+            job_type='libfuzzer_asan_job',
+            security_flag=True)
+        testcase.put()
+
+        output = minimize_task.do_libfuzzer_minimization(
+            None, uworker_msg_pb2.MinimizeTaskInput(), testcase,
+            '/testcase_file_path')
+
+        self.assertEqual(
+            '',
+            output.minimize_task_output.memory_tool_options[options_env_var])
+        self.assertEqual({}, testcase.get_metadata('env')[options_env_var])
+        self.assertEqual('', os.environ[options_env_var])
+        # Initial crash run + one run per removed option.
+        self.assertEqual(3, self.mock._run_libfuzzer_testcase.call_count)  # pylint: disable=protected-access
 
 
 class MinimizeTaskTestUntrusted(
@@ -526,7 +575,11 @@ class UpdateTestcaseMemoryToolOptionsTest(unittest.TestCase):
 
   def setUp(self):
     helpers.patch_environ(self)
-    helpers.patch(self, ['clusterfuzz._internal.metrics.logs.error'])
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.logs.error',
+        'clusterfuzz._internal.system.environment.platform',
+    ])
+    self.mock.platform.return_value = 'LINUX'
     self.testcase = data_types.Testcase()
     self.environ_before = dict(os.environ)
 

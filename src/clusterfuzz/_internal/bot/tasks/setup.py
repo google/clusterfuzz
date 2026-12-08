@@ -152,7 +152,10 @@ def _setup_memory_tools_environment(testcase):
     logs.error('Ignoring testcase env metadata that is not a dict.')
     env = {}
 
-  is_windows = environment.platform() == 'WINDOWS'
+  job_name = environment.get_value('JOB_NAME') or testcase.job_type
+  is_windows_asan_job = (
+      environment.platform() == 'WINDOWS' and bool(job_name) and
+      environment.get_memory_tool_name(job_name) == 'ASAN')
   options_applied = False
   asan_options_applied = False
   for options_name, options_value in env.items():
@@ -166,12 +169,13 @@ def _setup_memory_tools_environment(testcase):
                  'options are not a dict.')
       continue
 
-    if is_windows and options_name == 'ASAN_OPTIONS':
-      # Re-apply required Windows ASan options for existing testcases whose
-      # stored env metadata previously stripped them during minimization.
+    if is_windows_asan_job and options_name == 'ASAN_OPTIONS':
+      # Fill in missing required Windows ASan options for existing testcases
+      # whose stored env metadata previously stripped them during minimization,
+      # while preserving any explicit overrides (e.g. ADDITIONAL_ASAN_OPTIONS).
       options_value = {
-          **options_value,
           **environment.REQUIRED_WINDOWS_ASAN_OPTIONS,
+          **options_value,
       }
 
     if not options_value:
@@ -193,12 +197,12 @@ def _setup_memory_tools_environment(testcase):
   if not options_applied:
     environment.reset_current_memory_tool_options(
         redzone_size=testcase.redzone, disable_ubsan=testcase.disable_ubsan)
-  elif is_windows and not asan_options_applied:
-    job_name = environment.get_value('JOB_NAME') or testcase.job_type
-    if job_name and environment.get_memory_tool_name(job_name) == 'ASAN':
-      asan_options = environment.get_memory_tool_options('ASAN_OPTIONS', {})
-      asan_options.update(environment.REQUIRED_WINDOWS_ASAN_OPTIONS)
-      environment.set_memory_tool_options('ASAN_OPTIONS', asan_options)
+  elif is_windows_asan_job and not asan_options_applied:
+    asan_options = {
+        **environment.REQUIRED_WINDOWS_ASAN_OPTIONS,
+        **environment.get_memory_tool_options('ASAN_OPTIONS', {}),
+    }
+    environment.set_memory_tool_options('ASAN_OPTIONS', asan_options)
 
 
 def prepare_environment_for_testcase(testcase):
