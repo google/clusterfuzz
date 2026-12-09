@@ -17,6 +17,10 @@ class IssueTrackerError(Exception):
   """Base issue tracker error."""
 
 
+class IssueTrackerPermissionError(IssueTrackerError):
+  """Permission error."""
+
+
 class LabelStore:
   """Label storage which tracks changes. Case insensitive, but preserves
   case."""

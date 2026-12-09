@@ -1882,6 +1882,22 @@ class GoogleIssueTrackerTest(unittest.TestCase):
       with self.assertRaises(issue_tracker.IssueTrackerNotFoundError):
         self.issue_tracker._execute(request)  # pylint: disable=protected-access
 
+  def test_execute_wraps_rebuild_error_as_issue_tracker_error(self):
+    """Test _execute wraps errors raised while rebuilding the HTTP client."""
+    request = mock.MagicMock()
+    request.method = 'GET'
+    request.execute.side_effect = BrokenPipeError(32, 'Broken pipe')
+    with mock.patch.object(
+        client, 'build_http', side_effect=OSError('metadata unreachable')):
+      with self.assertRaises(issue_tracker.IssueTrackerError):
+        self.issue_tracker._execute(request)  # pylint: disable=protected-access
+
+    with mock.patch.object(
+        client, 'build_http', return_value=mock.MagicMock()), mock.patch.object(
+            client, 'build', side_effect=exceptions.RefreshError('no token')):
+      with self.assertRaises(issue_tracker.IssueTrackerError):
+        self.issue_tracker._execute(request)  # pylint: disable=protected-access
+
   def test_get_issue_or_raise_distinguishes_not_found_and_error(self):
     """Test get_issue_or_raise returns None on 404 and raises on 429."""
     http_404 = client.HttpError(httplib2.Response({'status': '404'}), b'')
