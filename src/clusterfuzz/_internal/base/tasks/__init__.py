@@ -1195,16 +1195,15 @@ def get_task_lease_timeout(command: str | None = None) -> int:
   """Returns the task lease timeout in seconds.
 
   Args:
-    command: Optional task command name. Falls back to TASK_NAME env var.
+    command: Optional task command name.
 
   Returns:
     The task lease timeout in seconds.
   """
   lease_seconds = environment.get_value('TASK_LEASE_SECONDS')
-  if lease_seconds is not None:
-    return lease_seconds
-  command = command if command is not None else environment.get_value(
-      'TASK_NAME')
+  if isinstance(lease_seconds, (int, float)):
+    return int(lease_seconds)
+
   return task_utils.get_task_duration(command)
 
 

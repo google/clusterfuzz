@@ -547,22 +547,14 @@ class GetTaskTimeoutAndDeadlineTest(unittest.TestCase):
   def setUp(self):
     helpers.patch_environ(self)
     os.environ.pop('TASK_LEASE_SECONDS', None)
-    os.environ.pop('TASK_NAME', None)
 
-  def test_get_task_lease_timeout_falls_back_to_command_duration_on_uworker(
-      self):
+  def test_get_task_lease_timeout_falls_back_to_command_duration(self):
     """Falls back to command duration when TASK_LEASE_SECONDS is unset."""
-    os.environ['TASK_NAME'] = 'regression'
-    self.assertEqual(86400, tasks.get_task_lease_timeout())
-
-    os.environ['TASK_NAME'] = 'minimize'
-    self.assertEqual(21600, tasks.get_task_lease_timeout())
-
-    os.environ.pop('TASK_NAME', None)
+    self.assertEqual(86400, tasks.get_task_lease_timeout('regression'))
+    self.assertEqual(21600, tasks.get_task_lease_timeout('minimize'))
     self.assertEqual(21600, tasks.get_task_lease_timeout())
 
   def test_get_task_lease_timeout_respects_env_override(self):
     """Prefers explicit TASK_LEASE_SECONDS over command duration."""
     os.environ['TASK_LEASE_SECONDS'] = '43200'
-    os.environ['TASK_NAME'] = 'regression'
-    self.assertEqual(43200, tasks.get_task_lease_timeout())
+    self.assertEqual(43200, tasks.get_task_lease_timeout('regression'))

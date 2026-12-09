@@ -882,6 +882,9 @@ class ProcessCommandImplTaskDurationTest(unittest.TestCase):
     regression_env = self.mock.run_command.call_args[0][3]
     self.assertEqual('86400', regression_env['TASK_LEASE_SECONDS'])
 
+    # Simulate a stale TASK_LEASE_SECONDS left in os.environ from the prior task
+    # to verify the is_tworker() branch ignores it.
+    os.environ['TASK_LEASE_SECONDS'] = '86400'
     commands.process_command_impl(
         task_name='minimize',
         task_argument=str(self.testcase.key.id()),
