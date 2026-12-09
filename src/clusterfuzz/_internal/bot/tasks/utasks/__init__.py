@@ -27,6 +27,7 @@ from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.bot.webserver import http_server
+from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.google_cloud_utils import storage
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import logs
@@ -409,6 +410,9 @@ def tworker_postprocess_no_io(utask_module, uworker_output, uworker_input):
     uworker_input = uworker_io.deserialize_uworker_input(uworker_input)
     uworker_output.uworker_input.CopyFrom(uworker_input)
 
+    if not _job_exists(uworker_output.uworker_input.job_type):
+      return
+
     set_uworker_env(uworker_output.uworker_input.uworker_env)
     task_utils.reset_task_stage_env()
 
@@ -523,6 +527,16 @@ def uworker_bot_main():
   return 0
 
 
+def _job_exists(job_name: str) -> bool:
+  if job_name and job_name != 'none':
+    job_exists = data_types.Job.query(data_types.Job.name == job_name).get(
+        keys_only=True)
+    if not job_exists:
+      logs.warning(f'Job "{job_name}" no longer exists, skipping postprocess.')
+      return False
+  return True
+
+
 @logs.task_stage_context(logs.Stage.POSTPROCESS)
 def tworker_postprocess(output_download_url) -> None:
   """Executes the postprocess step on the trusted (t)worker."""
@@ -530,6 +544,9 @@ def tworker_postprocess(output_download_url) -> None:
   with _MetricRecorder(_Subtask.POSTPROCESS) as recorder:
     uworker_output = uworker_io.download_and_deserialize_uworker_output(
         output_download_url)
+
+    if not _job_exists(uworker_output.uworker_input.job_type):
+      return
 
     set_uworker_env(uworker_output.uworker_input.uworker_env)
     task_utils.reset_task_stage_env()
