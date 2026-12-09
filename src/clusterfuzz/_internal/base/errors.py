@@ -70,6 +70,13 @@ class InvalidFuzzerError(NonRetryableError):
     super().__init__('Invalid fuzzer.')
 
 
+class InvalidJobError(NonRetryableError):
+  """Error thrown when there is an attempt to use a nonexistent job."""
+
+  def __init__(self, job=None) -> None:
+    super().__init__(f'Job "{job}" invalid/not found.')
+
+
 class BadStateError(Error):
   """We are in an unexpected state that we cannot recover from."""
 

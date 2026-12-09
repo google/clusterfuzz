@@ -22,7 +22,6 @@ from unittest import mock
 from pyfakefs import fake_filesystem_unittest
 
 from clusterfuzz._internal.base import errors
-from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.tasks.utasks import progression_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
@@ -963,12 +962,13 @@ class ProgressionRescheduleGuardTest(unittest.TestCase):
     self.assertIsNone(updated.get_metadata('progression_retry'))
 
   def test_no_crash_second_attempt_mark_flaky_error_clears_pending(self):
-    """Test tasks.Error in mark_unreproducible_if_flaky clears pending."""
+    """Test errors.InvalidJobError in mark_unreproducible_if_flaky
+    clears pending."""
     self.testcase.set_metadata('progression_retry', True)
     output = self._make_output('deleted_job_type',
                                uworker_msg_pb2.ErrorType.PROGRESSION_NO_CRASH)
-    self.mock.mark_unreproducible_if_flaky.side_effect = tasks.Error(
-        'Job deleted')
+    self.mock.mark_unreproducible_if_flaky.side_effect = errors.InvalidJobError(
+        'Deleted Job')
 
     progression_task.handle_progression_no_crash(output)
 
