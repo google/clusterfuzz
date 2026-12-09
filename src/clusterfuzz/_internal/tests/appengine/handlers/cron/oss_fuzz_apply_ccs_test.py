@@ -47,10 +47,12 @@ def get_original_issue(self, issue_id):
 
   if issue_id == 1337:
     issue.add_cc('user@example.com')
+    issue.add_cc('non-accountable@example.com')
     issue.add_label('Restrict-View-Commit')
   elif issue_id == 1338:
     issue.add_cc('user@example.com')
     issue.add_cc('user2@example.com')
+    issue.add_cc('non-accountable@example.com')
 
   return monorail.Issue(issue)
 
@@ -118,6 +120,7 @@ class OssFuzzApplyCcsTest(unittest.TestCase):
     self.assertCountEqual(issue_1337.cc, [
         'user@example.com',
         'user2@example.com',
+        'non-accountable@example.com',
     ])
 
     self.assertNotIn(1338, self.itm.modified_issues)

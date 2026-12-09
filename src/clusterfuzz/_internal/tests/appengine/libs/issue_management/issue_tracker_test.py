@@ -16,6 +16,7 @@
 import unittest
 from unittest import mock
 
+from clusterfuzz._internal.issue_management import issue_tracker_policy
 from clusterfuzz._internal.issue_management.issue_tracker import IssueTracker
 from clusterfuzz._internal.issue_management.issue_tracker import LabelStore
 
@@ -151,3 +152,73 @@ class GetOriginalIssueTest(unittest.TestCase):
     self.assertEqual(4, self.issue_tracker.get_original_issue(4).id)
     self.assertEqual(6, self.issue_tracker.get_original_issue(5).id)
     self.assertEqual(5, self.issue_tracker.get_original_issue(6).id)
+
+
+class IssueTrackerPolicyTest(unittest.TestCase):
+  """Tests for IssueTrackerPolicy non_accountable_ccs parsing and validation."""
+
+  def _make_policy(self,
+                   all_section=None,
+                   security_section=None,
+                   non_security_section=None):
+    """Builds a minimal IssueTrackerPolicy for unit testing."""
+    data = {
+        'status': {
+            'assigned': 'Assigned',
+            'duplicate': 'Duplicate',
+            'verified': 'Verified',
+            'new': 'New',
+            'wontfix': 'WontFix',
+            'fixed': 'Fixed',
+        },
+        'labels': {},
+        'all': all_section or {},
+        'security': security_section or {},
+        'non_security': non_security_section or {},
+    }
+    return issue_tracker_policy.IssueTrackerPolicy(data)
+
+  def test_non_accountable_ccs_inheritance_and_trimming(self):
+    """Verifies section inheritance and whitespace trimming."""
+    policy = self._make_policy(
+        all_section={'non_accountable_ccs': ['  all-bot@example.com  ']},
+        security_section={'non_accountable_ccs': ['sec-bot@example.com']},
+        non_security_section={'non_accountable_ccs': ['bug-bot@example.com']})
+
+    sec_props = policy.get_new_issue_properties(is_security=True, is_crash=True)
+    self.assertEqual(['all-bot@example.com', 'sec-bot@example.com'],
+                     sec_props.non_accountable_ccs)
+    self.assertEqual([], sec_props.ccs)
+
+    bug_props = policy.get_new_issue_properties(
+        is_security=False, is_crash=False)
+    self.assertEqual(['all-bot@example.com', 'bug-bot@example.com'],
+                     bug_props.non_accountable_ccs)
+    self.assertEqual([], bug_props.ccs)
+
+  def test_non_accountable_ccs_none_or_empty_is_allowed(self):
+    """Verifies None or empty non_accountable_ccs yields an empty list."""
+    policy = self._make_policy(
+        all_section={'non_accountable_ccs': None},
+        security_section={'non_accountable_ccs': []})
+    props = policy.get_new_issue_properties(is_security=True, is_crash=True)
+    self.assertEqual([], props.non_accountable_ccs)
+
+  def test_non_accountable_ccs_rejects_invalid_types_and_blanks(self):
+    """Verifies scalar strings, dicts, ints, and blank entries fail closed."""
+    invalid_values = [
+        'bot@example.com',
+        {
+            'bot@example.com': True
+        },
+        123,
+        ['   '],
+        [None],
+        ['valid@example.com', 42],
+    ]
+    for bad_value in invalid_values:
+      with self.subTest(bad_value=bad_value):
+        policy = self._make_policy(
+            all_section={'non_accountable_ccs': bad_value})
+        with self.assertRaises(issue_tracker_policy.ConfigurationError):
+          policy.get_new_issue_properties(is_security=True, is_crash=True)
