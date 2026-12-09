@@ -83,7 +83,8 @@ class IssueTrackerNotFoundError(IssueTrackerError):
   """Not found error."""
 
 
-class IssueTrackerPermissionError(IssueTrackerError):
+class IssueTrackerPermissionError(IssueTrackerError,
+                                  issue_tracker.IssueTrackerPermissionError):
   """Permission error."""
 
 
@@ -1061,6 +1062,16 @@ class IssueTracker(issue_tracker.IssueTracker):
       self._client = client.build()
     return self._client
 
+  def _rebuild_http(self):
+    """Rebuilds the HTTP client and discovery client."""
+    try:
+      http = client.build_http()
+      self._client = client.build('issuetracker', http=http)
+      return http
+    except (exceptions.RefreshError, OSError, httplib2.HttpLib2Error,
+            exceptions.TransportError, client.HttpError) as e:
+      raise IssueTrackerError(str(e)) from e
+
   def _execute(self, request):
     """Executes a request."""
     http = None
@@ -1071,14 +1082,12 @@ class IssueTracker(issue_tracker.IssueTracker):
         if attempt == 1:
           raise IssueTrackerError(str(e)) from e
         # Rebuild client and retry request once.
-        http = client.build_http()
-        self._client = client.build('issuetracker', http=http)
+        http = self._rebuild_http()
       except (OSError, httplib2.HttpLib2Error, exceptions.TransportError) as e:
         if attempt == 1 or getattr(request, 'method', None) != 'GET':
           raise IssueTrackerError(str(e)) from e
         # Rebuild client and retry read-only GET requests once.
-        http = client.build_http()
-        self._client = client.build('issuetracker', http=http)
+        http = self._rebuild_http()
       except client.HttpError as e:
         if e.resp.status == 404:
           raise IssueTrackerNotFoundError(str(e)) from e

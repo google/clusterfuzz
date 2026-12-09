@@ -48,6 +48,7 @@ _UNSET = object()
 DISABLED_ISSUE_TRACKER_NAME = 'disabled'
 MAX_BUGS_PER_PROJECT_PER_24HRS_DEFAULT = 100
 MAX_CONSECUTIVE_TRIAGE_FAILURES = 20
+MAX_TOTAL_TRIAGE_FAILURES = 100
 REPRODUCIBLE_FRESHNESS_CONFIG_KEY = 'reproducible_testcase_freshness_deadline'
 STALE_REPRODUCIBLE_TRIAGE_MESSAGE = (
     'Skipping filing a bug since reproducible testcase has not crashed '
@@ -283,11 +284,13 @@ def _check_and_update_similar_bug(testcase, issue_tracker):
     if not similar_testcase.bug_information:
       continue
 
-    # Get the issue object given its ID. Distinguish retrieval failures (e.g.
-    # HTTP 429 / transient errors) from missing issues so we delay filing
-    # instead of risking a duplicate bug.
+    # Get the issue object given its ID. Distinguish transient retrieval
+    # failures (e.g. HTTP 429) from missing/inaccessible issues so we delay
+    # filing instead of risking a duplicate bug.
     try:
       issue = issue_tracker.get_issue_or_raise(similar_testcase.bug_information)
+    except issue_tracker_lib.IssueTrackerPermissionError:
+      continue
     except issue_tracker_lib.IssueTrackerError:
       logs.warning(
           f'Failed to retrieve similar issue {similar_testcase.bug_information}'
@@ -296,7 +299,7 @@ def _check_and_update_similar_bug(testcase, issue_tracker):
       _add_triage_message(
           testcase, 'Delaying filing a bug since similar issue '
           f'({similar_testcase.bug_information}) could not be retrieved.')
-      return True
+      raise
     if not issue:
       continue
 
@@ -701,10 +704,15 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
 
   # If there are similar issues to this test case already filed or recently
   # closed, skip filing a duplicate bug.
-  if _check_and_update_similar_bug(testcase, issue_tracker):
-    _set_testcase_stuck_state(testcase, False)
-    logs.info(f'Skipping testcase {testcase_id}, since a similar bug'
-              ' was already filed.')
+  try:
+    if _check_and_update_similar_bug(testcase, issue_tracker):
+      _set_testcase_stuck_state(testcase, False)
+      logs.info(f'Skipping testcase {testcase_id}, since a similar bug'
+                ' was already filed.')
+      return
+  except issue_tracker_lib.IssueTrackerError:
+    _emit_untriaged_testcase_age_metric(testcase, PENDING_FILING)
+    _increment_untriaged_testcase_count(testcase.job_type, PENDING_FILING)
     return
 
   if _skip_stale_reproducible_testcase(testcase, issue_tracker.project,
@@ -786,11 +794,11 @@ def main():
         logs.error(f'Failed to triage testcase {testcase_id} '
                    f'(consecutive failures: {consecutive_failures}, '
                    f'total failures: {total_failures}).')
-        if consecutive_failures >= MAX_CONSECUTIVE_TRIAGE_FAILURES:
+        if (consecutive_failures >= MAX_CONSECUTIVE_TRIAGE_FAILURES or
+            total_failures >= MAX_TOTAL_TRIAGE_FAILURES):
           logs.error(
               f'Aborting triage after {consecutive_failures} consecutive '
-              'failures.')
-          _emit_untriaged_testcase_count_metric()
+              f'and {total_failures} total failures.')
           return False
 
   _emit_untriaged_testcase_count_metric()
