@@ -48,6 +48,9 @@ REVISIONS_TO_TEST_FOR_VALIDATION = 2
 # Maximum revisions to look back when validating.
 EARLIER_REVISIONS_TO_CONSIDER_FOR_VALIDATION = 10
 
+# Attempts before treating a timeout with no progress as a bad build error.
+MIN_BISECT_ATTEMPTS_FOR_NO_PROGRESS = 3
+
 
 def write_to_big_query(testcase, regression_range_start, regression_range_end):
   """Write the regression range to BigQuery."""
@@ -387,6 +390,22 @@ def validate_regression_range(
   return None
 
 
+def _bisect_made_no_progress(
+    bisect_attempts: int, last_min_revision: Optional[int],
+    last_max_revision: Optional[int], current_min_revision: int,
+    current_max_revision: int) -> bool:
+  """Returns whether bisection timed out without making progress.
+
+  If this task already resumed a previous timeout, it started with known
+  min/max revisions. Without any progress after enough attempts, likely most
+  builds failed the bad build check, in which case we don't want to restart
+  another task to avoid a task loop.
+  """
+  return (bisect_attempts >= MIN_BISECT_ATTEMPTS_FOR_NO_PROGRESS and
+          last_min_revision == current_min_revision and
+          last_max_revision == current_max_revision)
+
+
 def find_regression_range(
     uworker_input: uworker_msg_pb2.Input,  # pylint: disable=no-member
 ) -> uworker_msg_pb2.Output:  # pylint: disable=no-member
@@ -511,7 +530,7 @@ def find_regression_range(
   assert isinstance(min_index, int)
   assert isinstance(max_index, int)
 
-  tested_revision_in_bisect = False
+  bisect_attempts = 0
   while time.time() < deadline:
     min_revision = revision_list[min_index]
     max_revision = revision_list[max_index]
@@ -533,7 +552,7 @@ def find_regression_range(
     middle_index = (min_index + max_index) // 2
     middle_revision = revision_list[middle_index]
 
-    tested_revision_in_bisect = True
+    bisect_attempts += 1
     is_crash, error = _testcase_reproduces_in_revision(
         testcase,
         testcase_file_path,
@@ -565,13 +584,9 @@ def find_regression_range(
   regression_task_output.last_regression_min = revision_list[min_index]
   regression_task_output.last_regression_max = revision_list[max_index]
 
-  # Check if we made progress at all. If this task already resumed a previous
-  # timeout, it started with known min/max revisions. Without any progress,
-  # likely most builds failed the bad build check, in which case we don't
-  # want to restart another task to avoid a task loop.
-  if (tested_revision_in_bisect and
-      last_min_revision == revision_list[min_index] and
-      last_max_revision == revision_list[max_index]):
+  if _bisect_made_no_progress(bisect_attempts, last_min_revision,
+                              last_max_revision, revision_list[min_index],
+                              revision_list[max_index]):
     return uworker_msg_pb2.Output(  # pylint: disable=no-member
         regression_task_output=regression_task_output,
         error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR,  # pylint: disable=no-member

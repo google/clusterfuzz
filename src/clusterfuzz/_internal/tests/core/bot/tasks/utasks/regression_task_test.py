@@ -1116,11 +1116,20 @@ class UtaskMainTest(unittest.TestCase):
     self.assertEqual(output.regression_task_output.last_regression_max, 68)
     self.assertEqual(output.regression_task_output.last_regression_min, 36)
 
-  def test_resumed_bisect_expired_deadline_returns_timeout(self):
-    """Returns REGRESSION_TIMEOUT_ERROR when resumed bisection starts past deadline."""
+  def test_resumed_bisect_few_bad_builds_returns_timeout(self):
+    """Returns REGRESSION_TIMEOUT_ERROR when fewer than the minimum bisect
+    attempts fail with bad build errors before deadline."""
     self.mock.get_revisions_list.return_value = list(range(0, 102, 2))
-    self.deadline = 0.
-    self.mock_time = 1.
+    self.deadline = 3.
+
+    def repros(revision):
+      self.mock_time += 1.
+      if revision < 68:
+        return False, uworker_msg_pb2.Output(
+            error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR)
+      return True, None
+
+    self.reproduces_in_revision = repros
 
     testcase = test_utils.create_generic_testcase()
     testcase.crash_revision = 100
@@ -1141,7 +1150,7 @@ class UtaskMainTest(unittest.TestCase):
                      uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR)
     self.assertEqual(output.regression_task_output.last_regression_max, 68)
     self.assertEqual(output.regression_task_output.last_regression_min, 36)
-    self.assertEqual(self.reproduces_calls, [68])
+    self.assertEqual(len(self.reproduces_calls), 3)
 
   def test_inconsistent_state_max_none_min_not_none(self):
     """Verifies that when last_regression_max is None and last_regression_min
