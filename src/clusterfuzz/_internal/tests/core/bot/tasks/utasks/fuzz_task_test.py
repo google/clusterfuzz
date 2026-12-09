@@ -29,6 +29,7 @@ import parameterized
 from pyfakefs import fake_filesystem_unittest
 
 from clusterfuzz import stacktraces
+from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import \
@@ -2881,6 +2882,28 @@ class PostprocessStoreFuzzerRunResultsTest(unittest.TestCase):
     self.assertEqual(fuzzer.return_code, fuzzer_return_code)
     self.assertEqual(fuzzer.console_output, console_output)
     self.assertEqual(fuzzer.result, generated_testcase_string)
+
+  def test_postprocess_store_fuzzer_run_results_missing_fuzzer(self):
+    """Tests that missing fuzzer raises InvalidFuzzerError instead of exiting."""
+    helpers.patch_environ(self)
+    job_name = 'linux_chrome_asan'
+    os.environ['JOB_NAME'] = job_name
+    fuzzer_run_results = uworker_msg_pb2.StoreFuzzerRunResultsOutput(
+        console_output='OUTPUT',
+        generated_testcase_string='GENERATED',
+        fuzzer_return_code=0)
+    uworker_input = uworker_msg_pb2.Input(
+        fuzzer_name='deleted_fuzzer',
+        fuzz_task_input=uworker_msg_pb2.FuzzTaskInput(
+            sample_testcase_upload_key='sample-key'),
+        job_type=job_name)
+    output = uworker_msg_pb2.Output(
+        fuzz_task_output=uworker_msg_pb2.FuzzTaskOutput(
+            fuzzer_run_results=fuzzer_run_results, fuzzer_revision=1),
+        uworker_input=uworker_input)
+
+    with self.assertRaises(errors.InvalidFuzzerError):
+      fuzz_task.postprocess_store_fuzzer_run_results(output)
 
 
 _TASK_ID = 'a6f7e8f6-0c39-4b4a-9f4c-4b1c4e2f5d10'
