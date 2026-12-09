@@ -74,7 +74,7 @@ def _unpack_bundle(
     metadata: data_types.BundledArchiveMetadata,
     upload_metadata: data_types.TestcaseUploadMetadata,
     job: data_types.Job,
-    extract_directory: str,
+    work_directory: str,
 ) -> None:
   """Downloads, extracts, and creates testcases for a bundled archive.
 
@@ -90,15 +90,18 @@ def _unpack_bundle(
     metadata: Bundle metadata describing the archive blob and testcase fields.
     upload_metadata: Upload metadata for the archive, deleted on completion.
     job: Target `Job` entity for the created testcases.
-    extract_directory: Per-task temporary directory where the archive is
-      downloaded and extracted.
+    work_directory: Per-task temporary directory where the archive is downloaded
+      and extracted into a subdirectory.
   """
   # Retrieve multi-testcase archive.
-  archive_path = os.path.join(extract_directory, metadata.archive_filename)
+  archive_path = os.path.join(work_directory, metadata.archive_filename)
   if not blobs.read_blob_to_disk(metadata.blobstore_key, archive_path):
     logs.error(f'Could not retrieve archive for bundle {metadata_id}.')
     tasks.add_task('unpack', metadata_id, job_type)
     return
+
+  extract_directory = os.path.join(work_directory, 'extracted')
+  os.mkdir(extract_directory)
 
   try:
     with archive.open(archive_path) as reader:
@@ -208,12 +211,14 @@ def execute_task(metadata_id: str | int, job_type: str) -> None:
   # We can't use FUZZ_INPUTS directory since it is constrained
   # by tmpfs limits.
   testcases_directory = environment.get_value('FUZZ_INPUTS_DISK')
+  if os.path.isdir(testcases_directory) and os.listdir(testcases_directory):
+    shell.clear_testcase_directories()
   os.makedirs(testcases_directory, exist_ok=True)
 
   try:
     with tempfile.TemporaryDirectory(
-        dir=testcases_directory) as extract_directory:
+        dir=testcases_directory, ignore_cleanup_errors=True) as work_directory:
       _unpack_bundle(metadata_id, job_type, metadata, upload_metadata, job,
-                     extract_directory)
+                     work_directory)
   finally:
     shell.clear_testcase_directories()
