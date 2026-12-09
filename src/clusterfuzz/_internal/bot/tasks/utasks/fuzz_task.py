@@ -952,7 +952,9 @@ def postprocess_store_fuzzer_run_results(output):
   fuzzer = data_types.Fuzzer.query(
       data_types.Fuzzer.name == output.uworker_input.fuzzer_name).get()
   if not fuzzer:
-    logs.log_fatal_and_exit('Fuzzer does not exist, exiting.')
+    logs.warning(f'Fuzzer {output.uworker_input.fuzzer_name} could not be '
+                 'found, aborting postprocess.')
+    raise errors.InvalidFuzzerError()
 
   fuzzer_run_results = output.fuzz_task_output.fuzzer_run_results
   if fuzzer.revision != output.fuzz_task_output.fuzzer_revision:

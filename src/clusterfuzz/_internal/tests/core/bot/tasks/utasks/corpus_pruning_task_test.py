@@ -22,6 +22,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.bot.fuzzers import options
 from clusterfuzz._internal.bot.fuzzers.centipede import \
     engine as centipede_engine
@@ -188,6 +189,43 @@ class CorpusPruningTest(unittest.TestCase, BaseTest):
     self.assertIsNone(
         corpus_pruning_task.utask_preprocess('libFuzzer_test_fuzzer',
                                              'libfuzzer_asan_job', {}))
+
+  def test_preprocess_missing_fuzz_target(self):
+    """Preprocess returns None cleanly when the FuzzTarget does not exist."""
+    self.assertIsNone(
+        corpus_pruning_task.utask_preprocess('libFuzzer_deleted_target',
+                                             'libfuzzer_asan_job', {}))
+    self.mock.preprocess_update_fuzzer_and_data_bundles.assert_not_called()
+    self.mock.update_task_status.assert_not_called()
+
+  def test_preprocess_invalid_fuzzer(self):
+    """Preprocess returns None without setting task status on InvalidFuzzerError."""
+    self.mock.preprocess_update_fuzzer_and_data_bundles.side_effect = (
+        errors.InvalidFuzzerError())
+    self.assertIsNone(
+        corpus_pruning_task.utask_preprocess('libFuzzer_test_fuzzer',
+                                             'libfuzzer_asan_job', {}))
+    self.mock.update_task_status.assert_not_called()
+
+  def test_select_targets_and_jobs_for_pollination_skips_missing_target(self):
+    """Cross-pollination skips orphaned FuzzTargetJob with missing FuzzTarget."""
+    valid_target = data_types.FuzzTarget(
+        engine='libFuzzer', binary='valid_other', project='test-project')
+    valid_target.put()
+    valid_target_job = data_types.FuzzTargetJob(
+        fuzz_target_name='libFuzzer_valid_other',
+        engine='libFuzzer',
+        job='libfuzzer_asan_job')
+    valid_target_job.put()
+    # Orphaned FuzzTargetJob with no corresponding FuzzTarget entity.
+    data_types.FuzzTargetJob(
+        fuzz_target_name='libFuzzer_deleted_other',
+        engine='libFuzzer',
+        job='libfuzzer_asan_job').put()
+
+    selected = corpus_pruning_task._select_targets_and_jobs_for_pollination(
+        'libFuzzer', 'libFuzzer_test_fuzzer')
+    self.assertEqual([(valid_target, valid_target_job)], selected)
 
   def test_preprocess(self):
     """Basic preprocess test."""
