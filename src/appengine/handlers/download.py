@@ -32,6 +32,12 @@ from libs import helpers
 _OSS_FUZZ_REPRODUCER_DELAY = 30
 
 
+def _is_eligible_for_public_download(blob_info, testcase):
+  """Check local preconditions for serving a testcase publicly."""
+  return ((utils.is_oss_fuzz() or utils.is_chromium()) and
+          blob_info.key() == testcase.minimized_keys)
+
+
 class Handler(base_handler.Handler, gcs.SignedGcsHandler):
   """Download a file from GCS."""
 
@@ -77,10 +83,7 @@ class Handler(base_handler.Handler, gcs.SignedGcsHandler):
 
     |issue| is the already-fetched issue (or None).
     """
-    if not utils.is_oss_fuzz() and not utils.is_chromium():
-      return False
-
-    if blob_info.key() != testcase.minimized_keys:
+    if not _is_eligible_for_public_download(blob_info, testcase):
       return False
 
     if not issue:
@@ -160,7 +163,7 @@ class Handler(base_handler.Handler, gcs.SignedGcsHandler):
     # made public on a public issue tracker (OSS-Fuzz or Chromium). Check local
     # preconditions before reading from the issue tracker, and reuse the issue
     # if can_user_access_testcase already fetched it in this request.
-    if ((utils.is_oss_fuzz() or utils.is_chromium()) and is_minimized and
+    if (_is_eligible_for_public_download(blob_info, testcase) and
         testcase.bug_information):
       bug_id = str(testcase.bug_information)
       if bug_id in issue_cache:
