@@ -115,7 +115,7 @@ def _reschedule_progression_task(testcase: data_types.Testcase,
 
   try:
     tasks.add_task('progression', testcase_id, job_type, wait_time=wait_time)
-  except tasks.Error as error:
+  except errors.InvalidJobError as error:
     _clear_pending_and_persist(testcase)
     logs.warning(
         f'Cannot reschedule progression task for testcase {testcase_id}: '
@@ -180,7 +180,7 @@ def handle_progression_testcase_setup_error(
 
   try:
     setup.handle_setup_testcase_error(uworker_output)
-  except tasks.Error as error:
+  except errors.InvalidJobError as error:
     refreshed_testcase = data_handler.get_testcase_by_id(testcase_id)
     _clear_pending_and_persist(refreshed_testcase)
     logs.warning(
@@ -289,7 +289,7 @@ def handle_progression_no_crash(uworker_output: uworker_msg_pb2.Output):  # pyli
   try:
     task_creation.mark_unreproducible_if_flaky(
         testcase, PROGRESSION_RETRY_TASK_NAME, True)
-  except tasks.Error as error:
+  except errors.InvalidJobError as error:
     refreshed_testcase = data_handler.get_testcase_by_id(testcase_id)
     _clear_pending_and_persist(refreshed_testcase)
     logs.warning(
