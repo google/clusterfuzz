@@ -606,6 +606,69 @@ class CanUserAccessTestcaseTest(unittest.TestCase):
 
     self.get_issue.assert_has_calls([mock.call(1234)])
 
+  def test_anonymous_user_skips_issue_tracker_read(self):
+    """Ensure anonymous requests return False without calling issue tracker."""
+    self.mock.get_current_user.return_value = None
+    self.testcase.bug_information = '1234'
+
+    self.assertFalse(access.can_user_access_testcase(self.testcase))
+    self.mock.get_issue_tracker_for_testcase.assert_not_called()
+    self.get_issue.assert_not_called()
+
+  def test_no_issue_tracker_returns_false(self):
+    """Ensure missing issue tracker returns False safely."""
+    self.mock.get_issue_tracker_for_testcase.return_value = None
+    self.testcase.bug_information = '1234'
+
+    self.assertFalse(access.can_user_access_testcase(self.testcase))
+    self.get_issue.assert_not_called()
+
+  def test_merged_issue_fetches_merged_into_id(self):
+    """Ensure merged issues traverse from merged_into without re-fetching."""
+    self.bug.merged_into = 5678
+    self.bug.merged_into_project = 'test-project'
+    self.original_bug.owner = self.email
+    self.mock.get_original_issue.return_value = monorail.Issue(
+        self.original_bug)
+    self.get_issue.return_value = self.bug
+    self.testcase.bug_information = '1234'
+
+    self.assertTrue(access.can_user_access_testcase(self.testcase))
+    self.get_issue.assert_called_once_with(1234)
+    self.mock.get_original_issue.assert_called_once_with(
+        mock.ANY, 5678, seen_issue_ids=['1234'])
+
+  def test_merged_issue_skips_original_when_associated_grants_access(self):
+    """Ensure canonical issue is not fetched if duplicate bug grants access."""
+    self.bug.merged_into = 5678
+    self.bug.merged_into_project = 'test-project'
+    self.bug.owner = self.email
+    self.get_issue.return_value = self.bug
+    self.testcase.bug_information = '1234'
+
+    self.assertTrue(access.can_user_access_testcase(self.testcase))
+    self.get_issue.assert_called_once_with(1234)
+    self.mock.get_original_issue.assert_not_called()
+
+  def test_populates_issue_cache(self):
+    """Ensure issue_cache is populated with the fetched issue (or None)."""
+    self.get_issue.return_value = self.bug
+    self.testcase.bug_information = '1234'
+    issue_cache = {}
+
+    self.assertFalse(
+        access.can_user_access_testcase(self.testcase, issue_cache=issue_cache))
+    self.assertIn('1234', issue_cache)
+    self.assertEqual(issue_cache['1234'].id, 1234)
+
+    self.get_issue.return_value = None
+    missing_cache = {}
+    self.assertFalse(
+        access.can_user_access_testcase(
+            self.testcase, issue_cache=missing_cache))
+    self.assertIn('1234', missing_cache)
+    self.assertIsNone(missing_cache['1234'])
+
 
 @test_utils.with_cloud_emulators('datastore')
 class CheckAccessAndGetTestcase(unittest.TestCase):
