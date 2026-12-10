@@ -110,7 +110,8 @@ class IsRemoteUtaskTest(unittest.TestCase):
         'clusterfuzz._internal.batch.service.is_remote_task',
         return_value=False)
     mock_is_swarming = mock.patch(
-        'clusterfuzz._internal.swarming.is_swarming_job', return_value=False)
+        'clusterfuzz._internal.swarming.get_swarming_job_platform',
+        return_value=None)
     environment.set_value('TWORKER', True)
 
     with mock_remotely_executing, mock_is_remote_task, mock_is_swarming:
@@ -133,17 +134,19 @@ class IsRemoteUtaskTest(unittest.TestCase):
     mock_remotely_executing = mock.patch(
         'clusterfuzz._internal.base.tasks.task_utils.is_remotely_executing_utasks',
         return_value=True)
-    mock_is_remote_task = mock.patch(
-        'clusterfuzz._internal.batch.service.is_remote_task',
-        return_value=False)
     mock_is_swarming = mock.patch(
-        'clusterfuzz._internal.swarming.is_swarming_job', return_value=True)
+        'clusterfuzz._internal.swarming.get_swarming_job_platform',
+        return_value='ANDROID_EMULATOR')
     environment.set_value('TWORKER', True)
 
-    with mock_remotely_executing, mock_is_remote_task, mock_is_swarming:
+    with mock_remotely_executing, mock_is_swarming, mock.patch(
+        'clusterfuzz._internal.batch.service.is_remote_task',
+        return_value=False) as mock_is_remote_task:
       result = task_types.is_remote_utask('fuzz', 'android_asan_chrome')
 
     self.assertTrue(result)
+    # Swarming takes precedence, so the Batch config lookup is skipped.
+    mock_is_remote_task.assert_not_called()
 
   def test_linux_fuzz_trusted_pooled_bot(self):
     """Tests that on a trusted pooled bot (TWORKER=False, UWORKER=False),
@@ -327,6 +330,9 @@ class UTaskExecuteTest(unittest.TestCase):
         mock.patch(
             'clusterfuzz._internal.base.tasks.task_utils.is_remotely_executing_utasks',
             return_value=True),
+        mock.patch(
+            'clusterfuzz._internal.batch.service.is_remote_task',
+            return_value=True),
         mock.patch('clusterfuzz._internal.metrics.logs.info'),
     ]
     for patcher in patchers:
@@ -341,13 +347,10 @@ class UTaskExecuteTest(unittest.TestCase):
       mock_size.return_value = 10001
 
       with mock.patch(
-          'clusterfuzz._internal.bot.tasks.task_types.is_remote_utask',
-          return_value=True):
-        with mock.patch(
-            'clusterfuzz._internal.bot.tasks.task_types.environment.is_tworker',
-            return_value=False):
-          with self.assertRaises(errors.QueueLimitReachedError):
-            self.utask.execute('arg', 'job', {})
+          'clusterfuzz._internal.bot.tasks.task_types.environment.is_tworker',
+          return_value=False):
+        with self.assertRaises(errors.QueueLimitReachedError):
+          self.utask.execute('arg', 'job', {})
 
   def test_execute_proceeds_below_limit(self):
     """Tests that execution proceeds when queue size is within limit."""
@@ -359,13 +362,10 @@ class UTaskExecuteTest(unittest.TestCase):
       mock_size.return_value = 9999
 
       with mock.patch(
-          'clusterfuzz._internal.bot.tasks.task_types.is_remote_utask',
-          return_value=True):
-        with mock.patch(
-            'clusterfuzz._internal.bot.tasks.task_types.environment.is_tworker',
-            return_value=False):
-          self.utask.execute('arg', 'job', {})
-          self.utask.preprocess.assert_called()
+          'clusterfuzz._internal.bot.tasks.task_types.environment.is_tworker',
+          return_value=False):
+        self.utask.execute('arg', 'job', {})
+        self.utask.preprocess.assert_called()
 
 
 class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
@@ -399,6 +399,8 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
         'clusterfuzz._internal.batch.service.is_remote_task',
         'clusterfuzz._internal.bot.tasks.task_types.BaseUTask.execute_locally',
         'clusterfuzz._internal.bot.tasks.task_types.UTask.preprocess',
+        'clusterfuzz._internal.datastore.data_types.Job.query',
+        'clusterfuzz._internal.metrics.logs.error',
         'clusterfuzz._internal.swarming.get_swarming_job_platform',
     ])
 
@@ -409,13 +411,19 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     self.mock.get_utask_main_queue_size.return_value = 0
     self.mock.get_max_target_size.return_value = 1000
     self.mock.preprocess.return_value = 'https://download-url'
+    # Job platform lookup used only for missing-backend error diagnostics.
+    self.mock.query.return_value.get.return_value = mock.Mock(platform='MAC')
 
   def _execute(self, command):
     """Executes `command` through the real command dispatch, which is what
     decides the task class to use (e.g. tworkers force utasks into UTask)."""
     self.mock.execute_locally.reset_mock()
+    self.mock.preprocess.reset_mock()
     self.mock.add_utask_main.reset_mock()
     self.mock.get_utask_main_queue_size.reset_mock()
+    self.mock.error.reset_mock()
+    self.mock.is_remote_task.reset_mock()
+    self.mock.get_swarming_job_platform.reset_mock()
     commands.get_command_object(command).execute('1', 'job', {})
 
   def _assert_executed_locally(self):
@@ -471,6 +479,9 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
           self._assert_executed_locally()
         else:
           self._assert_queued_on(pub_sub_task_queue.UTASK_MAIN_QUEUE.name)
+          # The remote backend is resolved exactly once per execution.
+          self.mock.get_swarming_job_platform.assert_called_once()
+          self.mock.is_remote_task.assert_called_once()
 
   def test_tworker_routes_batch_jobs_to_the_utask_main_queue(self):
     """Tests that on a tworker every utask on a batch job is queued on the
@@ -497,6 +508,20 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
         self._execute(command)
         self._assert_queued_on(
             pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name)
+
+  def test_tworker_prefers_swarming_over_batch_when_both_configured(self):
+    """Tests that on a tworker a job configured for both Swarming and Batch is
+    queued on the swarming queue without looking up the Batch config."""
+    os.environ['TWORKER'] = 'True'
+    self.mock.is_remote_task.return_value = True
+    self.mock.get_swarming_job_platform.return_value = 'LINUX'
+
+    for command in self.UTASK_COMMANDS:
+      with self.subTest(command=command):
+        self._execute(command)
+        self._assert_queued_on(
+            pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name)
+        self.mock.is_remote_task.assert_not_called()
 
   def test_routes_swarming_jobs_to_the_swarming_queue_when_disabled(self):
     """Tests that utasks on a swarming job are queued on the swarming
@@ -555,4 +580,98 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
       with self.subTest(command=command):
         self._execute(command)
         self.mock.execute_locally.assert_not_called()
+        self.mock.add_utask_main.assert_not_called()
+
+  def test_tworker_drops_stateless_tasks_without_remote_backend_before_preprocess(
+      self):
+    """Tests that a tworker raises NonRetryableError (and logs an error) before
+    checking queue size or running preprocess when a stateless task's job has
+    no Batch, K8s, or Swarming backend (b/594527968)."""
+    os.environ['TWORKER'] = 'True'
+    self.mock.is_remote_task.return_value = False
+    self.mock.get_swarming_job_platform.return_value = None
+
+    stateless_commands = [
+        command for command in self.UTASK_COMMANDS
+        if task_utils.is_stateless_task(command)
+    ]
+    self.assertEqual({'corpus_pruning', 'fuzz'}, set(stateless_commands))
+
+    for command in stateless_commands:
+      with self.subTest(command=command):
+        with self.assertRaises(errors.NonRetryableError) as ctx:
+          self._execute(command)
+        self.assertIn(repr(command), str(ctx.exception))
+        self.assertIn("'job'", str(ctx.exception))
+        self.assertIn("'MAC'", str(ctx.exception))
+        self.assertIn('K8s', str(ctx.exception))
+        self.mock.error.assert_called_once_with(
+            str(ctx.exception),
+            command=command,
+            job_type='job',
+            job_platform='MAC')
+        self.mock.get_utask_main_queue_size.assert_not_called()
+        self.mock.preprocess.assert_not_called()
+        self.mock.add_utask_main.assert_not_called()
+        self.mock.execute_locally.assert_not_called()
+
+  def test_tworker_raises_retryable_error_for_stateful_tasks_without_remote_backend(
+      self):
+    """Tests that stateful utasks without a remote backend fail fast before
+    preprocess with a retryable errors.Error rather than dropping the task."""
+    os.environ['TWORKER'] = 'True'
+    self.mock.is_remote_task.return_value = False
+    self.mock.get_swarming_job_platform.return_value = None
+
+    stateful_commands = [
+        command for command in self.UTASK_COMMANDS
+        if not task_utils.is_stateless_task(command)
+    ]
+    self.assertTrue(stateful_commands)
+
+    for command in stateful_commands:
+      with self.subTest(command=command):
+        with self.assertRaises(errors.Error) as ctx:
+          self._execute(command)
+        self.assertNotIsInstance(ctx.exception, errors.NonRetryableError)
+        self.assertIn(repr(command), str(ctx.exception))
+        self.assertIn("'job'", str(ctx.exception))
+        self.assertIn("'MAC'", str(ctx.exception))
+        self.assertIn('K8s', str(ctx.exception))
+        # run_bot already logs an error when a retryable errors.Error
+        # propagates, so execute() must not double-log.
+        self.mock.error.assert_not_called()
+        self.mock.get_utask_main_queue_size.assert_not_called()
+        self.mock.preprocess.assert_not_called()
+        self.mock.add_utask_main.assert_not_called()
+        self.mock.execute_locally.assert_not_called()
+
+  def test_tworker_missing_backend_handles_missing_job_and_datastore_error(
+      self):
+    """Tests that the best-effort job platform lookup never masks the missing
+    backend error, whether the job is missing or datastore fails."""
+    os.environ['TWORKER'] = 'True'
+    self.mock.is_remote_task.return_value = False
+    self.mock.get_swarming_job_platform.return_value = None
+
+    cases = {
+        'missing_job': {
+            'return_value': None
+        },
+        'datastore_error': {
+            'side_effect': RuntimeError('db down')
+        },
+    }
+    for case, get_config in cases.items():
+      with self.subTest(case=case):
+        self.mock.query.return_value.get = mock.Mock(**get_config)
+        with self.assertRaises(errors.NonRetryableError) as ctx:
+          self._execute('fuzz')
+        self.assertIn('(platform None)', str(ctx.exception))
+        self.mock.error.assert_called_once_with(
+            str(ctx.exception),
+            command='fuzz',
+            job_type='job',
+            job_platform=None)
+        self.mock.preprocess.assert_not_called()
         self.mock.add_utask_main.assert_not_called()

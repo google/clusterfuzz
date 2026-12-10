@@ -16,6 +16,7 @@ import unittest
 
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot.tasks import commands
+from clusterfuzz._internal.bot.tasks import task_types
 from clusterfuzz._internal.protos import uworker_msg_pb2
 
 
@@ -46,6 +47,29 @@ class GetTaskEventDataTest(unittest.TestCase):
     self.assertTrue(
         task_utils._TESTCASE_BASED_TASKS.issubset(all_task_commands))
     self.assertTrue(task_utils._FUZZER_BASED_TASKS.issubset(all_task_commands))
+    self.assertTrue(
+        task_utils._TESTCASE_BASED_TASKS.isdisjoint(
+            task_utils._FUZZER_BASED_TASKS))
+    # Every utask must be classified so is_stateless_task() is deliberate.
+    utask_commands = {
+        command for command, task_type in task_types.COMMAND_TYPES.items()
+        if issubclass(task_type, task_types.BaseUTask)
+    }
+    self.assertTrue(
+        utask_commands.issubset(task_utils._TESTCASE_BASED_TASKS
+                                | task_utils._FUZZER_BASED_TASKS))
+
+  def test_is_stateless_task(self):
+    """Tests that only fuzzer-based tasks are stateless, and that unknown or
+    non-classified commands fail safe to stateful."""
+    self.assertTrue(task_utils.is_stateless_task('fuzz'))
+    self.assertTrue(task_utils.is_stateless_task('corpus_pruning'))
+    for command in task_utils._TESTCASE_BASED_TASKS:
+      with self.subTest(command=command):
+        self.assertFalse(task_utils.is_stateless_task(command))
+    for command in ('unpack', 'postprocess', 'uworker_main', 'unknown'):
+      with self.subTest(command=command):
+        self.assertFalse(task_utils.is_stateless_task(command))
 
   def test_get_task_event_data_preprocess(self):
     """Tests retrieving event data directly from task argument."""
