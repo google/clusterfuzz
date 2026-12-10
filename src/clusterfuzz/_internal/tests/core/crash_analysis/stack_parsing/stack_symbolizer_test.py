@@ -998,3 +998,75 @@ class DarwinMixedArchSymbolizerReuseTest(unittest.TestCase):
         '0x100001000', '/build/universal.dylib', '0x1000')
     sym_arm64e.symbolize.assert_called_once_with(
         '0x100002000', '/build/universal.dylib', '0x2000')
+
+
+class SymbolizationLoopEmptyFilterTest(unittest.TestCase):
+  """Tests SymbolizationLoop behavior when binary_path_filter returns ''."""
+
+  def test_process_stacktrace_preserves_line_when_filter_returns_empty(self):
+    """When binary_path_filter returns '', process_stacktrace preserves the
+    original frame line, advances frame_no, and does not call symbolize_address."""
+    stacktrace = (
+        '    #0 0x6ef8caf5f115  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x100)\n'
+        '    #1 0x6ef8caf5f200  (/data/app/x/base.apk!/lib/x86_64/libchrome.so+0x200)\n'
+    )
+
+    def fake_filter(binary):
+      if binary.endswith('libmissing.so'):
+        return ''
+      return '/build/lib.unstripped/libchrome.so'
+
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=fake_filter)
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        return_value=['0x6ef8caf5f200 in Foo foo.cc:42']) as mock_symbolize:
+      actual = loop.process_stacktrace(stacktrace)
+
+    expected = (
+        '    #0 0x6ef8caf5f115  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x100)\n'
+        '    #1 0x6ef8caf5f200 in Foo foo.cc:42\n')
+    self.assertEqual(expected, actual)
+    mock_symbolize.assert_called_once_with(
+        '0x6ef8caf5f200', '/build/lib.unstripped/libchrome.so', '0x200',
+        mock.ANY)
+
+  def test_process_stacktrace_renumbers_skipped_frame_after_inline_frames(self):
+    """When a frame inline-expands into multiple frames before a skipped frame,
+    the skipped frame and subsequent symbolized frame stay strictly increasing."""
+    stacktrace = (
+        '    #0 0x6ef8caf5f100  (/data/app/x/base.apk!/lib/x86_64/libchrome.so+0x100)\n'
+        '    #1 0x6ef8caf5f200  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x200)\n'
+        '    #2 0x6ef8caf5f300  (/data/app/x/base.apk!/lib/x86_64/libchrome.so+0x300)\n'
+    )
+
+    def fake_filter(binary):
+      if binary.endswith('libmissing.so'):
+        return ''
+      return '/build/lib.unstripped/libchrome.so'
+
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=fake_filter)
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        side_effect=[
+            [
+                '0x6ef8caf5f100 in InlinedFunc inline.h:10',
+                '0x6ef8caf5f100 in CallerFunc caller.cc:20',
+            ],
+            ['0x6ef8caf5f300 in OuterFunc outer.cc:30'],
+        ]) as mock_symbolize:
+      actual = loop.process_stacktrace(stacktrace)
+
+    expected = (
+        '    #0 0x6ef8caf5f100 in InlinedFunc inline.h:10\n'
+        '    #1 0x6ef8caf5f100 in CallerFunc caller.cc:20\n'
+        '    #2 0x6ef8caf5f200  (/data/app/x/base.apk!/lib/x86_64/libmissing.so+0x200)\n'
+        '    #3 0x6ef8caf5f300 in OuterFunc outer.cc:30\n')
+    self.assertEqual(expected, actual)
+    self.assertEqual([
+        mock.call('0x6ef8caf5f100', '/build/lib.unstripped/libchrome.so',
+                  '0x100', mock.ANY),
+        mock.call('0x6ef8caf5f300', '/build/lib.unstripped/libchrome.so',
+                  '0x300', mock.ANY),
+    ], mock_symbolize.call_args_list)

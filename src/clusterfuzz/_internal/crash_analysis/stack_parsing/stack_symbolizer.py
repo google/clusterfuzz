@@ -742,6 +742,11 @@ class SymbolizationLoop:
       original_binary = binary
       if self.binary_path_filter:
         binary = self.binary_path_filter(binary)
+      if not binary:
+        symbolized_crash_stacktrace += '%s\n' % re.sub(
+            r'#\d+', '#%d' % self.frame_no, self.current_line, count=1)
+        self.frame_no += 1
+        continue
       symbolized_line = self.symbolize_address(addr, binary, offset, arch)
       if not symbolized_line:
         if original_binary != binary:
