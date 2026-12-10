@@ -136,10 +136,17 @@ def _candidate_components(path: str,
 
   candidates = set()
   for name in raw_names:
-    candidates.add(name)
-    if strip_ads and ':' in name:
-      # NTFS alternate data streams (e.g. "flags-x::$DATA") write to "flags-x".
-      candidates.add(name.split(':', 1)[0])
+    variants = [name]
+    if '\x00' in name:
+      prefix = name.split('\x00', 1)[0]
+      if prefix:
+        variants.append(prefix)
+    for variant in variants:
+      candidates.add(variant)
+      if strip_ads and ':' in variant:
+        # NTFS alternate data streams (e.g. "flags-x::$DATA") write to
+        # "flags-x".
+        candidates.add(variant.split(':', 1)[0])
   return candidates
 
 

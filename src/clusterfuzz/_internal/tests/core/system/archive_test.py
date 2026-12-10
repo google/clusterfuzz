@@ -291,6 +291,8 @@ class FlagsMemberMatchingTest(unittest.TestCase):
         ('flags-x', r'c:\afuzz-x'),
         ('flags-x', '/abcfuzz-x'),
         ('flags-x', '/a/bfuzz-x'),
+        ('flags-x\x00', 'fuzz-x'),
+        ('flags-x', 'fuzz-x\x00'),
     ]
     for member_name, testcase_path in matching_cases:
       with self.subTest(member=member_name, testcase=testcase_path):
@@ -322,7 +324,7 @@ class FlagsMemberMatchingTest(unittest.TestCase):
         ('flags-y', 'fuzz-x'),
         ('flags-x', 'FUZZ-x'),
         ('fuzz-x', 'fuzz-x'),
-        ('flags-x\x00', 'fuzz-x'),
+        ('flags-y\x00', 'fuzz-x'),
         ('', 'fuzz-x'),
         ('flags-x', ''),
         ('/', 'fuzz-x'),
