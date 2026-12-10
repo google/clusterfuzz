@@ -63,6 +63,7 @@ symbolizers = {}
 # 0 0x7f6e35cf2e45  (/blah/foo.so+0x11fe45)
 STACK_TRACE_LINE_REGEX = re.compile(
     r'^( *#([0-9]+) *)(0x[0-9a-f]+) *\(([^+]*)\+(0x[0-9a-f]+)\)')
+_APK_OFFSET_SUFFIX_REGEX = re.compile(r'\s+\(offset\s+(0x[0-9a-fA-F]+)\)')
 # [    0.058680] #0 [<0x000000000062a66a>] print_address_description+0x6a/0x5c0
 STACK_TRACE_LINE_REGEX_LKL = re.compile(
     r'^\[ *\d+\.\d+\]( *#([0-9]+) *)\[\<([x0-9a-fA-F]+)\>\] *'
@@ -528,10 +529,14 @@ def SystemSymbolizerFactory(system, addr, binary, arch):
 
 class SymbolizationLoop:
 
-  def __init__(self, binary_path_filter=None, dsym_hint_producer=None):
+  def __init__(self,
+               binary_path_filter=None,
+               dsym_hint_producer=None,
+               binary_offset_filter=None):
     # Used by clients who may want to supply a different binary name.
     # E.g. in Chrome several binaries may share a single .dSYM.
     self.binary_path_filter = binary_path_filter
+    self.binary_offset_filter = binary_offset_filter
     self.dsym_hint_producer = dsym_hint_producer
     self.system = sys.platform
     self.llvm_symbolizers = {}
@@ -591,8 +596,17 @@ class SymbolizationLoop:
     assert result
     return result
 
-  def _line_parser(self, line):
-    """Parses line for frameno_str, addr, binary, offset, arch."""
+  def _parse_line_with_apk_offset(self, line: str) -> tuple[
+      str | None, str | None, str | None, str | None, str | None, str | None]:
+    """Parses a stack trace line including any trailing APK mmap offset.
+
+    Args:
+      line: Stack trace line to parse.
+
+    Returns:
+      ``(frameno_str, addr, binary, offset, arch, apk_offset)`` tuple, with all
+      ``None`` elements if ``line`` does not match ``STACK_TRACE_LINE_REGEX``.
+    """
     match = STACK_TRACE_LINE_REGEX.match(line)
     if match:
       _, frameno_str, addr, binary, offset = match.groups()
@@ -607,9 +621,17 @@ class SymbolizationLoop:
       if arch == "":
         arch = guess_arch(addr)
 
-      return frameno_str, addr, binary, offset, arch
+      apk_offset_match = _APK_OFFSET_SUFFIX_REGEX.match(line, match.end())
+      apk_offset = apk_offset_match.group(1) if apk_offset_match else None
+      return frameno_str, addr, binary, offset, arch, apk_offset
 
-    return None, None, None, None, None
+    return None, None, None, None, None, None
+
+  def _line_parser(self, line):
+    """Parses line for frameno_str, addr, binary, offset, arch."""
+    frameno_str, addr, binary, offset, arch, _ = (
+        self._parse_line_with_apk_offset(line))
+    return frameno_str, addr, binary, offset, arch
 
   def _lkl_line_parser(self, line):
     """Parses line for frameno_str, addr, binary, offset, arch."""
@@ -718,20 +740,23 @@ class SymbolizationLoop:
     symbolized_crash_stacktrace = ''
     unsymbolized_crash_stacktrace_lines = \
       unsymbolized_crash_stacktrace.splitlines()
-    if lkl.is_lkl_stack_trace(unsymbolized_crash_stacktrace):
-      line_parser = self._lkl_line_parser
+    is_lkl = lkl.is_lkl_stack_trace(unsymbolized_crash_stacktrace)
+    if is_lkl:
       self.lkl_binary_name = lkl.get_lkl_binary_name(
           unsymbolized_crash_stacktrace_lines)
       # This should never happen but if it does, lets just return the unsymbolized stack.
       # We can't symbolize anything anyways.
       if not self.lkl_binary_name:
         return unsymbolized_crash_stacktrace
-    else:
-      line_parser = self._line_parser
 
     for line in unsymbolized_crash_stacktrace_lines:
       self.current_line = utils.decode_to_unicode(line.rstrip())
-      frameno_str, addr, binary, offset, arch = line_parser(line)
+      if is_lkl:
+        frameno_str, addr, binary, offset, arch = self._lkl_line_parser(line)
+        apk_offset = None
+      else:
+        frameno_str, addr, binary, offset, arch, apk_offset = (
+            self._parse_line_with_apk_offset(line))
       if not binary or not offset:
         symbolized_crash_stacktrace += '%s\n' % self.current_line
         continue
@@ -740,13 +765,16 @@ class SymbolizationLoop:
         # Assume that frame #0 is the first frame of new stack trace.
         self.frame_no = 0
       original_binary = binary
-      if self.binary_path_filter:
+      original_offset = offset
+      if self.binary_offset_filter:
+        binary, offset = self.binary_offset_filter(binary, offset, apk_offset)
+      elif self.binary_path_filter:
         binary = self.binary_path_filter(binary)
       symbolized_line = self.symbolize_address(addr, binary, offset, arch)
       if not symbolized_line:
         if original_binary != binary:
           symbolized_line = self.symbolize_address(addr, original_binary,
-                                                   offset, arch)
+                                                   original_offset, arch)
 
       if not symbolized_line:
         symbolized_crash_stacktrace += '%s\n' % self.current_line
@@ -792,6 +820,28 @@ def filter_binary_path(binary_path):
   return binary_path
 
 
+def filter_binary_and_offset(
+    binary_path: str,
+    offset: str,
+    apk_offset: str | None = None,
+) -> tuple[str, str]:
+  """Filters binary path and translates Android APK offsets to local ELFs.
+
+  Args:
+    binary_path: Binary path parsed from a stack trace frame.
+    offset: Hexadecimal offset parsed from ``(<binary>+<offset>)``.
+    apk_offset: Optional hexadecimal APK mmap offset from ``(offset 0x...)``.
+
+  Returns:
+    ``(local_binary_path, symbolizer_offset)`` tuple.
+  """
+  if environment.is_android() or environment.is_lkl_job():
+    return symbols_downloader.resolve_binary_and_offset(
+        binary_path, offset, apk_offset=apk_offset)
+
+  return filter_binary_path(binary_path), offset
+
+
 def symbolize_stacktrace(unsymbolized_crash_stacktrace,
                          enable_inline_frames=True):
   """Symbolize a crash stacktrace."""
@@ -828,7 +878,8 @@ def symbolize_stacktrace(unsymbolized_crash_stacktrace,
 
   loop = SymbolizationLoop(
       binary_path_filter=filter_binary_path,
-      dsym_hint_producer=chrome_dsym_hints)
+      dsym_hint_producer=chrome_dsym_hints,
+      binary_offset_filter=filter_binary_and_offset)
   symbolized_crash_stacktrace = unsymbolized_crash_stacktrace
   if environment.is_android_emulator():
     symbolized_crash_stacktrace = loop.process_trusty_stacktrace(

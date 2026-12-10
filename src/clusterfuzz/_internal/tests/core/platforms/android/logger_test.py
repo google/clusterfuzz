@@ -82,3 +82,32 @@ class FilterLogOutputTest(unittest.TestCase):
         logger.filter_log_output(
             'I/EXT4-fs (loop25)(  781): '
             'mounted filesystem without journal. Opts: (null)'))
+
+  def test_preserves_apk_offset_and_drops_build_id(self):
+    """Preserves (offset 0x...) on #NN pc frames while dropping (BuildId: ...)
+    and leaving frames without (offset ...) unchanged."""
+    raw_log = (
+        'F/DEBUG   ( 1234):       #00 pc 0x000000001ecd0ac2  '
+        '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk '
+        '(offset 0x58fc000) (BuildId: 3d729b7b2fd2ea9b)\n'
+        'F/DEBUG   ( 1234):       #01 pc 0000000000089abc  '
+        '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk '
+        '(offset 0x58FC000)\n'
+        'F/DEBUG   ( 1234):       #02 pc 0000000000045678  '
+        '/system/lib64/libc.so (abort+164) (BuildId: 1234abcd)\n'
+        'F/DEBUG   ( 1234):       #03 pc 00001234  /system/lib64/libfoo.so\n')
+    expected = ('--------- DEBUG (1234):\n'
+                '    #0 0x000000001ecd0ac2 '
+                '(/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk'
+                '+0x000000001ecd0ac2) (offset 0x58fc000)\n'
+                '    #1 0x0000000000089abc '
+                '(/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk'
+                '+0x0000000000089abc) (offset 0x58FC000)\n'
+                '    #2 0x0000000000045678 '
+                '(/system/lib64/libc.so+0x0000000000045678)\n'
+                '    #3 0x00001234 (/system/lib64/libfoo.so+0x00001234)\n')
+
+    actual = logger.filter_log_output(raw_log)
+
+    self.assertEqual(expected, actual)
+    self.assertEqual(0, self.mock.error.call_count)

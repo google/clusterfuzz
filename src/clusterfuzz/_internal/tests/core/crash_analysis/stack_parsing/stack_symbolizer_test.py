@@ -998,3 +998,114 @@ class DarwinMixedArchSymbolizerReuseTest(unittest.TestCase):
         '0x100001000', '/build/universal.dylib', '0x1000')
     sym_arm64e.symbolize.assert_called_once_with(
         '0x100002000', '/build/universal.dylib', '0x2000')
+
+
+class ApkOffsetSymbolizationTest(unittest.TestCase):
+  """Tests trailing (offset 0x...) parsing and binary_offset_filter wiring."""
+
+  def test_line_parser_preserves_5_tuple_and_extracts_anchored_apk_offset(self):
+    """_line_parser still returns the 5-tuple when trailing (offset 0x...) is
+    present, while _parse_line_with_apk_offset extracts only an immediately
+    adjacent (offset 0x...) suffix."""
+    loop = stack_symbolizer.SymbolizationLoop()
+    anchored_line = (
+        '    #0 0x1ecd0ac2 (/data/app/x/base.apk+0x1ecd0ac2) (offset 0x58fc000)'
+    )
+    unanchored_line = (
+        '    #1 0x1ecd0ac2 (/data/app/x/base.apk+0x1ecd0ac2) extra '
+        '(offset 0x58fc000)')
+
+    with mock.patch(
+        'clusterfuzz._internal.system.environment.get_host_cpu_arch',
+        return_value='x86_64'):
+      self.assertEqual(
+          ('0', '0x1ecd0ac2', '/data/app/x/base.apk', '0x1ecd0ac2', 'i386'),
+          loop._line_parser(anchored_line))  # pylint: disable=protected-access
+      self.assertEqual(('0', '0x1ecd0ac2', '/data/app/x/base.apk', '0x1ecd0ac2',
+                        'i386', '0x58fc000'),
+                       loop._parse_line_with_apk_offset(anchored_line))  # pylint: disable=protected-access
+      self.assertEqual(('1', '0x1ecd0ac2', '/data/app/x/base.apk', '0x1ecd0ac2',
+                        'i386', None),
+                       loop._parse_line_with_apk_offset(unanchored_line))  # pylint: disable=protected-access
+
+  def test_process_stacktrace_with_binary_offset_filter_end_to_end(self):
+    """SymbolizationLoop with binary_offset_filter translates APK frames with
+    and without (offset 0x...) and passes translated offsets to
+    symbolize_address."""
+    stacktrace = (
+        '    #0 0x1ecd0ac2 (/data/app/x/base.apk+0x1ecd0ac2) (offset 0x58fc000)\n'
+        '    #1 0x58fc0100 (/system/framework/framework.apk+0x100) (offset 0x1000)\n'
+        '    #2 0x58fc0200 (/data/app/x/base.apk+0x58fc0200)\n')
+    seen_calls = []
+
+    def fake_offset_filter(binary, offset, apk_offset):
+      seen_calls.append((binary, offset, apk_offset))
+      if binary == '/data/app/x/base.apk' and apk_offset == '0x58fc000':
+        return '/build/lib.unstripped/libchrome.so', '0x1ecd1ac2'
+      if binary == '/data/app/x/base.apk' and apk_offset is None:
+        return '/build/lib.unstripped/libchrome.so', '0x200'
+      return '', offset
+
+    loop = stack_symbolizer.SymbolizationLoop(
+        binary_offset_filter=fake_offset_filter)
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        side_effect=[
+            [
+                '0x1ecd0ac2 in InlineFn inline.h:1',
+                '0x1ecd0ac2 in CrashFn crash.cc:42',
+            ],
+            ['0x58fc0100 in'],
+            ['0x58fc0200 in AsanCaller main.cc:10'],
+        ]) as mock_symbolize:
+      actual = loop.process_stacktrace(stacktrace)
+
+    expected = ('    #0 0x1ecd0ac2 in InlineFn inline.h:1\n'
+                '    #1 0x1ecd0ac2 in CrashFn crash.cc:42\n'
+                '    #2 0x58fc0100 in\n'
+                '    #3 0x58fc0200 in AsanCaller main.cc:10\n')
+    self.assertEqual(expected, actual)
+    self.assertEqual([
+        ('/data/app/x/base.apk', '0x1ecd0ac2', '0x58fc000'),
+        ('/system/framework/framework.apk', '0x100', '0x1000'),
+        ('/data/app/x/base.apk', '0x58fc0200', None),
+    ], seen_calls)
+    self.assertEqual([
+        mock.call('0x1ecd0ac2', '/build/lib.unstripped/libchrome.so',
+                  '0x1ecd1ac2', mock.ANY),
+        mock.call('0x58fc0100', '', '0x100', mock.ANY),
+        mock.call('0x58fc0200', '/build/lib.unstripped/libchrome.so', '0x200',
+                  mock.ANY),
+    ], mock_symbolize.call_args_list)
+
+  def test_filter_binary_and_offset_delegation_by_platform(self):
+    """filter_binary_and_offset delegates to symbols_downloader on Android and
+    to filter_binary_path on non-Android platforms."""
+    with mock.patch(
+        'clusterfuzz._internal.system.environment.is_android',
+        return_value=True), mock.patch(
+            'clusterfuzz._internal.system.environment.is_lkl_job',
+            return_value=False), mock.patch(
+                'clusterfuzz._internal.platforms.android.symbols_downloader.'
+                'resolve_binary_and_offset',
+                return_value=('/build/lib.unstripped/libchrome.so',
+                              '0x4200')) as mock_resolve:
+      result = stack_symbolizer.filter_binary_and_offset(
+          '/data/app/x/base.apk', '0x100', apk_offset='0x4000')
+    self.assertEqual(('/build/lib.unstripped/libchrome.so', '0x4200'), result)
+    mock_resolve.assert_called_once_with(
+        '/data/app/x/base.apk', '0x100', apk_offset='0x4000')
+
+    with mock.patch(
+        'clusterfuzz._internal.system.environment.is_android',
+        return_value=False), mock.patch(
+            'clusterfuzz._internal.system.environment.is_lkl_job',
+            return_value=False), mock.patch(
+                'clusterfuzz._internal.crash_analysis.stack_parsing.'
+                'stack_symbolizer.filter_binary_path',
+                return_value='/local/foo.so') as mock_filter:
+      result = stack_symbolizer.filter_binary_and_offset(
+          '/local/foo.so', '0x100', apk_offset='0x4000')
+    self.assertEqual(('/local/foo.so', '0x100'), result)
+    mock_filter.assert_called_once_with('/local/foo.so')

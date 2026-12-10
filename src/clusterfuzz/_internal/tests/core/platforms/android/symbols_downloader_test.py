@@ -14,12 +14,15 @@
 """Tests for Android symbols_downloader."""
 
 import os
+import struct
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 from clusterfuzz._internal.crash_analysis.stack_parsing import stack_symbolizer
 from clusterfuzz._internal.platforms.android import adb
+from clusterfuzz._internal.platforms.android import logger
 from clusterfuzz._internal.platforms.android import symbols_downloader
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 
@@ -617,4 +620,564 @@ class UnstrippedAndApkMemberResolutionTest(unittest.TestCase):
     actual_path = symbols_downloader.filter_binary_path(
         '/data/app/org.chromium.chrome/base.apk!/lib/x86_64/libtarget.so')
     self.assertEqual(direct_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+
+def _build_synthetic_elf(
+    segments: list[tuple[int, int, int, int, int]],
+    is_64bit: bool = True,
+    little_endian: bool = True,
+) -> bytes:
+  """Builds a minimal valid ELF32 or ELF64 byte image with given phdrs.
+
+  Args:
+    segments: List of ``(p_type, p_offset, p_vaddr, p_filesz, p_flags)``.
+    is_64bit: True for ELF64, False for ELF32.
+    little_endian: True for ELFDATA2LSB, False for ELFDATA2MSB.
+
+  Returns:
+    Raw ELF bytes containing header and program header table.
+  """
+  ei_class = 2 if is_64bit else 1
+  ei_data = 1 if little_endian else 2
+  endian = '<' if little_endian else '>'
+  e_ident = b'\x7fELF' + bytes([ei_class, ei_data, 1, 0]) + b'\x00' * 8
+
+  if is_64bit:
+    ehdr_size = 64
+    phentsize = 56
+    ehdr = e_ident + struct.pack('%sHHIQQQIHHHHHH' % endian, 3, 62, 1, 0,
+                                 ehdr_size, 0, 0, ehdr_size, phentsize,
+                                 len(segments), 0, 0, 0)
+    phdrs = b''.join(
+        struct.pack('%sIIQQQQQQ' % endian, p_type, p_flags, p_offset, p_vaddr,
+                    p_vaddr, p_filesz, p_filesz, 0x1000)
+        for p_type, p_offset, p_vaddr, p_filesz, p_flags in segments)
+  else:
+    ehdr_size = 52
+    phentsize = 32
+    ehdr = e_ident + struct.pack('%sHHIIIIIHHHHHH' % endian, 3, 40, 1, 0,
+                                 ehdr_size, 0, 0, ehdr_size, phentsize,
+                                 len(segments), 0, 0, 0)
+    phdrs = b''.join(
+        struct.pack('%sIIIIIIII' % endian, p_type, p_offset, p_vaddr, p_vaddr,
+                    p_filesz, p_filesz, p_flags, 0x1000)
+        for p_type, p_offset, p_vaddr, p_filesz, p_flags in segments)
+  return ehdr + phdrs
+
+
+def _write_synthetic_apk(
+    apk_path: str,
+    entries: list[tuple[str, bytes, int, int]],
+) -> dict[str, int]:
+  """Writes a ZIP/APK with configurable local-header extra-field padding.
+
+  Clears ``ZipInfo.extra`` after ``writestr`` so the Central Directory matches
+  Android ``zipalign`` (where alignment padding lives only in the Local File
+  Header).
+
+  Args:
+    apk_path: Output APK file path.
+    entries: List of ``(filename, payload, compress_type, local_extra_len)``.
+
+  Returns:
+    Mapping from entry filename to its exact byte data offset in ``apk_path``.
+  """
+  data_offsets = {}
+  with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+    for filename, payload, compress_type, local_extra_len in entries:
+      zinfo = zipfile.ZipInfo(filename)
+      zinfo.compress_type = compress_type
+      zinfo.extra = b'\x00' * local_extra_len
+      apk_zip.writestr(zinfo, payload)
+      data_offsets[filename] = (
+          zinfo.header_offset + 30 + len(filename.encode('utf-8')) +
+          local_extra_len)
+      # Emulate zipalign: central directory has empty extra while local header
+      # keeps the alignment padding bytes.
+      zinfo.extra = b''
+  return data_offsets
+
+
+class ApkOffsetResolutionTest(unittest.TestCase):
+  """Tests offline Android APK offset resolution and ELF PT_LOAD translation."""
+
+  def setUp(self):
+    super().setUp()
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.adb.run_command',
+        ('fetch_artifact_get',
+         'clusterfuzz._internal.platforms.android.fetch_artifact.get'),
+        'clusterfuzz._internal.platforms.android.symbols_downloader.'
+        'ensure_system_symbols',
+    ])
+    self.mock.ensure_system_symbols.return_value = False
+
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.temp_dir = os.path.realpath(temp_dir.name)
+    self.build_dir = os.path.join(self.temp_dir, 'build')
+    self.symbols_dir = os.path.join(self.temp_dir, 'symbols')
+    os.makedirs(self.build_dir)
+    os.makedirs(self.symbols_dir)
+
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['SYMBOLS_DIR'] = self.symbols_dir
+    os.environ['UWORKER'] = 'True'
+    os.environ.pop('APP_PATH', None)
+    os.environ.pop('PKG_NAME', None)
+
+  def test_tombstone_convention_with_zipalign_padding_and_zero_delta_elf64(
+      self):
+    """Tombstone frame with (offset 0x...) resolves via Local File Header
+    extra-field padding to lib.unstripped/libchrome.so without subtracting
+    apk_offset from rel_pc."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    stripped_so = os.path.join(self.build_dir, 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+
+    # PT_LOAD with p_offset == p_vaddr == 0 covering [0, 0x10000).
+    elf_bytes = _build_synthetic_elf(
+        [(1, 0x0, 0x0, 0x10000, 0x5)], is_64bit=True, little_endian=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(elf_bytes)
+    with open(stripped_so, 'wb') as f:
+      f.write(b'stripped')
+
+    payload = b'\x7fELF' + b'\x00' * (0x8000 - 4)
+    offsets = _write_synthetic_apk(apk_path, [
+        ('AndroidManifest.xml', b'manifest', zipfile.ZIP_STORED, 0),
+        ('lib/x86_64/libchrome.so', payload, zipfile.ZIP_STORED, 37),
+    ])
+    so_data_offset = offsets['lib/x86_64/libchrome.so']
+    with zipfile.ZipFile(apk_path, 'r') as zf:
+      self.assertEqual(b'', zf.getinfo('lib/x86_64/libchrome.so').extra)
+    with open(apk_path, 'rb') as f:
+      f.seek(so_data_offset)
+      self.assertEqual(b'\x7fELF', f.read(4))
+
+    os.environ['APP_PATH'] = apk_path
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+
+    local_so, vaddr = symbols_downloader.resolve_binary_and_offset(
+        '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk',
+        '0x1234',
+        apk_offset=hex(so_data_offset))
+
+    self.assertEqual(unstripped_so, local_so)
+    self.assertEqual('0x1234', vaddr)
+    self.mock.run_command.assert_not_called()
+
+  def test_nonzero_intra_elf_mmap_offset_and_nonzero_vaddr_delta_elf64(self):
+    """Non-zero intra-ELF mmap offset adds (apk_offset - data_offset) + rel_pc
+    and translates through the executable PT_LOAD segment with non-zero
+    p_vaddr - p_offset delta."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+
+    # Two overlapping PT_LOADs at file offset 0x4100: non-exec RO segment and
+    # exec text segment with p_vaddr - p_offset == 0x2000.
+    elf_bytes = _build_synthetic_elf(
+        [
+            (1, 0x0, 0x0, 0x5000, 0x4),  # PF_R
+            (1, 0x4000, 0x6000, 0x4000, 0x5),  # PF_R | PF_X
+        ],
+        is_64bit=True,
+        little_endian=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(elf_bytes)
+
+    offsets = _write_synthetic_apk(apk_path, [
+        ('lib/x86_64/libchrome.so', b'\x00' * 0x8000, zipfile.ZIP_STORED, 16),
+    ])
+    so_data_offset = offsets['lib/x86_64/libchrome.so']
+    os.environ['APP_PATH'] = apk_path
+
+    # mmap starts at data_offset + 0x4000; rel_pc = 0x100 => file_offset 0x4100
+    # => PF_X PT_LOAD maps to 0x6000 + (0x4100 - 0x4000) = 0x6100.
+    local_so, vaddr = symbols_downloader.resolve_binary_and_offset(
+        '/data/app/org.chromium.chrome/base.apk',
+        '0x100',
+        apk_offset=hex(so_data_offset + 0x4000))
+
+    self.assertEqual(unstripped_so, local_so)
+    self.assertEqual('0x6100', vaddr)
+    self.mock.run_command.assert_not_called()
+
+  def test_asan_convention_and_elf32_little_and_big_endian(self):
+    """ASan APK-relative offset (apk_offset=None) subtracts data_offset and
+    translates ELF32 PT_LOAD segments for both little-endian and big-endian."""
+    for endian_name, little_endian in (('le', True), ('be', False)):
+      with self.subTest(endian=endian_name):
+        apk_path = os.path.join(self.build_dir, 'app_%s.apk' % endian_name)
+        so_name = 'libtest_%s.so' % endian_name
+        unstripped_so = os.path.join(self.build_dir, 'lib.unstripped', so_name)
+        os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+
+        # ELF32 with PT_LOAD: p_offset=0x1000, p_vaddr=0x2000, p_filesz=0x3000.
+        elf_bytes = _build_synthetic_elf(
+            [
+                (1, 0x0, 0x0, 0x1000, 0x4),
+                (1, 0x1000, 0x2000, 0x3000, 0x5),
+            ],
+            is_64bit=False,
+            little_endian=little_endian)
+        with open(unstripped_so, 'wb') as f:
+          f.write(elf_bytes)
+
+        offsets = _write_synthetic_apk(apk_path, [
+            ('lib/armeabi-v7a/%s' % so_name, b'\x00' * 0x4000,
+             zipfile.ZIP_STORED, 12),
+        ])
+        so_data_offset = offsets['lib/armeabi-v7a/%s' % so_name]
+        os.environ['APP_PATH'] = apk_path
+
+        # ASan offset = data_offset + 0x1250 => elf_file_offset = 0x1250
+        # => vaddr = 0x2000 + (0x1250 - 0x1000) = 0x2250.
+        local_so, vaddr = symbols_downloader.resolve_binary_and_offset(
+            '/data/app/org.chromium.chrome-1/base.apk',
+            hex(so_data_offset + 0x1250),
+            apk_offset=None)
+
+        self.assertEqual(unstripped_so, local_so)
+        self.assertEqual('0x2250', vaddr)
+    self.mock.run_command.assert_not_called()
+
+  def test_system_and_apex_apks_never_map_to_app_path_or_adb_pull(self):
+    """Non-/data/app APKs (/system, /apex, /product, /vendor) never map to
+    APP_PATH and return ('', offset) without invoking adb pull."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(_build_synthetic_elf([(1, 0x0, 0x0, 0x4000, 0x5)]))
+    offsets = _write_synthetic_apk(apk_path, [
+        ('lib/x86_64/libchrome.so', b'\x00' * 0x4000, zipfile.ZIP_STORED, 0),
+    ])
+    so_data_offset = offsets['lib/x86_64/libchrome.so']
+    os.environ['APP_PATH'] = apk_path
+
+    system_apks = [
+        '/system/framework/framework.apk',
+        '/system/app/WebView/base.apk',
+        '/apex/com.android.art/foo.apk',
+        '/product/priv-app/SomeApp/base.apk',
+        '/vendor/app/VendorApp/base.apk',
+    ]
+    for device_apk in system_apks:
+      with self.subTest(device_apk=device_apk):
+        local_so, returned_offset = (
+            symbols_downloader.resolve_binary_and_offset(
+                device_apk, '0x100', apk_offset=hex(so_data_offset)))
+        self.assertEqual('', local_so)
+        self.assertEqual('0x100', returned_offset)
+
+    self.mock.run_command.assert_not_called()
+
+  def test_wrong_package_base_apk_rejected_when_pkg_name_set(self):
+    """When PKG_NAME is set, another app's base.apk (including prefix-similar
+    package names) does not map to APP_PATH and never triggers adb pull."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(_build_synthetic_elf([(1, 0x0, 0x0, 0x4000, 0x5)]))
+    offsets = _write_synthetic_apk(apk_path, [
+        ('lib/x86_64/libchrome.so', b'\x00' * 0x4000, zipfile.ZIP_STORED, 0),
+    ])
+    so_data_offset = offsets['lib/x86_64/libchrome.so']
+    os.environ['APP_PATH'] = apk_path
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+
+    wrong_pkg_paths = [
+        '/data/app/~~abc==/com.other.app-1/base.apk',
+        '/data/app/org.chromium.chrome.canary-1/base.apk',
+        '/data/app/base.apk',
+    ]
+    for device_apk in wrong_pkg_paths:
+      with self.subTest(device_apk=device_apk):
+        local_so, returned_offset = (
+            symbols_downloader.resolve_binary_and_offset(
+                device_apk, '0x100', apk_offset=hex(so_data_offset)))
+        self.assertEqual('', local_so)
+        self.assertEqual('0x100', returned_offset)
+
+    self.mock.run_command.assert_not_called()
+
+  def test_split_apk_uses_build_dir_and_never_falls_back_to_app_path(self):
+    """split_*.apk resolves from BUILD_DIR by basename and never mis-maps to
+    APP_PATH when absent."""
+    base_apk = os.path.join(self.build_dir, 'ChromePublic.apk')
+    split_apk = os.path.join(self.build_dir, 'apks', 'split_chrome.apk')
+    os.makedirs(os.path.dirname(split_apk), exist_ok=True)
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libsplit.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(
+          _build_synthetic_elf([
+              (1, 0x0, 0x0, 0x1000, 0x4),
+              (1, 0x1000, 0x2000, 0x3000, 0x5),
+          ]))
+
+    base_offsets = _write_synthetic_apk(base_apk, [
+        ('lib/x86_64/libsplit.so', b'\x00' * 0x4000, zipfile.ZIP_STORED, 0),
+    ])
+    split_offsets = _write_synthetic_apk(split_apk, [
+        ('pad.txt', b'x' * 256, zipfile.ZIP_STORED, 0),
+        ('lib/x86_64/libsplit.so', b'\x00' * 0x4000, zipfile.ZIP_STORED, 20),
+    ])
+    os.environ['APP_PATH'] = base_apk
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+
+    # Present split_chrome.apk resolves from BUILD_DIR using its own offset.
+    local_so, vaddr = symbols_downloader.resolve_binary_and_offset(
+        '/data/app/~~abc==/org.chromium.chrome-1/split_chrome.apk',
+        '0x2200',
+        apk_offset=hex(split_offsets['lib/x86_64/libsplit.so']))
+    self.assertEqual(unstripped_so, local_so)
+    self.assertEqual('0x2200', vaddr)
+
+    # Absent split_missing.apk must NOT fall back to APP_PATH.
+    missing_so, missing_off = symbols_downloader.resolve_binary_and_offset(
+        '/data/app/~~abc==/org.chromium.chrome-1/split_missing.apk',
+        '0x2200',
+        apk_offset=hex(base_offsets['lib/x86_64/libsplit.so']))
+    self.assertEqual('', missing_so)
+    self.assertEqual('0x2200', missing_off)
+    self.mock.run_command.assert_not_called()
+
+  def test_unmatched_offset_compressed_so_and_out_of_bounds_return_empty(self):
+    """Compressed .so entries, unmatched offsets, and out-of-bounds rel_pc
+    return ('', offset) without invoking adb pull."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libstored.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(_build_synthetic_elf([(1, 0x0, 0x0, 0x1000, 0x5)]))
+
+    offsets = _write_synthetic_apk(apk_path, [
+        ('lib/x86_64/libcompressed.so', b'A' * 0x2000, zipfile.ZIP_DEFLATED, 0),
+        ('lib/x86_64/libstored.so', b'\x00' * 0x1000, zipfile.ZIP_STORED, 8),
+    ])
+    os.environ['APP_PATH'] = apk_path
+    device_apk = '/data/app/org.chromium.chrome/base.apk'
+
+    # Offset pointing inside compressed .so.
+    self.assertEqual(
+        ('', '0x10'),
+        symbols_downloader.resolve_binary_and_offset(
+            device_apk,
+            '0x10',
+            apk_offset=hex(offsets['lib/x86_64/libcompressed.so'])))
+    # Offset past end of APK.
+    self.assertEqual(('', '0x999999'),
+                     symbols_downloader.resolve_binary_and_offset(
+                         device_apk, '0x999999', apk_offset=None))
+    # Case A where (mmap_off - data_offset) + rel_pc exceeds file_size.
+    self.assertEqual(
+        ('', '0x1000'),
+        symbols_downloader.resolve_binary_and_offset(
+            device_apk,
+            '0x1000',
+            apk_offset=hex(offsets['lib/x86_64/libstored.so'] + 0x100)))
+    # Unsafe traversal APK path.
+    self.assertEqual(('', '0x10'),
+                     symbols_downloader.resolve_binary_and_offset(
+                         '/data/app/../base.apk',
+                         '0x10',
+                         apk_offset=hex(offsets['lib/x86_64/libstored.so'])))
+
+    self.mock.run_command.assert_not_called()
+
+  def test_apk_index_cache_invalidates_when_apk_file_replaced(self):
+    """Replacing the APK at the same path with new contents invalidates the
+    cached ZIP index and resolves using the updated .so offsets."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(_build_synthetic_elf([(1, 0x0, 0x0, 0x4000, 0x5)]))
+    os.environ['APP_PATH'] = apk_path
+    device_apk = '/data/app/org.chromium.chrome/base.apk'
+
+    # Revision 1 APK.
+    offsets_v1 = _write_synthetic_apk(apk_path, [
+        ('lib/x86_64/libchrome.so', b'\x00' * 0x2000, zipfile.ZIP_STORED, 4),
+    ])
+    local_so_v1, vaddr_v1 = symbols_downloader.resolve_binary_and_offset(
+        device_apk,
+        '0x50',
+        apk_offset=hex(offsets_v1['lib/x86_64/libchrome.so']))
+    self.assertEqual(unstripped_so, local_so_v1)
+    self.assertEqual('0x50', vaddr_v1)
+
+    # Replace APK at the exact same path with extra leading data shifting
+    # libchrome.so to a new offset and changing file size.
+    os.remove(apk_path)
+    offsets_v2 = _write_synthetic_apk(apk_path, [
+        ('padding.bin', b'P' * 0x3000, zipfile.ZIP_STORED, 0),
+        ('lib/x86_64/libchrome.so', b'\x00' * 0x2000, zipfile.ZIP_STORED, 12),
+    ])
+    self.assertNotEqual(offsets_v1['lib/x86_64/libchrome.so'],
+                        offsets_v2['lib/x86_64/libchrome.so'])
+
+    # Old offset no longer matches; new offset resolves cleanly.
+    self.assertEqual(('', '0x50'),
+                     symbols_downloader.resolve_binary_and_offset(
+                         device_apk,
+                         '0x50',
+                         apk_offset=hex(offsets_v1['lib/x86_64/libchrome.so'])))
+    local_so_v2, vaddr_v2 = symbols_downloader.resolve_binary_and_offset(
+        device_apk,
+        '0x70',
+        apk_offset=hex(offsets_v2['lib/x86_64/libchrome.so']))
+    self.assertEqual(unstripped_so, local_so_v2)
+    self.assertEqual('0x70', vaddr_v2)
+    self.mock.run_command.assert_not_called()
+
+  def test_non_apk_and_apk_member_paths_delegate_to_filter_binary_path(self):
+    """Non-.apk paths and apk!member paths delegate to filter_binary_path and
+    preserve the input offset unchanged."""
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb'):
+      pass
+
+    local_so, offset = symbols_downloader.resolve_binary_and_offset(
+        '/data/app/org.chromium.chrome/base.apk!/lib/x86_64/libchrome.so',
+        '0xDEAD',
+        apk_offset='0x1000')
+    self.assertEqual(unstripped_so, local_so)
+    self.assertEqual('0xDEAD', offset)
+    self.mock.run_command.assert_not_called()
+
+  def test_rejects_malicious_zip_member_filename_without_adb_pull(self):
+    """A STORED .so entry with a traversal member name (e.g. ../escape.so) is
+    rejected and returns ('', offset) without invoking adb pull."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped', 'escape.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(_build_synthetic_elf([(1, 0x0, 0x0, 0x2000, 0x5)]))
+
+    offsets = _write_synthetic_apk(apk_path, [
+        ('../escape.so', b'\x00' * 0x2000, zipfile.ZIP_STORED, 0),
+    ])
+    os.environ['APP_PATH'] = apk_path
+
+    local_so, offset = symbols_downloader.resolve_binary_and_offset(
+        '/data/app/org.chromium.chrome/base.apk',
+        '0x100',
+        apk_offset=hex(offsets['../escape.so']))
+
+    self.assertEqual('', local_so)
+    self.assertEqual('0x100', offset)
+    self.mock.run_command.assert_not_called()
+
+  def test_rosegment_elf_with_apk_offset_at_elf_start_preserves_vaddr(self):
+    """On a --rosegment ELF with apk_offset == data_offset, rel_pc is already an
+    ELF vaddr: preserves vaddr without double-adding p_vaddr - p_offset, accepts
+    valid vaddrs >= ZIP file_size inside PT_LOAD, and rejects out-of-range
+    vaddrs."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    # --rosegment layout: file_size = 0x5000, PT_LOAD[1] covers file offsets
+    # [0x1000, 0x5000) mapped to vaddrs [0x3000, 0x7000) (delta +0x2000).
+    with open(unstripped_so, 'wb') as f:
+      f.write(
+          _build_synthetic_elf([
+              (1, 0x0, 0x0, 0x1000, 0x4),
+              (1, 0x1000, 0x3000, 0x4000, 0x5),
+          ]))
+
+    offsets = _write_synthetic_apk(apk_path, [
+        ('lib/x86_64/libchrome.so', b'\x00' * 0x5000, zipfile.ZIP_STORED, 16),
+    ])
+    so_data_offset = offsets['lib/x86_64/libchrome.so']
+    os.environ['APP_PATH'] = apk_path
+    device_apk = '/data/app/org.chromium.chrome/base.apk'
+
+    # Valid vaddr inside PT_LOAD[1] is preserved directly (not shifted to 0x5234).
+    self.assertEqual((unstripped_so, '0x3234'),
+                     symbols_downloader.resolve_binary_and_offset(
+                         device_apk, '0x3234', apk_offset=hex(so_data_offset)))
+    # Valid vaddr >= file_size (0x6500 in [0x5000, 0x7000)) is accepted.
+    self.assertEqual((unstripped_so, '0x6500'),
+                     symbols_downloader.resolve_binary_and_offset(
+                         device_apk, '0x6500', apk_offset=hex(so_data_offset)))
+    # Out-of-range vaddr outside all PT_LOAD segments is rejected.
+    self.assertEqual(('', '0x7000'),
+                     symbols_downloader.resolve_binary_and_offset(
+                         device_apk, '0x7000', apk_offset=hex(so_data_offset)))
+    self.mock.run_command.assert_not_called()
+
+  def test_end_to_end_logger_and_symbolization_loop_with_synthetic_apk(self):
+    """Full offline pipeline: logger.filter_log_output preserves (offset 0x...)
+    and SymbolizationLoop with filter_binary_and_offset resolves both debuggerd
+    (apk_offset == data_offset) and Chrome StackTrace intra-ELF VMA
+    (apk_offset > data_offset) base.apk frames on a --rosegment ELF."""
+    apk_path = os.path.join(self.build_dir, 'ChromePublic.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped',
+                                 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb') as f:
+      f.write(
+          _build_synthetic_elf([
+              (1, 0x0, 0x0, 0x1000, 0x4),
+              (1, 0x1000, 0x3000, 0x4000, 0x5),
+          ]))
+
+    offsets = _write_synthetic_apk(apk_path, [
+        ('lib/x86_64/libchrome.so', b'\x00' * 0x5000, zipfile.ZIP_STORED, 24),
+    ])
+    so_data_offset = offsets['lib/x86_64/libchrome.so']
+    os.environ['APP_PATH'] = apk_path
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+
+    raw_log = (
+        'F/DEBUG   ( 1234):       #00 pc 0x0000000000003234  '
+        '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk '
+        '(offset %s) (BuildId: 3d729b7b2fd2ea9b)\n'
+        'F/chromium( 1234):       #01 pc 0x0000000000000234  '
+        '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk '
+        '(offset %s)\n' % (hex(so_data_offset), hex(so_data_offset + 0x1000)))
+    filtered_log = logger.filter_log_output(raw_log)
+
+    loop = stack_symbolizer.SymbolizationLoop(
+        binary_path_filter=stack_symbolizer.filter_binary_path,
+        binary_offset_filter=stack_symbolizer.filter_binary_and_offset)
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        side_effect=[
+            ['0x0000000000003234 in DebuggerdCrash chrome.cc:99'],
+            ['0x0000000000000234 in StackTraceCrash chrome.cc:99'],
+        ]) as mock_symbolize:
+      symbolized = loop.process_stacktrace(filtered_log)
+
+    self.assertEqual(
+        '--------- DEBUG (1234):\n'
+        '    #0 0x0000000000003234 in DebuggerdCrash chrome.cc:99\n'
+        '--------- chromium (1234):\n'
+        '    #1 0x0000000000000234 in StackTraceCrash chrome.cc:99\n',
+        symbolized)
+    # Both frames resolve to the same ELF vaddr 0x3234 in libchrome.so.
+    self.assertEqual([
+        mock.call('0x0000000000003234', unstripped_so, '0x3234', mock.ANY),
+        mock.call('0x0000000000000234', unstripped_so, '0x3234', mock.ANY),
+    ], mock_symbolize.call_args_list)
     self.mock.run_command.assert_not_called()
