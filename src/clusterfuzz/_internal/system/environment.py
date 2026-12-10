@@ -65,6 +65,14 @@ COMMON_SANITIZER_OPTIONS = {
     'use_sigaltstack': 1,
 }
 
+# ASan options that must stay set on Windows so CHECK failures always emit an
+# unsymbolized ASan report for offline llvm-symbolizer symbolization instead of
+# omitting the report or falling back to in-process DbgHelp symbolization.
+REQUIRED_WINDOWS_ASAN_OPTIONS = {
+    'handle_sigill': 1,
+    'symbolize': 0,
+}
+
 # CPU architectures whose binaries live in the default unsuffixed platform
 # resource directory (e.g., `resources/platform/mac`) rather than an
 # architecture-suffixed directory (e.g., `resources/platform/mac_arm64`).

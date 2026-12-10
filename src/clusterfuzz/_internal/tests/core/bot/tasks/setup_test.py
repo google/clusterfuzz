@@ -559,9 +559,11 @@ class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
     helpers.patch_environ(self)
     helpers.patch(self, [
         'clusterfuzz._internal.metrics.logs.error',
+        'clusterfuzz._internal.system.environment.platform',
         'clusterfuzz._internal.system.environment.'
         'reset_current_memory_tool_options',
     ])
+    self.mock.platform.return_value = 'LINUX'
     self.testcase = data_types.Testcase()
 
   def test_no_env(self):
@@ -693,6 +695,68 @@ class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
     self.assertNotIn('ASAN_OPTIONS', os.environ)
     self.mock.error.assert_not_called()
     self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_windows_pins_required_asan_options(self):
+    """Test that Windows fills in missing handle_sigill=1 and symbolize=0 when
+    loading stored ASAN_OPTIONS on an ASan job while preserving explicit
+    overrides."""
+    cases = [
+        ({}, 'handle_sigill=1:symbolize=0'),
+        ({
+            'redzone': 64
+        }, 'handle_sigill=1:redzone=64:symbolize=0'),
+        ({
+            'redzone': 64,
+            'symbolize': 1
+        }, 'handle_sigill=1:redzone=64:symbolize=1'),
+        ({
+            'redzone': 64,
+            'symbolize': 1,
+            'handle_sigill': 0
+        }, 'handle_sigill=0:redzone=64:symbolize=1'),
+    ]
+    self.mock.platform.return_value = 'WINDOWS'
+    environment.set_value('JOB_NAME', 'libfuzzer_chrome_asan')
+    for stored_options, expected in cases:
+      with self.subTest(stored_options=stored_options):
+        os.environ.pop('ASAN_OPTIONS', None)
+        self.testcase.set_metadata(
+            'env', {'ASAN_OPTIONS': stored_options}, update_testcase=False)
+        setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+        self.assertEqual(expected, os.environ['ASAN_OPTIONS'])
+        self.mock.error.assert_not_called()
+        self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_windows_pins_asan_options_when_missing_from_env(self):
+    """Test that Windows fills in missing required ASAN_OPTIONS when env
+    metadata omits ASAN_OPTIONS on an ASan job, without affecting non-ASan
+    jobs."""
+    self.mock.platform.return_value = 'WINDOWS'
+    environment.set_value('JOB_NAME', 'libfuzzer_chrome_asan')
+    self.testcase.set_metadata(
+        'env', {'UBSAN_OPTIONS': {
+            'halt_on_error': 1
+        }}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('halt_on_error=1', os.environ['UBSAN_OPTIONS'])
+    self.assertEqual('handle_sigill=1:symbolize=0', os.environ['ASAN_OPTIONS'])
+
+    os.environ['ASAN_OPTIONS'] = 'symbolize=1'
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('handle_sigill=1:symbolize=1', os.environ['ASAN_OPTIONS'])
+
+    os.environ.pop('ASAN_OPTIONS', None)
+    environment.set_value('JOB_NAME', 'windows_ubsan_chrome')
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+
+    # A non-ASan Windows job (e.g. a UBSan variant task) replaying an ASan
+    # testcase with empty stored ASAN_OPTIONS should unset ASAN_OPTIONS.
+    os.environ['ASAN_OPTIONS'] = 'redzone=64'
+    self.testcase.set_metadata(
+        'env', {'ASAN_OPTIONS': {}}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
 
 
 @test_utils.with_cloud_emulators('datastore')

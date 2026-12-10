@@ -152,7 +152,12 @@ def _setup_memory_tools_environment(testcase):
     logs.error('Ignoring testcase env metadata that is not a dict.')
     env = {}
 
+  job_name = environment.get_value('JOB_NAME') or testcase.job_type
+  is_windows_asan_job = (
+      environment.platform() == 'WINDOWS' and bool(job_name) and
+      environment.get_memory_tool_name(job_name) == 'ASAN')
   options_applied = False
+  asan_options_applied = False
   for options_name, options_value in env.items():
     if not environment.is_memory_tool_options_variable(options_name):
       logs.error('Ignoring unexpected variable in testcase env metadata: '
@@ -163,6 +168,15 @@ def _setup_memory_tools_environment(testcase):
       logs.error(f'Ignoring {options_name} in testcase env metadata: the '
                  'options are not a dict.')
       continue
+
+    if is_windows_asan_job and options_name == 'ASAN_OPTIONS':
+      # Fill in missing required Windows ASan options for existing testcases
+      # whose stored env metadata previously stripped them during minimization,
+      # while preserving any explicit overrides (e.g. ADDITIONAL_ASAN_OPTIONS).
+      options_value = {
+          **environment.REQUIRED_WINDOWS_ASAN_OPTIONS,
+          **options_value,
+      }
 
     if not options_value:
       environment.remove_key(options_name)
@@ -177,10 +191,18 @@ def _setup_memory_tools_environment(testcase):
       continue
 
     options_applied = True
+    if options_name == 'ASAN_OPTIONS':
+      asan_options_applied = True
 
   if not options_applied:
     environment.reset_current_memory_tool_options(
         redzone_size=testcase.redzone, disable_ubsan=testcase.disable_ubsan)
+  elif is_windows_asan_job and not asan_options_applied:
+    asan_options = {
+        **environment.REQUIRED_WINDOWS_ASAN_OPTIONS,
+        **environment.get_memory_tool_options('ASAN_OPTIONS', {}),
+    }
+    environment.set_memory_tool_options('ASAN_OPTIONS', asan_options)
 
 
 def prepare_environment_for_testcase(testcase):
