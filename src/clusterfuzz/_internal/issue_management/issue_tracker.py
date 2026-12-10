@@ -184,6 +184,11 @@ class Issue:
     raise NotImplementedError
 
   @property
+  def non_accountable_ccs(self):
+    """Non-accountable CC list; defaults to ccs when trackers do not split."""
+    return self.ccs
+
+  @property
   def collaborators(self):
     """The issue collaborator list."""
     return ()

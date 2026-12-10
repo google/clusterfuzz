@@ -1067,6 +1067,7 @@ class IssueFilerTests(unittest.TestCase):
       all_non_accountable_ccs=None,
       security_non_accountable_ccs=None,
       non_security_non_accountable_ccs=None,
+      fallback_component=None,
   ):
     """Builds an OSS-Fuzz Google Issue Tracker policy for CC tests."""
     all_section = {
@@ -1090,7 +1091,7 @@ class IssueFilerTests(unittest.TestCase):
       non_security_section['non_accountable_ccs'] = list(
           non_security_non_accountable_ccs)
 
-    return issue_tracker_policy.IssueTrackerPolicy({
+    policy_data = {
         'status': {
             'assigned': 'ASSIGNED',
             'duplicate': 'DUPLICATE',
@@ -1121,7 +1122,10 @@ class IssueFilerTests(unittest.TestCase):
         'existing': {
             'labels': ['Stability-%SANITIZER%'],
         },
-    })
+    }
+    if fallback_component is not None:
+      policy_data['fallback_component'] = fallback_component
+    return issue_tracker_policy.IssueTrackerPolicy(policy_data)
 
   def test_oss_fuzz_non_accountable_ccs_no_maintainers(self):
     """Tests non-accountable CC without maintainers skips disclosure."""
@@ -1198,7 +1202,8 @@ class IssueFilerTests(unittest.TestCase):
 
     self.mock.get.return_value = self._make_oss_fuzz_git_policy(
         all_non_accountable_ccs=[NON_ACCOUNTABLE_CC],
-        security_non_accountable_ccs=[SECURITY_NON_ACCOUNTABLE_CC])
+        security_non_accountable_ccs=[SECURITY_NON_ACCOUNTABLE_CC],
+        non_security_non_accountable_ccs=['bug-observer@example.com'])
     issue_tracker, mock_client = self._build_mock_google_issue_tracker(
         'oss-fuzz', MOCK_COMPONENT_ID)
 
@@ -1208,7 +1213,10 @@ class IssueFilerTests(unittest.TestCase):
 
     body = mock_client.issues.return_value.create.call_args[1]['body']
     issue_state = body['issueState']
-    self.assertEqual([{'emailAddress': NON_ACCOUNTABLE_CC}], issue_state['ccs'])
+    self.assertCountEqual(
+        [NON_ACCOUNTABLE_CC, 'bug-observer@example.com'],
+        [cc['emailAddress'] for cc in issue_state['ccs']],
+    )
     self.assertEqual(IssueAccessLevel.LIMIT_NONE,
                      issue_state['accessLimit']['accessLevel'])
     custom_fields = self._get_custom_fields_by_id(issue_state)
@@ -1304,7 +1312,7 @@ class IssueFilerTests(unittest.TestCase):
         },
         'all': {
             'status': 'new',
-            'labels': ['1679217'],
+            'labels': ['12345'],
         },
         'non_security': {
             'labels': ['Type-Bug'],
@@ -1345,6 +1353,187 @@ class IssueFilerTests(unittest.TestCase):
                           [cc['emailAddress'] for cc in issue_state['ccs']])
     self.assertEqual(IssueAccessLevel.LIMIT_VIEW,
                      issue_state['accessLimit']['accessLevel'])
+
+  def test_oss_fuzz_all_invalid_gaia_maintainers_fails_closed(self):
+    """Tests all-invalid maintainers fail closed even with valid bot CC."""
+    self.mock.get.return_value = self._make_oss_fuzz_git_policy(
+        all_non_accountable_ccs=[NON_ACCOUNTABLE_CC])
+    issue_tracker, mock_client = self._build_mock_google_issue_tracker(
+        'oss-fuzz', MOCK_COMPONENT_ID)
+    issue_tracker._execute.side_effect = git_issue_tracker.IssueTrackerError(
+        '400: User user@example.com does not have a GAIA account.')
+
+    with self.assertRaises(git_issue_tracker.IssueTrackerError):
+      issue_filer.file_issue(self.testcase2_security, issue_tracker)
+
+    mock_client.issues.return_value.create.assert_called_once()
+    self.assertIsNone(self.testcase2_security.bug_information)
+
+  def test_oss_fuzz_partial_invalid_gaia_maintainer_preserves_security(self):
+    """Tests partial invalid-GAIA maintainer retry preserves LIMIT_VIEW."""
+    self.mock.get.return_value = self._make_oss_fuzz_git_policy(
+        all_non_accountable_ccs=[NON_ACCOUNTABLE_CC])
+    issue_tracker, mock_client = self._build_mock_google_issue_tracker(
+        'oss-fuzz', MOCK_COMPONENT_ID)
+    issue_tracker._execute.side_effect = [
+        git_issue_tracker.IssueTrackerError(
+            '400: User bad@example.org does not have a GAIA account.'),
+        {
+            'issueId': MOCK_ISSUE_ID,
+            'issueState': {
+                'componentId': MOCK_COMPONENT_ID,
+                'type': 'VULNERABILITY',
+            },
+        },
+    ]
+
+    _, exception = issue_filer.file_issue(
+        self.testcase2_security,
+        issue_tracker,
+        additional_ccs=['Bad@Example.org'],
+    )
+    self.assertIsNone(exception)
+    self.assertEqual(2, mock_client.issues.return_value.create.call_count)
+
+    body = mock_client.issues.return_value.create.call_args_list[1][1]['body']
+    issue_state = body['issueState']
+    self.assertCountEqual(
+        ['user@example.com', NON_ACCOUNTABLE_CC],
+        [cc['emailAddress'] for cc in issue_state['ccs']],
+    )
+    self.assertEqual('VULNERABILITY', issue_state['type'])
+    self.assertEqual(IssueAccessLevel.LIMIT_VIEW,
+                     issue_state['accessLimit']['accessLevel'])
+    custom_fields = self._get_custom_fields_by_id(issue_state)
+    self.assertIn(git_issue_tracker._OSS_FUZZ_REPORTED_CUSTOM_FIELD_ID,
+                  custom_fields)
+    self.assertIn(DEADLINE_NOTE, body['issueComment']['comment'])
+
+  def test_oss_fuzz_zero_maintainers_invalid_non_accountable_cc_retries(self):
+    """Tests invalid non-accountable CC retry keeps LIMIT_VIEW."""
+    self.mock.get.return_value = self._make_oss_fuzz_git_policy(
+        all_non_accountable_ccs=[NON_ACCOUNTABLE_CC])
+    issue_tracker, mock_client = self._build_mock_google_issue_tracker(
+        'oss-fuzz', MOCK_COMPONENT_ID)
+    issue_tracker._execute.side_effect = [
+        git_issue_tracker.IssueTrackerError(
+            f'400: User {NON_ACCOUNTABLE_CC} does not have a GAIA account.'),
+        {
+            'issueId': MOCK_ISSUE_ID,
+            'issueState': {
+                'componentId': MOCK_COMPONENT_ID,
+                'type': 'VULNERABILITY',
+            },
+        },
+    ]
+
+    _, exception = issue_filer.file_issue(self.testcase1_security,
+                                          issue_tracker)
+    self.assertIsNone(exception)
+    self.assertEqual(2, mock_client.issues.return_value.create.call_count)
+
+    body = mock_client.issues.return_value.create.call_args_list[1][1]['body']
+    issue_state = body['issueState']
+    self.assertEqual([], issue_state['ccs'])
+    self.assertEqual('VULNERABILITY', issue_state['type'])
+    self.assertEqual(IssueAccessLevel.LIMIT_VIEW,
+                     issue_state['accessLimit']['accessLevel'])
+    custom_fields = self._get_custom_fields_by_id(issue_state)
+    self.assertNotIn(git_issue_tracker._OSS_FUZZ_REPORTED_CUSTOM_FIELD_ID,
+                     custom_fields)
+    self.assertNotIn(DEADLINE_NOTE, body['issueComment']['comment'])
+
+  def test_fallback_component_retry_preserves_limit_view_and_metadata(self):
+    """Tests fallback_component second save preserves LIMIT_VIEW and CCs."""
+    self.testcase2_security.set_metadata('issue_components',
+                                         'Invalid>Component')
+    self.mock.get.return_value = self._make_oss_fuzz_git_policy(
+        all_non_accountable_ccs=[NON_ACCOUNTABLE_CC],
+        fallback_component='Fallback>Component',
+    )
+    issue_tracker, mock_client = self._build_mock_google_issue_tracker(
+        'oss-fuzz', MOCK_COMPONENT_ID)
+    issue_tracker._execute.side_effect = [
+        git_issue_tracker.IssueTrackerError('400: Invalid component tag'),
+        {
+            'issueId': MOCK_ISSUE_ID,
+            'issueState': {
+                'componentId': MOCK_COMPONENT_ID,
+                'type': 'VULNERABILITY',
+            },
+        },
+    ]
+
+    _, recovered = issue_filer.file_issue(
+        self.testcase2_security,
+        issue_tracker,
+        security_severity=data_types.SecuritySeverity.HIGH,
+    )
+    self.assertIsInstance(recovered, git_issue_tracker.IssueTrackerError)
+    self.assertEqual(2, mock_client.issues.return_value.create.call_count)
+
+    first_body = mock_client.issues.return_value.create.call_args_list[0][1][
+        'body']
+    first_cf = self._get_custom_fields_by_id(first_body['issueState'])
+    self.assertEqual(
+        {
+            'values': ['Invalid>Component']
+        },
+        first_cf[git_issue_tracker._CHROMIUM_COMPONENT_TAGS_CUSTOM_FIELD_ID][
+            'repeatedEnumValue'],
+    )
+
+    body = mock_client.issues.return_value.create.call_args_list[1][1]['body']
+    issue_state = body['issueState']
+    self.assertCountEqual(
+        ['user@example.com', NON_ACCOUNTABLE_CC],
+        [cc['emailAddress'] for cc in issue_state['ccs']],
+    )
+    self.assertEqual('VULNERABILITY', issue_state['type'])
+    self.assertEqual('P2', issue_state['priority'])
+    self.assertEqual('S1', issue_state['severity'])
+    self.assertEqual(IssueAccessLevel.LIMIT_VIEW,
+                     issue_state['accessLimit']['accessLevel'])
+    custom_fields = self._get_custom_fields_by_id(issue_state)
+    self.assertIn(git_issue_tracker._OSS_FUZZ_REPORTED_CUSTOM_FIELD_ID,
+                  custom_fields)
+    self.assertEqual(
+        {
+            'values': ['Fallback>Component']
+        },
+        custom_fields[
+            git_issue_tracker._CHROMIUM_COMPONENT_TAGS_CUSTOM_FIELD_ID][
+                'repeatedEnumValue'],
+    )
+
+  def test_fallback_component_with_all_invalid_maintainers_fails_closed(self):
+    """Tests fallback_component still fails closed when all maintainers bad."""
+    self.mock.get.return_value = self._make_oss_fuzz_git_policy(
+        all_non_accountable_ccs=[NON_ACCOUNTABLE_CC],
+        fallback_component='Fallback>Component',
+    )
+    issue_tracker, mock_client = self._build_mock_google_issue_tracker(
+        'oss-fuzz', MOCK_COMPONENT_ID)
+    issue_tracker._execute.side_effect = git_issue_tracker.IssueTrackerError(
+        '400: User user@example.com does not have a GAIA account.')
+
+    with self.assertRaises(git_issue_tracker.IssueTrackerError):
+      issue_filer.file_issue(self.testcase2_security, issue_tracker)
+
+    self.assertEqual(2, mock_client.issues.return_value.create.call_count)
+    self.assertIsNone(self.testcase2_security.bug_information)
+
+  def test_monorail_non_accountable_ccs_no_maintainers(self):
+    """Tests base Issue.non_accountable_ccs fallback on Monorail issues."""
+    self.mock.get.return_value = self._make_oss_fuzz_git_policy(
+        all_non_accountable_ccs=[NON_ACCOUNTABLE_CC])
+    issue_tracker = monorail.IssueTracker(IssueTrackerManager('oss-fuzz'))
+
+    issue_filer.file_issue(self.testcase1_security, issue_tracker)
+    filed_issue = issue_tracker._itm.last_issue
+    self.assertEqual([NON_ACCOUNTABLE_CC], filed_issue.cc)
+    self.assertNotIn('Reported-2016-01-01', filed_issue.labels)
+    self.assertNotIn(DEADLINE_NOTE, filed_issue.body)
 
 
 class MemoryToolLabelsTest(unittest.TestCase):

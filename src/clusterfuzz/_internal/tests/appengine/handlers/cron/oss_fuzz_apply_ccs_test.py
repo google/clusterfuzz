@@ -14,10 +14,13 @@
 """oss_fuzz_apply_ccs tests."""
 import datetime
 import unittest
+from unittest import mock
 
 from clusterfuzz._internal.cron import oss_fuzz_apply_ccs
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.issue_management import monorail
+from clusterfuzz._internal.issue_management.google_issue_tracker import \
+    issue_tracker as git_issue_tracker
 from clusterfuzz._internal.issue_management.monorail.issue import Issue
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
@@ -139,3 +142,65 @@ class OssFuzzApplyCcsTest(unittest.TestCase):
         'user2@example.com',
     ])
     self.assertEqual(issue_1340.comment, '')
+
+  def test_execute_google_issue_tracker_invalid_gaia_preserves_bot_cc(self):
+    """Tests cron on Google Issue Tracker skips invalid CC and keeps bot CC."""
+    data_types.Job(name='git_job', environment_string='').put()
+    for email in ('user@example.com', 'user2@example.com',
+                  'bad-user@example.org'):
+      data_types.ExternalUserPermission(
+          email=email,
+          entity_name='git_job',
+          entity_kind=data_types.PermissionEntityKind.JOB,
+          is_prefix=False,
+          auto_cc=data_types.AutoCCType.ALL).put()
+
+    for tc in data_types.Testcase.query():
+      tc.key.delete()
+    data_types.Testcase(
+        open=True,
+        status='Processed',
+        bug_information='1337',
+        job_type='git_job').put()
+
+    mock_client = mock.Mock()
+    tracker = git_issue_tracker.IssueTracker('oss-fuzz', mock_client, {
+        'default_component_id': '1337',
+        'url': 'https://example.com/issues',
+    })
+    base_issue_data = {
+        'issueId': '1337',
+        'issueState': {
+            'componentId':
+                '1337',
+            'status':
+                'NEW',
+            'ccs': [{
+                'emailAddress': 'non-accountable@example.com',
+                'userGaiaStatus': 'ACTIVE',
+            }],
+        },
+    }
+    mock_client.issues().modify().execute.side_effect = [
+        git_issue_tracker.IssueTrackerError(
+            '400: User bad-user@example.org does not have a GAIA account.'),
+        base_issue_data,
+    ]
+    mock_client.issues().get().execute.return_value = base_issue_data
+    mock_client.issues().modify.reset_mock()
+
+    git_issue = git_issue_tracker.Issue(base_issue_data, False, tracker)
+    self.mock.get_issue_tracker_for_testcase.return_value = tracker
+    self.mock.get_original_issue.side_effect = None
+    self.mock.get_original_issue.return_value = git_issue
+
+    self.assertTrue(oss_fuzz_apply_ccs.main())
+
+    self.assertEqual(2, mock_client.issues().modify.call_count)
+    retry_body = mock_client.issues().modify.call_args_list[1][1]['body']
+    self.assertCountEqual(
+        ['user@example.com', 'user2@example.com'],
+        [cc['emailAddress'] for cc in retry_body['add']['ccs']],
+    )
+    self.assertEqual({}, retry_body['remove'])
+    self.assertIn('non-accountable@example.com', git_issue.ccs)

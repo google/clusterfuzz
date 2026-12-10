@@ -222,3 +222,23 @@ class IssueTrackerPolicyTest(unittest.TestCase):
             all_section={'non_accountable_ccs': bad_value})
         with self.assertRaises(issue_tracker_policy.ConfigurationError):
           policy.get_new_issue_properties(is_security=True, is_crash=True)
+
+  def test_non_accountable_ccs_rejects_invalid_security_and_non_security(self):
+    """Verifies section-scoped non_accountable_ccs fail closed on bad types."""
+    sec_policy = self._make_policy(
+        security_section={'non_accountable_ccs': 'sec-bot@example.com'})
+    with self.assertRaises(issue_tracker_policy.ConfigurationError):
+      sec_policy.get_new_issue_properties(is_security=True, is_crash=True)
+
+    non_sec_policy = self._make_policy(
+        non_security_section={'non_accountable_ccs': ['']})
+    with self.assertRaises(issue_tracker_policy.ConfigurationError):
+      non_sec_policy.get_new_issue_properties(is_security=False, is_crash=True)
+
+  def test_existing_issue_properties_excludes_all_non_accountable_ccs(self):
+    """Verifies get_existing_issue_properties does not inherit new-issue CCs."""
+    policy = self._make_policy(
+        all_section={'non_accountable_ccs': ['bot@example.com']})
+    existing_props = policy.get_existing_issue_properties()
+    self.assertEqual([], existing_props.non_accountable_ccs)
+    self.assertEqual([], existing_props.ccs)
