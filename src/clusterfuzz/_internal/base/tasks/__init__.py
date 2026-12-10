@@ -1224,7 +1224,9 @@ def get_task_completion_deadline() -> float:
       environment.get_value_string('TASK_NAME'))
   upload_expiration = environment.get_value(
       'UWORKER_UPLOAD_EXPIRATION_TIMESTAMP')
-  if upload_expiration is not None:
+  if (isinstance(upload_expiration,
+                 (int, float)) and not isinstance(upload_expiration, bool) and
+      math.isfinite(upload_expiration)):
     end_time = min(end_time, upload_expiration)
   return end_time - TASK_COMPLETION_BUFFER
 
