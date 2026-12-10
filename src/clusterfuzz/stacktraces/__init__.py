@@ -74,25 +74,6 @@ class CrashInfo:
     self.is_trusty = False
 
 
-def _find_last_asan_report_with_frames(lines: list[str]) -> int:
-  """Return the index of the last ASan error header that has stack frames."""
-  current_header_idx = -1
-  last_header_with_frames_idx = -1
-  for idx, line in enumerate(lines):
-    if len(line) > 1024**2 or ':INFO:CONSOLE' in line:
-      continue
-    if 'Sanitizer' in line and ASAN_REGEX.match(line):
-      current_header_idx = idx
-    elif current_header_idx != -1:
-      if ('SUMMARY:' in line or '==ABORTING' in line or
-          utils.sub_string_exists_in(STATE_STOP_MARKERS, line)):
-        current_header_idx = -1
-      elif '#' in line and SAN_STACK_FRAME_REGEX.match(line):
-        last_header_with_frames_idx = current_header_idx
-        current_header_idx = -1
-  return last_header_with_frames_idx
-
-
 def _filter_stack_frame(stack_frame):
   """Filter stack frame."""
   # Filter out anonymous namespaces.
@@ -169,6 +150,47 @@ class StackParser:
       return True
 
     return False
+
+  def _has_usable_asan_frame(self, line: str) -> bool:
+    """Return True if |line| is a symbolized ASan frame not ignored."""
+    match = SAN_STACK_FRAME_REGEX.match(line)
+    if not match:
+      return False
+
+    frame = match.group(3).strip()
+    for regex in STRIP_STRUCTURE_REGEXES:
+      structure_match = regex.match(frame)
+      if structure_match:
+        frame = structure_match.group(1)
+        break
+
+    frame_struct = SAN_STACK_FRAME_SPEC.parse_stack_frame(match)
+    if not frame_struct or not frame_struct.function_name:
+      return False
+
+    frame = llvm_test_one_input_override(frame, frame_struct)
+    return not self.ignore_stack_frame(frame)
+
+  def _find_last_asan_report_with_frames(self,
+                                         lines: list[str],
+                                         start_idx: int = 0) -> int:
+    """Return the index of the last ASan error header with a usable frame."""
+    current_header_idx = -1
+    last_header_with_frames_idx = -1
+    for idx in range(start_idx, len(lines)):
+      line = lines[idx]
+      if len(line) > 1024**2 or ':INFO:CONSOLE' in line:
+        continue
+      if 'Sanitizer' in line and ASAN_REGEX.match(line):
+        current_header_idx = idx
+      elif current_header_idx != -1:
+        if ('SUMMARY:' in line or '==ABORTING' in line or
+            utils.sub_string_exists_in(STATE_STOP_MARKERS, line)):
+          current_header_idx = -1
+        elif '#' in line and self._has_usable_asan_frame(line):
+          last_header_with_frames_idx = current_header_idx
+          current_header_idx = -1
+    return last_header_with_frames_idx
 
   def get_rank(self, crash_type):
     """Return the assignment rank of a given crash type."""
@@ -464,8 +486,7 @@ class StackParser:
     if state.is_python:
       split_crash_stacktrace = reverse_python_stacktrace(split_crash_stacktrace)
 
-    last_asan_report_idx = _find_last_asan_report_with_frames(
-        split_crash_stacktrace)
+    last_asan_report_idx = None
 
     for line_idx, line in enumerate(split_crash_stacktrace):
       if should_ignore_line_for_crash_processing(line, state):
@@ -1323,20 +1344,24 @@ class StackParser:
         continue
 
       # Chrome symbolized stack frame regex (Windows only).
-      # When an ASan report with stack frames follows, skip Chromium's
-      # in-process DbgHelp frames so crash states come from the ASan report
-      # consistently across Windows versions and SDK rolls.
-      if line_idx < last_asan_report_idx:
-        if CHROME_WIN_STACK_FRAME_REGEX.match(line):
+      # When a symbolized ASan report with surviving stack frames follows, skip
+      # Chromium's in-process DbgHelp frames so crash states come from the ASan
+      # report consistently across Windows versions and SDK rolls.
+      if CHROME_WIN_STACK_FRAME_REGEX.match(line):
+        if self.symbolized:
+          if last_asan_report_idx is None:
+            last_asan_report_idx = self._find_last_asan_report_with_frames(
+                split_crash_stacktrace, start_idx=line_idx + 1)
+          if line_idx < last_asan_report_idx:
+            continue
+        if self.add_frame_on_match(
+            CHROME_WIN_STACK_FRAME_REGEX,
+            line,
+            state,
+            group='function',
+            frame_spec=CHROME_WIN_STACK_FRAME_SPEC,
+            frame_override_func=llvm_test_one_input_override):
           continue
-      elif self.add_frame_on_match(
-          CHROME_WIN_STACK_FRAME_REGEX,
-          line,
-          state,
-          group='function',
-          frame_spec=CHROME_WIN_STACK_FRAME_SPEC,
-          frame_override_func=llvm_test_one_input_override):
-        continue
 
       if state.found_java_exception:
         if (state.crash_type in [

@@ -4460,8 +4460,8 @@ class StackAnalyzerTestcase(unittest.TestCase):
         'class std::__Cr::allocator<char>> const &) const')
 
   def test_check_failure_chrome_win_fallback_when_asan_report_incomplete(self):
-    """Tests fallback to Chromium's Windows stack when ASan has no frames or
-    precedes a later crash."""
+    """Tests fallback to Chromium's Windows stack when ASan has no usable
+    frames, is parsed unsymbolized, or precedes a later crash."""
     chrome_win_stack = (
         '[1124/191655.767:FATAL:url\\gurl_fuzzer.cc:32] '
         'Check failed: spec == recanonicalized.spec();\n'
@@ -4469,15 +4469,42 @@ class StackAnalyzerTestcase(unittest.TestCase):
         '(url\\gurl_fuzzer.cc:32)\n'
         '\tgurl_fuzzer!LLVMFuzzerTestOneInput [0x7ff7c1a8223e+42e] '
         '(url\\gurl_fuzzer.cc:48)\n')
+    expected_fallback_state = (
+        'spec == recanonicalized.spec() in gurl_fuzzer.cc\n'
+        'CheckIdempotency\ngurl_fuzzer.cc\n')
     truncated_asan = (
         chrome_win_stack +
         '==3396==ERROR: AddressSanitizer: breakpoint on unknown address '
         '0x7ff7c1c55582\n'
         '==3396==ABORTING\n')
     parsed = StackParser().parse(truncated_asan)
-    self.assertEqual(
-        parsed.crash_state, 'spec == recanonicalized.spec() in gurl_fuzzer.cc\n'
-        'CheckIdempotency\ngurl_fuzzer.cc\n')
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
+
+    unsymbolized_asan = (
+        chrome_win_stack +
+        '==3396==ERROR: AddressSanitizer: breakpoint on unknown address '
+        '0x7ff7c1c55582\n'
+        '    #0 0x7ff7c1c55581  '
+        '(c:\\clusterfuzz\\bot\\builds\\foo\\gurl_fuzzer.exe+0x1401d5581)\n'
+        '    #1 0x7ffa9ee3dd36  '
+        '(C:\\Windows\\System32\\KERNEL32.DLL+0x18000dd36)\n'
+        '==3396==ABORTING\n')
+    parsed = StackParser(symbolized=False).parse(unsymbolized_asan)
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
+    parsed = StackParser(symbolized=True).parse(unsymbolized_asan)
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
+
+    all_ignored_asan = (
+        chrome_win_stack +
+        '==3396==ERROR: AddressSanitizer: breakpoint on unknown address '
+        '0x7ff7c1c55582\n'
+        '    #0 0x7ff7c1c53a68 in logging::LogMessage::Flush(void) '
+        'C:\\src\\base\\logging.cc:897:1\n'
+        '    #1 0x7ffa9ee3dd36 in BaseThreadInitThunk+0x13 '
+        '(C:\\Windows\\System32\\KERNEL32.DLL+0x18000dd36)\n'
+        '==3396==ABORTING\n')
+    parsed = StackParser().parse(all_ignored_asan)
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
 
     earlier_asan_then_security_check = (
         '==100==ERROR: AddressSanitizer: breakpoint on unknown address 0x1\n'
