@@ -897,12 +897,47 @@ def get_fuzzer_directory(fuzzer_name):
   return fuzzer_directory
 
 
+def _is_safe_archive_file(file_path, allowed_dirs):
+  """Returns True if |file_path| is a non-symlink regular file strictly inside
+  one of |allowed_dirs|."""
+  if not isinstance(file_path, str) or not file_path or '\x00' in file_path:
+    return False
+  try:
+    if os.path.islink(file_path):
+      return False
+  except (OSError, ValueError):
+    return False
+  return any(
+      shell.is_path_inside_directory(
+          file_path, allowed_dir, allow_missing=False)
+      for allowed_dir in allowed_dirs)
+
+
 def archive_testcase_and_dependencies_in_gcs(resource_list, testcase_path: str,
                                              upload_url: str):
   """Archive testcase and its dependencies, and store in blobstore. Returns
   whether it is archived, the absolute_filename, and the zip_filename."""
-  if not os.path.exists(testcase_path):
-    logs.error(f'Unable to find testcase {testcase_path}.')
+  if (not isinstance(testcase_path, str) or not testcase_path or
+      '\x00' in testcase_path):
+    logs.error(f'Unable to find testcase {testcase_path!r}.')
+    return None, None, None
+
+  job_name = environment.get_value('JOB_NAME')
+  is_engine_job = bool(
+      job_name and environment.is_engine_fuzzer_job(job_name.lower()))
+  if is_engine_job:
+    allowed_dir_vars = ('FUZZ_INPUTS', 'FUZZ_INPUTS_DISK')
+  else:
+    allowed_dir_vars = ('FUZZ_INPUTS', 'FUZZ_INPUTS_DISK', 'DATA_BUNDLES_DIR',
+                        'FUZZ_DATA')
+
+  allowed_testcase_dirs = [
+      directory for directory in (environment.get_value(var)
+                                  for var in allowed_dir_vars) if directory
+  ]
+
+  if not _is_safe_archive_file(testcase_path, allowed_testcase_dirs):
+    logs.error(f'Refusing to archive invalid testcase path {testcase_path!r}.')
     return None, None, None
 
   absolute_filename = testcase_path
@@ -912,14 +947,33 @@ def archive_testcase_and_dependencies_in_gcs(resource_list, testcase_path: str,
 
   if not resource_list:
     resource_list = []
+  else:
+    resource_list = list(resource_list)
 
-  # Add resource dependencies based on testcase path. These include
-  # stuff like extensions directory, dependency files, etc.
-  resource_list.extend(
-      testcase_manager.get_resource_dependencies(testcase_path))
+  # Engine fuzzers never use blackbox dependency discovery (cfdependency-*,
+  # resources-*, fuzz-apps-*, fuzz-extension-*).
+  if not is_engine_job:
+    # Add resource dependencies based on testcase path. These include
+    # stuff like extensions directory, dependency files, etc.
+    dependencies = [
+        os.path.normpath(dep)
+        for dep in testcase_manager.get_resource_dependencies(testcase_path)
+        if _is_safe_archive_file(dep, allowed_testcase_dirs)
+    ]
+    resource_list.extend(dependencies)
 
   # Filter out duplicates, directories, and files that do not exist.
   resource_list = utils.filter_file_list(resource_list)
+  if is_engine_job:
+    resource_list = [
+        file_path for file_path in resource_list
+        if _is_safe_archive_file(file_path, allowed_testcase_dirs)
+    ]
+  else:
+    resource_list = [
+        file_path for file_path in resource_list
+        if not os.path.islink(file_path) and os.path.isfile(file_path)
+    ]
 
   logs.info(f'Testcase and related files :\n{resource_list}')
 

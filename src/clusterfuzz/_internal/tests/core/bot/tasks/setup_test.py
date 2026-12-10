@@ -13,14 +13,20 @@
 # limitations under the License.
 """Tests for setup."""
 
+import io
 import os
+import shutil
+import tempfile
 import unittest
+from unittest import mock
+import zipfile
 
 from pyfakefs import fake_filesystem_unittest
 
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.tasks import setup
+from clusterfuzz._internal.bot.tasks.utasks import fuzz_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.protos import uworker_msg_pb2
@@ -810,3 +816,194 @@ class SetupLeakBlacklistTest(unittest.TestCase):
     setup.setup_testcase(self.testcase, 'libfuzzer_asan_a', setup_input)
     self.mock.copy_global_to_local_blacklist.assert_not_called()
     self.mock.create_empty_local_blacklist.assert_called_once_with()
+
+
+class ArchiveTestcaseAndDependenciesSecurityTest(unittest.TestCase):
+  """Tests archive-time symlink and containment checks."""
+
+  SECRET = b'HOST-SECRET-DO-NOT-UPLOAD'
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    self.base_dir = tempfile.mkdtemp(prefix='cf-archive-sec-')
+    self.root_dir = os.path.join(self.base_dir, 'clusterfuzz')
+    self.input_dir = os.path.join(self.root_dir, 'bot', 'inputs')
+    self.fuzz_inputs = os.path.join(self.input_dir, 'fuzzer-testcases')
+    self.data_bundles = os.path.join(self.input_dir, 'data-bundles')
+    os.makedirs(self.fuzz_inputs)
+    os.makedirs(self.data_bundles)
+
+    self.secret_path = os.path.join(self.base_dir, 'access_tokens.db')
+    with open(self.secret_path, 'wb') as f:
+      f.write(self.SECRET)
+
+    os.environ['ROOT_DIR'] = self.root_dir
+    os.environ['INPUT_DIR'] = self.input_dir
+    os.environ['FUZZ_INPUTS'] = self.fuzz_inputs
+    os.environ['DATA_BUNDLES_DIR'] = self.data_bundles
+
+  def tearDown(self):
+    shutil.rmtree(self.base_dir, ignore_errors=True)
+
+  def _archive(self, testcase_path, resource_list=None):
+    """Run archive_testcase_and_dependencies_in_gcs and capture uploads."""
+    uploaded = []
+
+    def fake_upload(data, url):
+      del url
+      uploaded.append(data.read() if hasattr(data, 'read') else data)
+      return True
+
+    with mock.patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        side_effect=fake_upload):
+      result = setup.archive_testcase_and_dependencies_in_gcs(
+          resource_list=resource_list or [],
+          testcase_path=testcase_path,
+          upload_url='https://storage.googleapis.com/fake-upload')
+    return result, uploaded
+
+  def test_valid_testcase_archived(self):
+    """Regular file inside FUZZ_INPUTS uploads cleanly."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-1234')
+    with open(crash_path, 'wb') as f:
+      f.write(b'REAL-CRASH')
+
+    (archived, abs_path, zip_name), uploaded = self._archive(crash_path)
+    self.assertFalse(archived)
+    self.assertEqual(abs_path, crash_path)
+    self.assertIsNone(zip_name)
+    self.assertEqual(uploaded, [b'REAL-CRASH'])
+
+  def test_symlink_swapped_testcase_rejected(self):
+    """Multi-round TOCTOU symlink swap of crash-* is rejected at archive time."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-1234')
+    os.symlink(self.secret_path, crash_path)
+
+    result, uploaded = self._archive(crash_path)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_symlinked_subdir_escaping_fuzz_inputs_rejected(self):
+    """Testcase inside a symlinked subdir escaping FUZZ_INPUTS is rejected."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    escape_dir = os.path.join(self.fuzz_inputs, 'sub')
+    os.symlink(self.base_dir, escape_dir)
+    escape_path = os.path.join(escape_dir, 'access_tokens.db')
+
+    result, uploaded = self._archive(escape_path)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_engine_job_skips_blackbox_symlink_dependencies(self):
+    """Engine jobs never archive cfdependency-* or fuzz-extension-* symlinks."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-fuzz-extension-1')
+    with open(crash_path, 'wb') as f:
+      f.write(b'cfdependency-1 cfdependency-2')
+    os.symlink(self.secret_path, os.path.join(self.fuzz_inputs,
+                                              'cfdependency-1'))
+    os.symlink(self.secret_path, os.path.join(self.fuzz_inputs,
+                                              'cfdependency-2'))
+
+    (archived, _, zip_name), uploaded = self._archive(crash_path)
+    self.assertFalse(archived)
+    self.assertIsNone(zip_name)
+    self.assertEqual(uploaded, [b'cfdependency-1 cfdependency-2'])
+    self.assertNotIn(self.SECRET, b''.join(uploaded))
+
+  def test_blackbox_job_filters_escaping_and_symlink_dependencies(self):
+    """Blackbox jobs archive safe sibling resources and drop escaping ones."""
+    os.environ['JOB_NAME'] = 'linux_asan_chrome'
+    tc_path = os.path.join(self.fuzz_inputs, 'fuzz-1.html')
+    good_dep = os.path.join(self.fuzz_inputs, 'helper.js')
+    with open(tc_path, 'wb') as f:
+      f.write(b'<script src="helper.js"></script>')
+    with open(good_dep, 'wb') as f:
+      f.write(b'console.log(1);')
+    os.symlink(self.secret_path, os.path.join(self.fuzz_inputs,
+                                              'cfdependency-s'))
+    with open(
+        os.path.join(self.fuzz_inputs, 'resources-1.html'),
+        'w',
+        encoding='utf-8') as f:
+      f.write('fuzz-1.html\nhelper.js\n../../../access_tokens.db\n')
+
+    (archived, _, _), uploaded = self._archive(tc_path)
+    self.assertTrue(archived)
+    self.assertEqual(len(uploaded), 1)
+    with zipfile.ZipFile(io.BytesIO(uploaded[0])) as zf:
+      names = set(zf.namelist())
+      self.assertEqual(names, {'fuzz-1.html', 'helper.js'})
+      for name in names:
+        self.assertNotIn(self.SECRET, zf.read(name))
+
+  def test_blackbox_data_bundle_testcase_archived(self):
+    """Blackbox testcases inside DATA_BUNDLES_DIR archive cleanly."""
+    os.environ['JOB_NAME'] = 'linux_asan_chrome'
+    bundle_tc = os.path.join(self.data_bundles, 'bundle', 'fuzz-1.html')
+    os.makedirs(os.path.dirname(bundle_tc))
+    with open(bundle_tc, 'wb') as f:
+      f.write(b'<html>bundle</html>')
+
+    (archived, abs_path, zip_name), uploaded = self._archive(bundle_tc)
+    self.assertFalse(archived)
+    self.assertEqual(abs_path, bundle_tc)
+    self.assertIsNone(zip_name)
+    self.assertEqual(uploaded, [b'<html>bundle</html>'])
+
+  def test_engine_job_rejects_testcase_outside_fuzz_inputs(self):
+    """Engine jobs reject testcases outside FUZZ_INPUTS/FUZZ_INPUTS_DISK."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    bundle_tc = os.path.join(self.data_bundles, 'crash-1234')
+    with open(bundle_tc, 'wb') as f:
+      f.write(b'not-in-fuzz-inputs')
+
+    result, uploaded = self._archive(bundle_tc)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_unset_allowed_dirs_fails_closed(self):
+    """Refuses to archive when no allowed input directories are configured."""
+    for var in ('FUZZ_INPUTS', 'FUZZ_INPUTS_DISK', 'DATA_BUNDLES_DIR',
+                'FUZZ_DATA'):
+      os.environ.pop(var, None)
+
+    result, uploaded = self._archive(self.secret_path)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_crash_to_proto_survives_rejected_archive(self):
+    """Rejected archive marks crash invalid and does not crash to_proto."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-swapped')
+    os.symlink(self.secret_path, crash_path)
+
+    crash = fuzz_task.Crash(
+        file_path=crash_path,
+        crash_time=1.0,
+        return_code=1,
+        resource_list=[],
+        gestures=[],
+        unsymbolized_crash_stacktrace='ERROR: AddressSanitizer',
+        arguments='',
+        application_command_line='',
+        fuzzing_strategies=[])
+    upload_url = uworker_msg_pb2.BlobUploadUrl(
+        key='blob-key-1', url='https://storage.googleapis.com/fake-upload')
+
+    with mock.patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        return_value=True):
+      crash.archive_testcase_in_blobstore(upload_url)
+
+    self.assertFalse(crash.archived)
+    self.assertEqual(crash.fuzzed_key, '')
+    self.assertFalse(crash.is_valid())
+    self.assertIn('Unable to store testcase in blobstore', crash.get_error())
+    proto = crash.to_proto()
+    self.assertFalse(proto.is_valid)
+    self.assertFalse(proto.archived)
+    self.assertEqual(proto.fuzzed_key, '')
