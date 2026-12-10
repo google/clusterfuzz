@@ -19,6 +19,28 @@ from clusterfuzz._internal.bot.tasks import commands
 from clusterfuzz._internal.protos import uworker_msg_pb2
 
 
+class GetTaskDurationTest(unittest.TestCase):
+  """Tests for get_task_duration."""
+
+  def test_get_task_duration_override(self):
+    """Tests that commands with custom overrides return their configured TTL."""
+    self.assertEqual(task_utils.get_task_duration('regression'), 24 * 60 * 60)
+    self.assertEqual(
+        task_utils.get_task_duration('corpus_pruning'), 24 * 60 * 60)
+
+  def test_get_task_duration_default(self):
+    """Tests that default commands return TASK_LEASE_SECONDS."""
+    self.assertEqual(
+        task_utils.get_task_duration('fuzz'), task_utils.TASK_LEASE_SECONDS)
+    self.assertEqual(
+        task_utils.get_task_duration('analyze'), task_utils.TASK_LEASE_SECONDS)
+
+  def test_get_task_duration_none(self):
+    """Tests that None falls back to TASK_LEASE_SECONDS."""
+    self.assertEqual(
+        task_utils.get_task_duration(None), task_utils.TASK_LEASE_SECONDS)
+
+
 class GetCommandFromModuleTest(unittest.TestCase):
   """Tests for get_command_from_module."""
 

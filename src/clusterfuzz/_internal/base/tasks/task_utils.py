@@ -49,12 +49,14 @@ def get_task_duration(command: str | None) -> int:
   """Gets the duration of a task in seconds.
 
   Args:
-    command: The task command name, or None.
+    command: The task command name.
 
   Returns:
     The configured task duration in seconds.
   """
-  return TASK_LEASE_SECONDS_BY_COMMAND.get(command, TASK_LEASE_SECONDS)
+  return TASK_LEASE_SECONDS_BY_COMMAND.get(
+      command,
+      TASK_LEASE_SECONDS) if command is not None else TASK_LEASE_SECONDS
 
 
 def get_command_from_module(full_module_name: str) -> str:
