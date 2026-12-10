@@ -638,6 +638,18 @@ class CanUserAccessTestcaseTest(unittest.TestCase):
     self.mock.get_original_issue.assert_called_once_with(
         mock.ANY, 5678, seen_issue_ids=['1234'])
 
+  def test_merged_issue_skips_original_when_associated_grants_access(self):
+    """Ensure canonical issue is not fetched if duplicate bug grants access."""
+    self.bug.merged_into = 5678
+    self.bug.merged_into_project = 'test-project'
+    self.bug.owner = self.email
+    self.get_issue.return_value = self.bug
+    self.testcase.bug_information = '1234'
+
+    self.assertTrue(access.can_user_access_testcase(self.testcase))
+    self.get_issue.assert_called_once_with(1234)
+    self.mock.get_original_issue.assert_not_called()
+
   def test_populates_issue_cache(self):
     """Ensure issue_cache is populated with the fetched issue (or None)."""
     self.get_issue.return_value = self.bug

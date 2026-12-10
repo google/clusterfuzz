@@ -744,3 +744,13 @@ class DownloadIssueTrackerReadCountTest(unittest.TestCase):
     self.assertEqual(302, resp.status_int)
     self.assertIn('SIGNED_URL', resp.location)
     self.mock_tracker.get_issue.assert_called_once_with('1337')
+
+  def test_signed_in_unauthorized_download_does_not_refetch_none_issue(self):
+    """Signed-in unauthorized /download does not re-fetch on None (404/429)."""
+    self.mock.get_current_user.return_value = auth.User(
+        'other@example.com', email_verified=True)
+    self.mock_tracker.get_issue.return_value = None
+    resp = self.app.get(
+        '/download?testcase_id=%s' % self.testcase.key.id(), expect_errors=True)
+    self.assertEqual(403, resp.status_int)
+    self.mock_tracker.get_issue.assert_called_once_with('1337')
