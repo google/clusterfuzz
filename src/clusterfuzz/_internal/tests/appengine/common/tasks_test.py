@@ -542,11 +542,14 @@ class OsVersionedTopicAndSubscriptionIntegrationTest(unittest.TestCase):
 
 
 class GetTaskTimeoutAndDeadlineTest(unittest.TestCase):
-  """Tests for get_task_lease_timeout."""
+  """Tests for get_task_lease_timeout and get_task_completion_deadline."""
 
   def setUp(self):
     helpers.patch_environ(self)
+    helpers.patch(self, ['time.time'])
+    self.mock.time.return_value = 100000.0
     os.environ.pop('TASK_LEASE_SECONDS', None)
+    os.environ.pop('TASK_NAME', None)
 
   def test_get_task_lease_timeout_falls_back_to_command_duration(self):
     """Falls back to command duration when TASK_LEASE_SECONDS is unset."""
@@ -558,3 +561,44 @@ class GetTaskTimeoutAndDeadlineTest(unittest.TestCase):
     """Prefers explicit TASK_LEASE_SECONDS over command duration."""
     os.environ['TASK_LEASE_SECONDS'] = '43200'
     self.assertEqual(43200, tasks.get_task_lease_timeout('regression'))
+
+    os.environ['TASK_LEASE_SECONDS'] = '43200.9'
+    self.assertEqual(43200, tasks.get_task_lease_timeout('regression'))
+
+  def test_get_task_lease_timeout_ignores_invalid_env_values(self):
+    """Falls back to command duration when TASK_LEASE_SECONDS is invalid."""
+    invalid_values = [
+        'True',
+        'False',
+        '0',
+        '-10',
+        '-1.5',
+        '0.5',
+        '1e309',
+        '',
+        '   ',
+        'not_a_number',
+    ]
+    for invalid_value in invalid_values:
+      with self.subTest(value=invalid_value):
+        os.environ['TASK_LEASE_SECONDS'] = invalid_value
+        self.assertEqual(86400, tasks.get_task_lease_timeout('regression'))
+        self.assertEqual(21600, tasks.get_task_lease_timeout('minimize'))
+
+  def test_get_task_completion_deadline_uses_task_name_fallback(self):
+    """Falls back to TASK_NAME when TASK_LEASE_SECONDS is unset."""
+    start = 100000.0
+    buffer_secs = tasks.TASK_COMPLETION_BUFFER
+
+    os.environ['TASK_NAME'] = 'regression'
+    self.assertEqual(start + 86400 - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    os.environ['TASK_NAME'] = 'minimize'
+    self.assertEqual(start + 21600 - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    os.environ['TASK_NAME'] = 'regression'
+    os.environ['TASK_LEASE_SECONDS'] = '43200'
+    self.assertEqual(start + 43200 - buffer_secs,
+                     tasks.get_task_completion_deadline())

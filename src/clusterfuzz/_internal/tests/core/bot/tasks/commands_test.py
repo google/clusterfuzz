@@ -910,6 +910,28 @@ class ProcessCommandImplTaskDurationTest(unittest.TestCase):
     override_env = self.mock.run_command.call_args[0][3]
     self.assertEqual('43200', override_env['TASK_LEASE_SECONDS'])
 
+  def test_overwrites_invalid_job_task_lease_seconds_with_default(self):
+    """Overwrites blank or malformed job TASK_LEASE_SECONDS with command default."""
+    for idx, env_str in enumerate([
+        'TASK_LEASE_SECONDS = \n',
+        'TASK_LEASE_SECONDS = invalid\n',
+        'TASK_LEASE_SECONDS = 0\n',
+        'TASK_LEASE_SECONDS = True\n',
+    ]):
+      with self.subTest(env_str=env_str):
+        job_name = f'invalid_lease_job_{idx}'
+        data_types.Job(
+            name=job_name, platform='LINUX', environment_string=env_str).put()
+
+        commands.process_command_impl(
+            task_name='regression',
+            task_argument=str(self.testcase.key.id()),
+            job_name=job_name,
+            high_end=False,
+            is_command_override=False)
+        env = self.mock.run_command.call_args[0][3]
+        self.assertEqual('86400', env['TASK_LEASE_SECONDS'])
+
   def test_preserves_env_task_lease_seconds_on_non_tworker(self):
     """Preserves TASK_LEASE_SECONDS from os.environ on a local non-tworker bot."""
     os.environ.pop('TWORKER', None)

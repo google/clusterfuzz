@@ -17,6 +17,7 @@ import contextlib
 import datetime
 import functools
 import json
+import math
 import os
 import random
 import re
@@ -1191,17 +1192,23 @@ def add_task(command,
   bulk_add_tasks([task], queue=queue)
 
 
-def get_task_lease_timeout(command: str | None = None) -> int:
+def get_task_lease_timeout(
+    command: str | None = None,
+    env: dict | None = None,
+) -> int:
   """Returns the task lease timeout in seconds.
 
   Args:
     command: Optional task command name.
+    env: Optional environment mapping to read TASK_LEASE_SECONDS from.
 
   Returns:
     The task lease timeout in seconds.
   """
-  lease_seconds = environment.get_value('TASK_LEASE_SECONDS')
-  if isinstance(lease_seconds, (int, float)):
+  lease_seconds = environment.get_value('TASK_LEASE_SECONDS', env=env)
+  if (isinstance(lease_seconds,
+                 (int, float)) and not isinstance(lease_seconds, bool) and
+      math.isfinite(lease_seconds) and int(lease_seconds) > 0):
     return int(lease_seconds)
 
   return task_utils.get_task_duration(command)
@@ -1211,7 +1218,8 @@ def get_task_completion_deadline():
   """Return task completion deadline. This gives an additional buffer over the
   task lease deadline."""
   start_time = time.time()
-  task_lease_timeout = get_task_lease_timeout()
+  task_lease_timeout = get_task_lease_timeout(
+      environment.get_value_string('TASK_NAME'))
   return start_time + task_lease_timeout - TASK_COMPLETION_BUFFER
 
 
