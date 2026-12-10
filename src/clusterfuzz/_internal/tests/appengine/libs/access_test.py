@@ -223,7 +223,7 @@ class GetAccessTest(unittest.TestCase):
         'clusterfuzz._internal.base.external_users.is_job_allowed_for_user',
     ])
     self.mock._is_blacklisted_user.return_value = False
-    self.user = auth.User('test@test.com')
+    self.user = auth.User('test@test.com', email_verified=True)
 
   def test_get_access_access_redirect(self):
     """Ensure it redirects when user is None."""
@@ -378,7 +378,8 @@ class CanUserAccessTestcaseTest(unittest.TestCase):
     self.get_issue = self.itm.get_issue
 
     self.email = 'test@test.com'
-    self.mock.get_current_user.return_value = auth.User(self.email)
+    self.mock.get_current_user.return_value = auth.User(
+        self.email, email_verified=True)
 
     self.bug = issue.Issue()
     self.bug.id = 1234
@@ -435,6 +436,59 @@ class CanUserAccessTestcaseTest(unittest.TestCase):
     """Ensure it is allowed because the user is CC."""
     self.bug.add_cc(self.email.capitalize())
     self._test_bug_access()
+
+  def test_allowed_because_of_collaborator(self):
+    """Ensure it is allowed because the user is a collaborator."""
+    with mock.patch.object(
+        monorail.Issue,
+        'collaborators',
+        new_callable=mock.PropertyMock,
+        return_value=[self.email.capitalize()]):
+      self._test_bug_access()
+
+  def test_allowed_because_of_collaborator_domain_allowed(self):
+    """Ensure a verified domain collaborator can access a security testcase."""
+    self.mock._is_domain_allowed.return_value = True
+    self.testcase.security_flag = True
+    self.mock.get.return_value = (
+        data_types.Config(relax_testcase_restrictions=False))
+    with mock.patch.object(
+        monorail.Issue,
+        'collaborators',
+        new_callable=mock.PropertyMock,
+        return_value=[self.email]):
+      self._test_bug_access()
+
+  def test_not_relaxed_for_collaborator_unverified_domain(self):
+    """Ensure an unverified domain collaborator does not get relaxed access."""
+    self.mock.get_current_user.return_value = auth.User(
+        self.email, email_verified=False)
+    self.mock._is_domain_allowed.return_value = True
+    self.testcase.security_flag = True
+    self.mock.get.return_value = (
+        data_types.Config(relax_testcase_restrictions=False))
+    self.get_issue.return_value = self.bug
+    self.testcase.bug_information = '1234'
+    with mock.patch.object(
+        monorail.Issue,
+        'collaborators',
+        new_callable=mock.PropertyMock,
+        return_value=[self.email]):
+      self.assertFalse(access.can_user_access_testcase(self.testcase))
+
+  def test_denied_collaborator_no_access(self):
+    """Ensure a collaborator is denied when restrictions are not relaxed."""
+    self.mock._is_domain_allowed.return_value = False
+    self.mock.get.return_value = (
+        data_types.Config(relax_testcase_restrictions=False))
+    self.get_issue.return_value = self.bug
+    self.testcase.bug_information = '1234'
+    with mock.patch.object(
+        monorail.Issue,
+        'collaborators',
+        new_callable=mock.PropertyMock,
+        return_value=[self.email]):
+      self.assertFalse(access.can_user_access_testcase(self.testcase))
 
   def test_allowed_because_of_owner(self):
     """Ensure it is allowed because the user is the owner."""

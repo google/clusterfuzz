@@ -261,6 +261,9 @@ class Blacklist(Model):
   # Testcase ID.
   testcase_id = ndb.IntegerProperty()
 
+  # Project name.
+  project_name = ndb.StringProperty()
+
 
 class Fuzzer(Model):
   """Represents a fuzzer."""
@@ -861,6 +864,7 @@ class Config(Model):
   jira_credentials = ndb.TextProperty(default='')
 
   # Build apiary authentication parameters.
+  build_apiary_service_account_email = ndb.StringProperty(default='')
   build_apiary_service_account_private_key = ndb.TextProperty(default='')
 
   # Google test account for login, gms testing, etc.
@@ -1195,6 +1199,9 @@ class BundledArchiveMetadata(Model):
 
   # Binary name for fuzz target (only applicable to libFuzzer, AFL).
   fuzzer_binary_name = ndb.StringProperty()
+
+  # Whether the unpacked testcases are trusted to run on non-uworker bots.
+  trusted = ndb.BooleanProperty(default=False)
 
 
 class TaskStatus(Model):

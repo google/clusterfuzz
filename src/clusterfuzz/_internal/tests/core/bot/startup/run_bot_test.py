@@ -171,6 +171,70 @@ class TaskLoopTest(unittest.TestCase):
         'Invalid value for MAX_TASK_EXECUTIONS: invalid')
     self.assertEqual(0, self.mock.process_command.call_count)
 
+  @mock.patch('time.sleep')
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.uworker_bot_main')
+  @mock.patch('clusterfuzz._internal.system.environment.is_uworker')
+  def test_uworker_clean_exit_skips_fail_wait(
+      self, mock_is_uworker, mock_uworker_bot_main, mock_sleep):
+    """Tests that a clean uworker exit (code 0) breaks without sleeping
+    FAIL_WAIT."""
+    mock_is_uworker.return_value = True
+    mock_uworker_bot_main.return_value = 0
+
+    _, clean_exit, payload = run_bot.task_loop()
+
+    self.assertTrue(clean_exit)
+    self.assertIsNone(payload)
+    mock_uworker_bot_main.assert_called_once()
+    mock_sleep.assert_not_called()
+
+  @mock.patch('time.sleep')
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.uworker_bot_main')
+  @mock.patch('clusterfuzz._internal.system.environment.is_uworker')
+  def test_uworker_error_exit_waits_fail_wait(
+      self, mock_is_uworker, mock_uworker_bot_main, mock_sleep):
+    """Tests that a non-zero uworker exit sleeps FAIL_WAIT before breaking."""
+    mock_is_uworker.return_value = True
+    mock_uworker_bot_main.return_value = 1
+
+    _, clean_exit, payload = run_bot.task_loop()
+
+    self.assertFalse(clean_exit)
+    self.assertIsNone(payload)
+    mock_uworker_bot_main.assert_called_once()
+    mock_sleep.assert_called_once()
+
+  @mock.patch('time.sleep')
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.uworker_bot_main')
+  @mock.patch('clusterfuzz._internal.system.environment.is_uworker')
+  def test_uworker_exception_waits_fail_wait(self, mock_is_uworker,
+                                             mock_uworker_bot_main, mock_sleep):
+    """Tests that a uworker exception sleeps FAIL_WAIT before breaking."""
+    mock_is_uworker.return_value = True
+    mock_uworker_bot_main.side_effect = RuntimeError('uworker failure')
+
+    exception, clean_exit, payload = run_bot.task_loop()
+
+    self.assertIn('RuntimeError: uworker failure', exception)
+    self.assertFalse(clean_exit)
+    self.assertIsNone(payload)
+    mock_uworker_bot_main.assert_called_once()
+    mock_sleep.assert_called_once()
+
+  @mock.patch('time.sleep')
+  @mock.patch('clusterfuzz._internal.system.environment.is_uworker')
+  def test_non_uworker_system_exit_zero_waits_fail_wait(self, mock_is_uworker,
+                                                        mock_sleep):
+    """Tests that SystemExit(0) on a non-uworker still sleeps FAIL_WAIT."""
+    mock_is_uworker.return_value = False
+    self.mock.run.side_effect = SystemExit(0)
+
+    _, clean_exit, payload = run_bot.task_loop()
+
+    self.assertTrue(clean_exit)
+    self.assertIsNone(payload)
+    mock_sleep.assert_called_once()
+
 
 class UpdateTaskEnabledTest(unittest.TestCase):
   """Test update_task_enabled check"""
@@ -262,33 +326,88 @@ class ScheduleUtaskMainsTest(unittest.TestCase):
     self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.assert_called_once(
     )
 
-  def test_schedule_tasks_both_queues(self):
-    """Test that schedule_utask_mains picks up tasks from both queues."""
+  def test_schedule_tasks_all_queues(self):
+    """Test that schedule_utask_mains picks up and dispatches tasks from
+    utask_main and all platform Swarming utask_main queues independently."""
     regular_task = mock.MagicMock(
         command='command1', job='job1', argument='argument1')
     swarming_task = mock.MagicMock(
         command='command2', job='job2', argument='argument2')
+    mac_arm64_task = mock.MagicMock(
+        command='fuzz', job='mac_arm64_job', argument='argument3')
     data_types.FeatureFlag(
         id=feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.value,
         enabled=True).put()
 
-    self.mock.get_utask_mains.side_effect = [[regular_task], [swarming_task]]
+    self.mock.get_utask_mains.side_effect = [
+        [regular_task],
+        [swarming_task],
+        [mac_arm64_task],
+    ]
     self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.return_value = []
 
     run_bot.schedule_utask_mains()
 
     self.mock.get_utask_mains.assert_has_calls([
         mock.call(pub_sub_task_queue.UTASK_MAIN_QUEUE.name),
-        mock.call(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE.name),
+        mock.call(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name),
+        mock.call(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_MAC_ARM64.name),
     ])
-    self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.assert_called_once(
+    self.assertEqual(self.mock.get_utask_mains.call_count, 3)
+    self.mock.RemoteTaskGate.assert_called_once()
+    create_calls = (
+        self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.
+        call_args_list)
+    self.assertEqual(len(create_calls), 3)
+    self.assertEqual(create_calls[0].args[0][0].pubsub_task, regular_task)
+    self.assertEqual(create_calls[1].args[0][0].pubsub_task, swarming_task)
+    self.assertEqual(create_calls[2].args[0][0].pubsub_task, mac_arm64_task)
+
+  def test_schedule_tasks_empty_queues_skips_gate_init(self):
+    """Test that RemoteTaskGate is not instantiated when all queues are empty."""
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.value,
+        enabled=True).put()
+    self.mock.get_utask_mains.return_value = []
+
+    run_bot.schedule_utask_mains()
+
+    self.assertEqual(self.mock.get_utask_mains.call_count, 3)
+    self.mock.RemoteTaskGate.assert_not_called()
+
+  def test_schedule_tasks_filters_by_supported_platforms(self):
+    """Test that only deduplicated Swarming queues for configured platforms are
+    polled, skipping unmapped platforms (e.g. legacy MAC) and unconfigured ones
+    (e.g. MAC_ARM64 before swarming.yaml enables it)."""
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.SWARMING_REMOTE_EXECUTION.value,
+        enabled=True).put()
+    self.mock.get_utask_mains.return_value = []
+
+    with mock.patch(
+        'clusterfuzz._internal.swarming.get_supported_platforms',
+        return_value=['LINUX', 'ANDROID_EMULATOR', 'MAC']):
+      run_bot.schedule_utask_mains()
+
+    self.assertEqual(
+        self.mock.get_utask_mains.call_args_list,
+        [
+            mock.call(pub_sub_task_queue.UTASK_MAIN_QUEUE.name),
+            mock.call(
+                pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name),
+        ],
     )
 
-    args, _ = self.mock.RemoteTaskGate.return_value.create_utask_main_jobs.call_args
-    called_batch_tasks = args[0]
-    self.assertEqual(len(called_batch_tasks), 2)
-    self.assertEqual(called_batch_tasks[0].pubsub_task, regular_task)
-    self.assertEqual(called_batch_tasks[1].pubsub_task, swarming_task)
+    self.mock.get_utask_mains.reset_mock()
+    with mock.patch(
+        'clusterfuzz._internal.swarming.get_supported_platforms',
+        return_value=[]):
+      run_bot.schedule_utask_mains()
+
+    self.assertEqual(
+        self.mock.get_utask_mains.call_args_list,
+        [mock.call(pub_sub_task_queue.UTASK_MAIN_QUEUE.name)],
+    )
 
 
 class TworkerGetTaskTest(unittest.TestCase):
@@ -376,3 +495,25 @@ class TworkerGetTaskTest(unittest.TestCase):
 
     self.assertEqual(result, mock_task)
     self.mock.get_postprocess_task.assert_called_once()
+
+
+class MainOpenFileLimitTest(unittest.TestCase):
+  """Tests open-file limit initialization during run_bot.main."""
+
+  def test_main_ensures_open_file_limit(self):
+    """Test run_bot.main raises RLIMIT_NOFILE before starting tasks."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.logs.configure',
+        'clusterfuzz._internal.system.environment.get_value',
+        'clusterfuzz._internal.base.dates.initialize_timezone_from_environment',
+        'clusterfuzz._internal.system.environment.set_bot_environment',
+        'clusterfuzz._internal.system.environment.ensure_open_file_limit',
+        'clusterfuzz._internal.metrics.profiler.start_if_needed',
+    ])
+    self.mock.get_value.return_value = '/bot'
+    self.mock.start_if_needed.return_value = False
+
+    with self.assertRaises(SystemExit):
+      run_bot.main()
+
+    self.mock.ensure_open_file_limit.assert_called_once_with()

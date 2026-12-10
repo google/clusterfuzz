@@ -19,6 +19,8 @@ import tempfile
 import unittest
 from unittest import mock
 
+from google.auth import credentials as auth_credentials
+from google.auth import impersonated_credentials
 import google.auth.exceptions
 import requests
 
@@ -65,6 +67,61 @@ class AndroidBuildV4ApiTest(unittest.TestCase):
 
     with self.assertRaises(google.auth.exceptions.GoogleAuthError):
       AndroidBuildV4Api.create_authenticated(mock_creds)
+
+  def test_create_authenticated_accepts_impersonated_credentials(self):
+    """Accepts impersonated credentials with or without refresh."""
+    valid_creds = mock.MagicMock(spec=impersonated_credentials.Credentials)
+    valid_creds.valid = True
+    valid_creds.token = 'impersonated_token'
+
+    client = AndroidBuildV4Api.create_authenticated(valid_creds)
+    valid_creds.refresh.assert_not_called()
+    self.assertEqual(client.token, 'impersonated_token')
+
+    stale_creds = mock.MagicMock(spec=impersonated_credentials.Credentials)
+    stale_creds.valid = False
+    stale_creds.token = 'refreshed_impersonated_token'
+
+    refreshed_client = AndroidBuildV4Api.create_authenticated(stale_creds)
+    stale_creds.refresh.assert_called_once()
+    self.assertEqual(refreshed_client.token, 'refreshed_impersonated_token')
+
+  def test_create_authenticated_rejects_missing_or_empty_token(self):
+    """Raises GoogleAuthError when credentials yield no bearer token."""
+    empty_token_creds = mock.MagicMock(
+        spec=impersonated_credentials.Credentials)
+    empty_token_creds.valid = True
+    empty_token_creds.token = ''
+
+    whitespace_token_creds = mock.MagicMock(
+        spec=impersonated_credentials.Credentials)
+    whitespace_token_creds.valid = True
+    whitespace_token_creds.token = '   '
+
+    none_token_creds = mock.MagicMock(spec=impersonated_credentials.Credentials)
+    none_token_creds.valid = True
+    none_token_creds.token = None
+
+    bytes_token_creds = mock.MagicMock(
+        spec=impersonated_credentials.Credentials)
+    bytes_token_creds.valid = True
+    bytes_token_creds.token = b'impersonated_token'
+
+    int_token_creds = mock.MagicMock(spec=impersonated_credentials.Credentials)
+    int_token_creds.valid = True
+    int_token_creds.token = 123
+
+    for bad_creds in [
+        auth_credentials.AnonymousCredentials(),
+        empty_token_creds,
+        whitespace_token_creds,
+        none_token_creds,
+        bytes_token_creds,
+        int_token_creds,
+    ]:
+      with self.subTest(creds=bad_creds):
+        with self.assertRaises(google.auth.exceptions.GoogleAuthError):
+          AndroidBuildV4Api.create_authenticated(bad_creds)
 
   def test_list_builds_success(self):
     """Tests that list_builds sends correct GET request parameters and returns

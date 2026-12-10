@@ -31,6 +31,7 @@
 import collections
 import os
 import re
+import struct
 import subprocess
 import sys
 import threading
@@ -69,6 +70,56 @@ STACK_TRACE_LINE_REGEX_LKL = re.compile(
 # uSP+0x7c80: 0x00000000000922a8 libc_start_main_stage2+0x3c/0x40
 STACK_TRACE_LINE_TRUSTY = re.compile(
     r'(^kSP|^uSP)\+([a-zA-Z0-9]{6}): (0x[a-fA-F0-9]{16})')
+
+
+def get_pe_image_base_and_size(binary_path):
+  """Returns (ImageBase, SizeOfImage) from the PE header of |binary_path|, or
+  None if it can't be read. See
+  https://learn.microsoft.com/en-us/windows/win32/debug/pe-format."""
+  try:
+    with open(binary_path, 'rb') as f:
+      # The DOS header has the file offset of the PE signature at 0x3c.
+      f.seek(0x3c)
+      f.seek(struct.unpack('<I', f.read(4))[0])
+      # Signature (4 bytes) and file header (20 bytes), then optional header.
+      signature, optional_header = f.read(4), f.read(20 + 60)[20:]
+
+    if signature != b'PE\0\0':
+      return None
+    # ImageBase is 4 bytes at offset 28 in PE32, 8 bytes at offset 24 in PE32+.
+    magic = struct.unpack_from('<H', optional_header)[0]
+    image_base_format = {0x10b: '<28xI', 0x20b: '<24xQ'}[magic]
+    image_base = struct.unpack_from(image_base_format, optional_header)[0]
+    size_of_image = struct.unpack_from('<56xI', optional_header)[0]
+    return image_base, size_of_image
+  except (OSError, ValueError, KeyError, struct.error):
+    # The file is missing, unreadable, truncated or not a PE file.
+    return None
+
+
+def add_pe_image_base_if_missing(binary, offset):
+  """Returns |offset| in the PE file |binary|, with ImageBase added if it is
+  missing.
+
+  llvm-symbolizer expects ImageBase + RVA rather than a plain RVA. The
+  sanitizer runtime reads ImageBase from the module on disk at crash time,
+  which fails in tightly sandboxed processes (e.g. Chrome renderers). In that
+  case it reports the plain RVA, which llvm-symbolizer can't symbolize.
+  """
+  image_base_and_size = get_pe_image_base_and_size(binary)
+  if not image_base_and_size:
+    return offset
+
+  # An offset that includes ImageBase is in
+  # [ImageBase, ImageBase + SizeOfImage), and a plain RVA is in
+  # [0, SizeOfImage). These don't overlap when ImageBase >= SizeOfImage, so an
+  # offset in the latter range is unambiguously a plain RVA.
+  image_base, size_of_image = image_base_and_size
+  offset_value = int(offset, 16)
+  if image_base >= size_of_image and offset_value < size_of_image:
+    return '0x%x' % (image_base + offset_value)
+
+  return offset
 
 
 class LineBuffered:
@@ -200,7 +251,7 @@ def is_valid_arch(s):
   """Check if this is a valid supported architecture."""
   return s in [
       "i386", "x86_64", "x86_64h", "arm", "armv6", "armv7", "armv7s", "armv7k",
-      "arm64", "powerpc64", "powerpc64le", "s390x", "s390"
+      "arm64", "arm64e", "powerpc64", "powerpc64le", "s390x", "s390"
   ]
 
 
@@ -208,6 +259,8 @@ def guess_arch(address):
   """Guess which architecture we're running on (32/64).
   10 = len('0x') + 8 hex digits."""
   if len(address) > 10:
+    if environment.get_host_cpu_arch() == 'arm64':
+      return 'arm64'
     return 'x86_64'
   else:
     return 'i386'
@@ -267,14 +320,7 @@ class LLVMSymbolizer(Symbolizer):
       for hint in self.dsym_hints:
         cmd.append('--dsym-hint=%s' % hint)
 
-    # Set LD_LIBRARY_PATH to use the right libstdc++.
-    env_copy = environment.copy()
-    env_copy['LD_LIBRARY_PATH'] = os.path.dirname(self.symbolizer_path)
-
-    # FIXME: Since we are not using process_handler.run_process here, we can run
-    # into issues with unicode environment variable and values. Add this
-    # explicit hack to convert these into strings.
-    env_copy = {str(key): str(value) for key, value in env_copy.items()}
+    env_copy = environment.get_llvm_symbolizer_env(self.symbolizer_path)
 
     # Run the symbolizer.
     pipe = subprocess.Popen(
@@ -489,46 +535,58 @@ class SymbolizationLoop:
     self.dsym_hint_producer = dsym_hint_producer
     self.system = sys.platform
     self.llvm_symbolizers = {}
-    self.last_llvm_symbolizer = None
-    self.dsym_hints = set()
+    self.last_llvm_symbolizers = {}
+    self.dsym_hints = collections.defaultdict(set)
     self.lkl_binary_name = None
+    self.added_pe_image_base = False
 
   def symbolize_address(self, addr, binary, offset, arch):
+    if self.system == 'win32':
+      original_offset = offset
+      offset = add_pe_image_base_if_missing(binary, offset)
+      if offset != original_offset:
+        self.added_pe_image_base = True
+
     # On non-Darwin (i.e. on platforms without .dSYM debug info) always use
     # a single symbolizer binary.
     # On Darwin, if the dsym hint producer is present:
-    #  1. check whether we've seen this binary already; if so,
-    #     use |llvm_symbolizers[binary]|, which has already loaded the debug
-    #     info for this binary (might not be the case for
-    #     |last_llvm_symbolizer|);
-    #  2. otherwise check if we've seen all the hints for this binary already;
-    #     if so, reuse |last_llvm_symbolizer| which has the full set of hints;
-    #  3. otherwise create a new symbolizer and pass all currently known
-    #     .dSYM hints to it.
-    if not binary in self.llvm_symbolizers:
+    #  1. check whether we've seen this (binary, arch) already; if so,
+    #     use |llvm_symbolizers[binary_key]|, which has already loaded the debug
+    #     info for this binary and arch (might not be the case for
+    #     |last_llvm_symbolizers[arch]|);
+    #  2. otherwise check if we've seen all the hints for this binary and arch
+    #     already; if so, reuse |last_llvm_symbolizers[arch]| which has the full
+    #     set of hints for |arch|;
+    #  3. otherwise create a new symbolizer for |arch| and pass all currently
+    #     known .dSYM hints for |arch| to it.
+    binary_key = (binary, arch)
+    if binary_key not in self.llvm_symbolizers:
       use_new_symbolizer = True
+      hints = self.dsym_hints[arch]
       if self.system == 'darwin' and self.dsym_hint_producer:
         dsym_hints_for_binary = set(self.dsym_hint_producer(binary))
-        use_new_symbolizer = bool(dsym_hints_for_binary - self.dsym_hints)
-        self.dsym_hints |= dsym_hints_for_binary
-      if self.last_llvm_symbolizer and not use_new_symbolizer:
-        self.llvm_symbolizers[binary] = self.last_llvm_symbolizer
+        use_new_symbolizer = bool(dsym_hints_for_binary - hints)
+        hints |= dsym_hints_for_binary
+      last_symbolizer = self.last_llvm_symbolizers.get(arch)
+      if last_symbolizer and not use_new_symbolizer:
+        self.llvm_symbolizers[binary_key] = last_symbolizer
       else:
-        self.last_llvm_symbolizer = LLVMSymbolizerFactory(
-            self.system, arch, self.dsym_hints)
-        self.llvm_symbolizers[binary] = self.last_llvm_symbolizer
+        last_symbolizer = LLVMSymbolizerFactory(self.system, arch, set(hints))
+        self.last_llvm_symbolizers[arch] = last_symbolizer
+        self.llvm_symbolizers[binary_key] = last_symbolizer
 
     # Use the chain of symbolizers:
     # LLVM symbolizer -> addr2line/atos
     # (fall back to next symbolizer if the previous one fails).
-    if not binary in symbolizers:
-      symbolizers[binary] = ChainSymbolizer([self.llvm_symbolizers[binary]])
-    result = symbolizers[binary].symbolize(addr, binary, offset)
+    if binary_key not in symbolizers:
+      symbolizers[binary_key] = ChainSymbolizer(
+          [self.llvm_symbolizers[binary_key]])
+    result = symbolizers[binary_key].symbolize(addr, binary, offset)
     if result is None:
       # Initialize system symbolizer only if other symbolizers failed.
-      symbolizers[binary].append_symbolizer(
+      symbolizers[binary_key].append_symbolizer(
           SystemSymbolizerFactory(self.system, addr, binary, arch))
-      result = symbolizers[binary].symbolize(addr, binary, offset)
+      result = symbolizers[binary_key].symbolize(addr, binary, offset)
     # The system symbolizer must produce some result.
     assert result
     return result
@@ -612,40 +670,23 @@ class SymbolizationLoop:
       except ProcessLookupError:
         pass
 
-  def _can_process_trusty_stack_trace(self, trusty_app, trusty_bid) -> bool:
-    """Checks whether the trusty stacktrace can be processed.
-
-    Uworker bots can't access DB nor GCS, which are required to process the
-    trusty stacktrace. This checks if the current bot context 
-    is able to process the stacktrace.
-
-    Args:
-      trusty_app: The name of the crashed Trusted App.
-      trusty_bid: The build ID of the crashed Trusted App.
-
-    Returns:
-      True if the trusty stacktrace can be processed, False otherwise.
-    """
-    symbols_dir = environment.get_value('SYMBOLS_DIR')
-    return bool(
-        trusty_app and trusty_bid and
-        (symbols_dir or not environment.is_uworker()))
-
   def process_trusty_stacktrace(self, unsymbolized_crash_stacktrace):
     """Adds debug line information to a Trusted App stacktrace."""
     trusty_app = self._extract_trusty_app_name(unsymbolized_crash_stacktrace)
     trusty_bid = self._extract_trusty_bid(unsymbolized_crash_stacktrace)
-    symbols_dir = environment.get_value('SYMBOLS_DIR')
-    if not self._can_process_trusty_stack_trace(trusty_app, trusty_bid):
-      logs.warning('Wont process trusty stacktrace, missing one of: '
-                   f'trusty_app={trusty_app}, trusty_bid={trusty_bid}, '
-                   f'SYMBOLS_DIR={symbols_dir}')
+    if not trusty_app or not trusty_bid:
       return unsymbolized_crash_stacktrace
 
+    symbols_dir = environment.get_value('SYMBOLS_DIR')
     symbols_downloader.download_trusty_symbols_if_needed(
         symbols_dir, trusty_app, trusty_bid)
-    kernel_binary = f'{symbols_dir}/lk.elf'
-    trusty_binary = f'{symbols_dir}/{trusty_app}.syms.elf'
+    kernel_binary = os.path.join(symbols_dir, 'lk.elf')
+    trusty_binary = os.path.join(symbols_dir, f'{trusty_app}.syms.elf')
+    if not os.path.exists(kernel_binary) or not os.path.exists(trusty_binary):
+      logs.debug('Skipping trusty stacktrace symbolization, symbols are not '
+                 f'available for trusty_app={trusty_app}, '
+                 f'trusty_bid={trusty_bid} in SYMBOLS_DIR={symbols_dir}.')
+      return unsymbolized_crash_stacktrace
 
     symbolized_stacktrace = ''
     unsymbolized_crash_stacktrace_lines = \
@@ -673,6 +714,7 @@ class SymbolizationLoop:
   def process_stacktrace(self, unsymbolized_crash_stacktrace):
     """Symbolizes a crash stacktrace."""
     self.frame_no = 0
+    self.added_pe_image_base = False
     symbolized_crash_stacktrace = ''
     unsymbolized_crash_stacktrace_lines = \
       unsymbolized_crash_stacktrace.splitlines()
@@ -713,6 +755,13 @@ class SymbolizationLoop:
           symbolized_crash_stacktrace += '%s\n' % (
               '    #' + str(self.frame_no) + ' ' + symbolized_frame.rstrip())
           self.frame_no += 1
+
+    if self.added_pe_image_base:
+      # TODO(crbug.com/585119860): Remove add_pe_image_base_if_missing once
+      # builds from after the compiler-rt fix stop logging this.
+      logs.info(
+          'Added missing PE ImageBase to stack frame offsets.',
+          revision=environment.get_value('APP_REVISION'))
 
     self._close_pipes()
 

@@ -1,0 +1,3 @@
+[1124/191655.767:FATAL:foo.cc:12] Check failed: a != b;
+	my_fuzzer!Foo::operator!= [0x7ff7c1a81530+4c] (C:\b\s\src\foo.cc:12)
+	operator!= [0x7ff7c1a81560+1a] (C:\b\s\src\foo.cc:20)

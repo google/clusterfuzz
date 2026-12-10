@@ -14,6 +14,8 @@
 """Build setup host (client)."""
 
 from clusterfuzz._internal.build_management import build_manager
+from clusterfuzz._internal.datastore import data_handler
+from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.protos import untrusted_runner_pb2
 from clusterfuzz._internal.system import environment
 
@@ -31,13 +33,27 @@ def _clear_env():
   environment.remove_key('FUZZ_TARGET')
 
 
+def _sanitize_response_build_url(build_url):
+  """Returns a validated build URL from an untrusted response, or empty."""
+  if not build_url:
+    return ''
+
+  sanitized = data_handler.sanitize_build_url(build_url)
+  if not sanitized:
+    logs.warning(f'Ignoring invalid build_url from worker: {build_url!r}')
+    return ''
+
+  return sanitized
+
+
 def _update_env_from_response(response):
   """Update environment variables from response."""
   environment.set_value('APP_PATH', response.app_path)
   environment.set_value('APP_PATH_DEBUG', response.app_path_debug)
   environment.set_value('APP_DIR', response.app_dir)
   environment.set_value('BUILD_DIR', response.build_dir)
-  environment.set_value('BUILD_URL', response.build_url)
+  environment.set_value('BUILD_URL',
+                        _sanitize_response_build_url(response.build_url))
   environment.set_value('FUZZ_TARGET', response.fuzz_target)
   environment.set_value('FUZZ_TARGET_COUNT', response.fuzz_target_count)
 

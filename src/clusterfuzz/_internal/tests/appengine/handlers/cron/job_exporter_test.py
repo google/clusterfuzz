@@ -478,6 +478,45 @@ class TestEntitiesAreCorrectlyExported(unittest.TestCase):
         _entity_list_contains_expected_entities(entity_list_location,
                                                 expected_persisted_entities))
 
+  def test_empty_entity_names_should_not_raise(self):
+    """Verifies that entities with missing or empty names are logged and
+    skipped, while valid entities are still exported."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.logs.warning',
+    ])
+    valid_fuzzer = _sample_fuzzer(
+        name='valid-fuzzer', blobstore_key=None, sample_testcase=None)
+    empty_name_fuzzer = _sample_fuzzer(
+        name='', blobstore_key=None, sample_testcase=None)
+    none_name_fuzzer = _sample_fuzzer(
+        name=None, blobstore_key=None, sample_testcase=None)
+    valid_fuzzer.put()
+    empty_name_fuzzer.put()
+    none_name_fuzzer.put()
+    entity_migrator = job_exporter.EntityMigrator(
+        data_types.Fuzzer, ['blobstore_key', 'sample_testcase'], 'fuzzer',
+        job_exporter.StorageRSync(), self.target_bucket)
+
+    entity_migrator.export_entities()
+
+    self.assertEqual(2, self.mock.warning.call_count)
+    valid_proto_location = (
+        f'gs://{self.target_bucket}/fuzzer/{valid_fuzzer.name}/entity.proto')
+    self.assertTrue(_blob_is_present_in_gcs(valid_proto_location))
+    deserialized_fuzzer = entity_migrator._deserialize(
+        storage.read_data(valid_proto_location))
+    self.assertTrue(_fuzzers_equal(valid_fuzzer, deserialized_fuzzer))
+
+    entity_list_location = f'gs://{self.target_bucket}/fuzzer/entities'
+    self.assertTrue(_blob_is_present_in_gcs(entity_list_location))
+    self.assertTrue(
+        _entity_list_contains_expected_entities(entity_list_location,
+                                                {'valid-fuzzer'}))
+    exported_blobs = set(
+        storage.list_blobs(f'gs://{self.target_bucket}/fuzzer'))
+    self.assertEqual({'fuzzer/valid-fuzzer/entity.proto', 'fuzzer/entities'},
+                     exported_blobs)
+
 
 @test_utils.with_cloud_emulators('datastore')
 class TestFuzzersAreCorrectlyImported(unittest.TestCase):

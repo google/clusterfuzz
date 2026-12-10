@@ -80,6 +80,24 @@ class EnvironmentTest(unittest.TestCase):
     self.assertEqual(environment.get_runtime(),
                      environment.UtaskMainRuntime.BATCH)
 
+  def test_get_int(self):
+    """Tests that get_int() returns ints/defaults and rejects non-ints."""
+    self.assertIsNone(environment.get_int('UNSET_INT'))
+    self.assertEqual(environment.get_int('UNSET_INT', 5), 5)
+
+    os.environ['INT_VAR'] = 'None'
+    self.assertEqual(environment.get_int('INT_VAR', 5), 5)
+
+    for raw, expected in (('0', 0), ('25', 25), ('-5', -5)):
+      os.environ['INT_VAR'] = raw
+      self.assertEqual(environment.get_int('INT_VAR', 5), expected)
+
+    for bad_value in ('', '25s', '25.5', 'True', 'False'):
+      with self.subTest(bad_value=bad_value):
+        os.environ['INT_VAR'] = bad_value
+        with self.assertRaises(ValueError):
+          environment.get_int('INT_VAR', 5)
+
 
 class GetExecutableFileNameTest(unittest.TestCase):
   """Tests for get_executable_filename."""
@@ -245,6 +263,120 @@ class ParseMemoryToolOptionsTest(unittest.TestCase):
     self.windows_expected['external_symbolizer_path'] = (
         self.windows_expected['external_symbolizer_path'].replace('"', '\''))
     self._helper(self.windows_options_str, self.windows_expected)
+
+
+class PublicParseMemoryToolOptionsTest(unittest.TestCase):
+  """Tests for parse_memory_tool_options."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+
+  def test_parse(self):
+    """Test that an options string is parsed."""
+    self.assertEqual({
+        'redzone': 64,
+        'marker': 'value'
+    }, environment.parse_memory_tool_options('redzone=64:marker=value'))
+
+  def test_empty(self):
+    """Test that an empty options string is parsed to an empty dict."""
+    self.assertEqual({}, environment.parse_memory_tool_options(''))
+
+  def test_malformed(self):
+    """Test that a malformed options string raises ValueError."""
+    with self.assertRaises(ValueError):
+      environment.parse_memory_tool_options('marker')
+
+  def test_does_not_use_environment(self):
+    """Test that parsing neither reads nor changes the environment."""
+    os.environ['ASAN_OPTIONS'] = 'redzone=128'
+    environ_before = dict(os.environ)
+    self.assertEqual({
+        'redzone': 64
+    }, environment.parse_memory_tool_options('redzone=64'))
+    self.assertEqual(environ_before, dict(os.environ))
+
+  @parameterized.parameterized.expand([
+      ('null_byte', 'a=b\x00c'),
+      ('line_feed', 'a=1\nb=2'),
+      ('carriage_return', 'a=1\r'),
+  ])
+  def test_invalid_character(self, _, options_str):
+    """Test that a null byte, a carriage return or a line feed raises
+    ValueError."""
+    with self.assertRaises(ValueError):
+      environment.parse_memory_tool_options(options_str)
+
+  @parameterized.parameterized.expand([
+      ('only_option', '=1'),
+      ('second_option', 'a=1:=2'),
+      ('blank_name', ' =1'),
+      ('json_type_marker', '__type__=date:year=2020:month=1:day=1'),
+      ('leading_underscore', '_a=1'),
+      ('leading_digit', '1a=1'),
+      ('space', 'a b=1'),
+      ('quoted', "'a=1'"),
+      ('dot', 'a.b=1'),
+      ('hyphen', 'a-b=1'),
+      ('padded_json_type_marker', ' __type__=date:year=2020:month=1:day=1'),
+      ('padded_empty', ' \t=1'),
+  ])
+  def test_invalid_option_name(self, _, options_str):
+    """Test that an option name that is not a plain identifier raises
+    ValueError."""
+    with self.assertRaises(ValueError):
+      environment.parse_memory_tool_options(options_str)
+
+  @parameterized.parameterized.expand([
+      ('empty', '', {}),
+      ('space', 'a=1 b=2', {
+          'a': '1 b=2'
+      }),
+      ('comma', 'a=1,b=2', {
+          'a': '1,b=2'
+      }),
+      ('identifiers', 'detect_leaks=0:max_uar_stack_size_log=16:A1_b=x', {
+          'detect_leaks': 0,
+          'max_uar_stack_size_log': 16,
+          'A1_b': 'x'
+      }),
+      ('padded_name', 'detect_stack_use_after_return=0: fast_unwind_on_fatal=0',
+       {
+           'detect_stack_use_after_return': 0,
+           ' fast_unwind_on_fatal': 0
+       }),
+      ('tab_padded_name', '\ta\t=1', {
+          '\ta\t': 1
+      }),
+  ])
+  def test_still_accepted(self, _, options_str, expected):
+    """Test that strings without invalid characters, whose option names are
+    plain identifiers, are still parsed."""
+    self.assertEqual(expected,
+                     environment.parse_memory_tool_options(options_str))
+
+
+class IsMemoryToolOptionsVariableTest(unittest.TestCase):
+  """Tests for is_memory_tool_options_variable."""
+
+  @parameterized.parameterized.expand([
+      ('ASAN_OPTIONS', True),
+      ('HWASAN_OPTIONS', True),
+      ('MSAN_OPTIONS', True),
+      ('UBSAN_OPTIONS', True),
+      ('NOSANITIZER_OPTIONS', True),
+      ('MTE_OPTIONS', True),
+      ('LSAN_OPTIONS', False),
+      ('asan_options', False),
+      ('ASAN_OPTIONS_', False),
+      ('ASAN', False),
+      ('CF_TRIAGE_MARKER', False),
+      ('', False),
+  ])
+  def test_is_memory_tool_options_variable(self, name, expected_result):
+    """Test that only memory tool options variables are accepted."""
+    self.assertEqual(expected_result,
+                     environment.is_memory_tool_options_variable(name))
 
 
 class EvalValueTest(unittest.TestCase):
@@ -689,3 +821,165 @@ class GetLlvmSymbolizerPathTest(unittest.TestCase):
     self.assertEqual('/default/llvm-symbolizer',
                      environment.get_llvm_symbolizer_path())
     self.mock.warning.assert_called_once()
+
+  def test_probes_both_standalone_and_symbolizer_env(self):
+    """Test probing checks both standalone and LLVMSymbolizer environments."""
+    os.environ['PLATFORM_OVERRIDE'] = 'LINUX'
+    self.mock.call.return_value = 0
+    standalone_env = environment._get_standalone_llvm_symbolizer_env(  # pylint: disable=protected-access
+        '/build/llvm-symbolizer')
+    symbolizer_env = environment.get_llvm_symbolizer_env(
+        '/build/llvm-symbolizer')
+    self.assertEqual('/build/llvm-symbolizer',
+                     environment.get_llvm_symbolizer_path())
+    probed_envs = [call.kwargs['env'] for call in self.mock.call.call_args_list]
+    self.assertEqual([standalone_env, symbolizer_env], probed_envs)
+
+  def test_falls_back_when_standalone_probe_fails(self):
+    """Test fallback when build symbolizer requires LD_LIBRARY_PATH to start."""
+    os.environ['PLATFORM_OVERRIDE'] = 'LINUX'
+    self.mock.call.side_effect = [127]
+    self.assertEqual('/default/llvm-symbolizer',
+                     environment.get_llvm_symbolizer_path())
+    self.assertEqual(1, self.mock.call.call_count)
+    self.mock.warning.assert_called_once()
+    self.assertIn('without build dir in LD_LIBRARY_PATH',
+                  self.mock.warning.call_args.args[0])
+
+  def test_falls_back_when_symbolizer_env_probe_fails(self):
+    """Test fallback when build dir shared libs break llvm-symbolizer."""
+    os.environ['PLATFORM_OVERRIDE'] = 'LINUX'
+    self.mock.call.side_effect = [0, 1]
+    self.assertEqual('/default/llvm-symbolizer',
+                     environment.get_llvm_symbolizer_path())
+    self.assertEqual(2, self.mock.call.call_count)
+    self.mock.warning.assert_called_once()
+    self.assertIn('with build dir in LD_LIBRARY_PATH',
+                  self.mock.warning.call_args.args[0])
+
+
+class GetLlvmSymbolizerEnvTest(unittest.TestCase):
+  """Tests for get_llvm_symbolizer_env."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.system.environment.platform',
+        'os.path.isfile',
+    ])
+    self.mock.platform.return_value = 'LINUX'
+
+  def test_sets_ld_library_path_without_bundled_glibc(self):
+    """Test LD_LIBRARY_PATH points to symbolizer dir when libc.so.6 is absent."""
+    self.mock.isfile.return_value = False
+    result_env = environment.get_llvm_symbolizer_env(
+        '/resources/platform/linux/llvm-symbolizer', base_env={'FOO': 1})
+    self.assertEqual('/resources/platform/linux',
+                     result_env.get('LD_LIBRARY_PATH'))
+    self.assertEqual('1', result_env.get('FOO'))
+
+  def test_omits_and_strips_ld_library_path_with_bundled_glibc(self):
+    """Test bundled libc.so.6 dir is excluded from LD_LIBRARY_PATH."""
+    self.mock.isfile.side_effect = lambda p: p == '/revisions/libc.so.6'
+    result_env = environment.get_llvm_symbolizer_env(
+        '/revisions/llvm-symbolizer',
+        base_env={'LD_LIBRARY_PATH': '/revisions:/usr/local/lib'})
+    self.assertEqual('/usr/local/lib', result_env.get('LD_LIBRARY_PATH'))
+
+    only_revisions_env = environment.get_llvm_symbolizer_env(
+        '/revisions/llvm-symbolizer',
+        base_env={'LD_LIBRARY_PATH': '/revisions'})
+    self.assertNotIn('LD_LIBRARY_PATH', only_revisions_env)
+
+  def test_omits_ld_library_path_with_bundled_libm_or_libpthread(self):
+    """Test bundled libm.so.6 or libpthread.so.0 also excludes symbolizer dir."""
+    for dso_name in ('libm.so.6', 'libpthread.so.0', 'libdl.so.2'):
+      self.mock.isfile.side_effect = (
+          lambda p, expected=f'/revisions/{dso_name}': p == expected)
+      result_env = environment.get_llvm_symbolizer_env(
+          '/revisions/llvm-symbolizer', base_env={})
+      self.assertNotIn('LD_LIBRARY_PATH', result_env)
+
+  def test_windows_skips_ld_library_path(self):
+    """Test Windows does not set LD_LIBRARY_PATH."""
+    self.mock.platform.return_value = 'WINDOWS'
+    self.mock.isfile.return_value = False
+    result_env = environment.get_llvm_symbolizer_env(
+        r'c:\bot\llvm-symbolizer.exe', base_env={})
+    self.assertNotIn('LD_LIBRARY_PATH', result_env)
+
+
+class EnsureOpenFileLimitTest(unittest.TestCase):
+  """Tests for ensure_open_file_limit."""
+
+  def setUp(self):
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.metrics.logs.warning',
+    ])
+
+  def test_raises_low_soft_limit_to_target(self):
+    """Test raising a lowered soft RLIMIT_NOFILE up to target."""
+    mock_resource = unittest.mock.Mock(RLIMIT_NOFILE=7, RLIM_INFINITY=-1)
+    mock_resource.getrlimit.return_value = (1024, 65535)
+    with unittest.mock.patch.object(environment, 'resource', mock_resource):
+      environment.ensure_open_file_limit()
+    mock_resource.setrlimit.assert_called_once_with(7, (65535, 65535))
+
+  def test_caps_at_lower_hard_limit(self):
+    """Test capping soft RLIMIT_NOFILE at hard_limit when hard_limit < target."""
+    mock_resource = unittest.mock.Mock(RLIMIT_NOFILE=7, RLIM_INFINITY=-1)
+    mock_resource.getrlimit.return_value = (1024, 4096)
+    with unittest.mock.patch.object(environment, 'resource', mock_resource):
+      environment.ensure_open_file_limit()
+    mock_resource.setrlimit.assert_called_once_with(7, (4096, 4096))
+
+  def test_handles_infinite_hard_limit(self):
+    """Test raising soft RLIMIT_NOFILE to target when hard_limit is infinite."""
+    mock_resource = unittest.mock.Mock(RLIMIT_NOFILE=7, RLIM_INFINITY=-1)
+    mock_resource.getrlimit.return_value = (256, -1)
+    with unittest.mock.patch.object(environment, 'resource', mock_resource):
+      environment.ensure_open_file_limit()
+    mock_resource.setrlimit.assert_called_once_with(7, (65535, -1))
+
+  def test_preserves_higher_soft_limit(self):
+    """Test no-op when soft RLIMIT_NOFILE already meets or exceeds target."""
+    mock_resource = unittest.mock.Mock(RLIMIT_NOFILE=7, RLIM_INFINITY=-1)
+    mock_resource.getrlimit.return_value = (131072, 131072)
+    with unittest.mock.patch.object(environment, 'resource', mock_resource):
+      environment.ensure_open_file_limit()
+    mock_resource.setrlimit.assert_not_called()
+
+  def test_noop_without_resource_module(self):
+    """Test graceful no-op on platforms without resource module."""
+    with unittest.mock.patch.object(environment, 'resource', None):
+      environment.ensure_open_file_limit()
+
+  def test_logs_warning_on_setrlimit_error(self):
+    """Test logging a warning instead of raising when setrlimit fails."""
+    mock_resource = unittest.mock.Mock(RLIMIT_NOFILE=7, RLIM_INFINITY=-1)
+    mock_resource.getrlimit.return_value = (1024, 65535)
+    mock_resource.setrlimit.side_effect = OSError('operation not permitted')
+    with unittest.mock.patch.object(environment, 'resource', mock_resource):
+      environment.ensure_open_file_limit()
+    self.mock.warning.assert_called_once()
+
+
+class IsAndroidTest(unittest.TestCase):
+  """Tests for is_android."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+
+  def test_case_insensitive_explicit_platform(self):
+    """Test explicit platform strings are matched case-insensitively."""
+    environment.set_value('OS_OVERRIDE', 'LINUX')
+    self.assertTrue(environment.is_android('android_emulator'))
+    self.assertTrue(environment.is_android('ANDROID'))
+    self.assertFalse(environment.is_android('linux'))
+
+  def test_defaults_to_host_platform(self):
+    """Test omitting platform checks the host OS_OVERRIDE."""
+    environment.set_value('OS_OVERRIDE', 'ANDROID')
+    self.assertTrue(environment.is_android())
+    environment.set_value('OS_OVERRIDE', 'LINUX')
+    self.assertFalse(environment.is_android())

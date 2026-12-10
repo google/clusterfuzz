@@ -13,7 +13,11 @@
 # limitations under the License.
 """Tests for the stack analyzer module."""
 
+import contextlib
 import os
+import signal
+import threading
+import time
 import unittest
 
 from clusterfuzz._internal.bot.fuzzers.centipede.engine import \
@@ -26,6 +30,38 @@ from clusterfuzz.stacktraces import StackParser
 
 DATA_DIRECTORY = os.path.join(os.path.dirname(__file__), 'stack_analyzer_data')
 TEST_JOB_NAME = 'test'
+
+
+class _CpuTimeLimitExceeded(BaseException):
+  """Raised from SIGVTALRM handler so `except Exception:` cannot swallow it."""
+
+
+@contextlib.contextmanager
+def _cpu_time_limit(seconds):
+  """Fails the test if user CPU time exceeds `seconds` on POSIX main thread."""
+  if (not hasattr(signal, 'SIGVTALRM') or
+      not hasattr(signal, 'ITIMER_VIRTUAL') or
+      threading.current_thread() is not threading.main_thread()):
+    yield
+    return
+
+  def _handle_timeout(signum, frame):
+    del signum, frame
+    raise _CpuTimeLimitExceeded()
+
+  previous_handler = signal.signal(signal.SIGVTALRM, _handle_timeout)
+  try:
+    try:
+      signal.setitimer(signal.ITIMER_VIRTUAL, seconds)
+      yield
+    finally:
+      try:
+        signal.setitimer(signal.ITIMER_VIRTUAL, 0)
+      finally:
+        signal.signal(signal.SIGVTALRM, previous_handler)
+  except _CpuTimeLimitExceeded as exc:
+    raise AssertionError(
+        f'Stack parsing exceeded {seconds}s of user CPU time') from exc
 
 
 class StackAnalyzerTestcase(unittest.TestCase):
@@ -746,6 +782,55 @@ class StackAnalyzerTestcase(unittest.TestCase):
                       'std::__1::basic_string<cha\n'
                       'nlohmann::basic_json<std::__1::map, std::__1::vector, '
                       'std::__1::basic_string<cha\n')
+    expected_stacktrace = data
+    expected_security_flag = False
+
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_ignore_abort_frames_with_source_info(self):
+    """Test that abort/exit/fortify frames with source info or args are ignored."""
+    data = (
+        '==1==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000001 '
+        '(pc 0x7fb31a28e418 bp 0x7ffc4aa89af0 sp 0x7ffc4aa898b8 T0)\n'
+        'SCARINESS: 10 (signal)\n'
+        '    #0 0x7fb31a28e417 in pthread_kill ./nptl/pthread_kill.c:44:76\n'
+        '    #1 0x7fb31a28e390 in raise ./signal/../sysdeps/posix/raise.c:26:13\n'
+        '    #2 0x7fb31a290019 in abort ./stdlib/abort.c:79:7\n'
+        '    #3 0x7fb31a290100 in tgkill(int, int, int)\n'
+        '    #4 0x7fb31a290200 in __chk_fail ./debug/chk_fail.c:28:3\n'
+        '    #5 0x7fb31a290300 in __fortify_fail ./debug/fortify_fail.c:30:3\n'
+        '    #6 0x7fb31a290400 in exit ./stdlib/exit.c:148:3\n'
+        '    #7 0x55a1b2c30001 in raise_error /src/foo.cc:10:3\n'
+        '    #8 0x55a1b2c30002 in exit_helper /src/foo.cc:20:3\n'
+        '    #9 0x7fb31a290500 in pthread_create ./nptl/pthread_create.c:447:8\n'
+        'SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35417)\n'
+    )
+    expected_type = 'Abrt'
+    expected_address = '0x000000000001'
+    expected_state = 'raise_error\nexit_helper\npthread_create\n'
+    expected_stacktrace = data
+    expected_security_flag = False
+
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_ignore_abort_frames_does_not_overmatch(self):
+    """Test that scoped, prefixed, and exact-only frames are not ignored."""
+    data = (
+        '==1==ERROR: AddressSanitizer: ABRT on unknown address 0x000000000001 '
+        '(pc 0x7fb31a28e418 bp 0x7ffc4aa89af0 sp 0x7ffc4aa898b8 T0)\n'
+        'SCARINESS: 10 (signal)\n'
+        '    #0 0x55a1b2c30001 in exit::Cleanup()\n'
+        '    #1 0x55a1b2c30002 in pthread_kill_wrapper /src/foo.cc:30:3\n'
+        '    #2 0x55a1b2c30003 in panic ./kernel/panic.c:10:1\n'
+        'SUMMARY: AddressSanitizer: ABRT (/lib/x86_64-linux-gnu/libc.so.6+0x35417)\n'
+    )
+    expected_type = 'Abrt'
+    expected_address = '0x000000000001'
+    expected_state = 'exit::Cleanup\npthread_kill_wrapper\npanic\n'
     expected_stacktrace = data
     expected_security_flag = False
 
@@ -3992,6 +4077,33 @@ class StackAnalyzerTestcase(unittest.TestCase):
     stacktrace = "S text\n" + " 42 " * 100000 + "j text\n"
     StackParser.split_stacktrace(stacktrace)
 
+  def test_parse_long_line_no_dos(self):
+    """Tests that parsing a single long line scales sub-quadratically."""
+    parser = StackParser(detect_v8_runtime_errors=True)
+
+    def _measure_min_cpu_time(stacktrace):
+      best = float('inf')
+      for _ in range(3):
+        start = time.process_time()
+        with _cpu_time_limit(5):
+          actual_state = parser.parse(stacktrace)
+        best = min(best, time.process_time() - start)
+        self.assertEqual(actual_state.crash_type, '')
+      return best
+
+    payloads = (
+        ('letters', lambda n: 'a' * n),
+        ('digits_and_spaces', lambda n: ('0' * (n // 2)) + (' ' * (n // 2))),
+    )
+    for label, build_body in payloads:
+      with self.subTest(payload=label):
+        small_input = f'ReferenceError: {build_body(1000)} is not defined\n'
+        large_input = f'ReferenceError: {build_body(100000)} is not defined\n'
+        small_time = _measure_min_cpu_time(small_input)
+        large_time = _measure_min_cpu_time(large_input)
+        # 100x larger input should grow far less than 10,000x (O(N^2)).
+        self.assertLess(large_time, max(small_time, 1e-4) * 1000)
+
   def test_jazzer_js_javascript(self):
     """Test Jazzer.js JS stacktrace."""
     data = self._read_test_data('jazzer_js_javascript.txt')
@@ -4149,3 +4261,176 @@ class StackAnalyzerTestcase(unittest.TestCase):
         expected_stacktrace,
         expected_security_flag,
     )
+
+  def test_check_failure_chrome_win_module_prefix_and_hex_offset(self):
+    """Tests Windows CHECK stacktraces with module! prefixes and hex offsets."""
+    data = self._read_test_data('check_failure_chrome_win_module_prefix.txt')
+    expected_type = 'CHECK failure'
+    expected_address = ''
+    expected_state = ('spec == recanonicalized.spec() in gurl_fuzzer.cc\n'
+                      'CheckIdempotency\n'
+                      'gurl_fuzzer.cc\n')
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, data, False)
+
+    parsed = StackParser().parse(data)
+    expected_frames = [
+        (
+            'gurl_fuzzer',
+            'base::debug::CollectStackTrace',
+            0x7ff7c1e03790,
+            0x40,
+            r'C:\b\s\w\ir\cache\builder\src\base\debug\stack_trace_win.cc',
+            '395',
+        ),
+        (
+            'gurl_fuzzer',
+            'base::debug::StackTrace::StackTrace',
+            0x7ff7c1cc3a3e,
+            0x14e,
+            r'C:\b\s\w\ir\cache\builder\src\base\debug\stack_trace.cc',
+            '276',
+        ),
+        (
+            'gurl_fuzzer',
+            'logging::LogMessage::Flush',
+            0x7ff7c1c53a68,
+            0x868,
+            r'C:\b\s\w\ir\cache\builder\src\base\logging.cc',
+            '714',
+        ),
+        (
+            'gurl_fuzzer',
+            'logging::LogMessage::~LogMessage',
+            0x7ff7c1c5306f,
+            0x3f,
+            r'C:\b\s\w\ir\cache\builder\src\base\logging.cc',
+            '704',
+        ),
+        (
+            'gurl_fuzzer',
+            "logging::`anonymous namespace'::CheckLogMessage::~CheckLogMessage",
+            0x7ff7c1c66954,
+            0xd4,
+            r'C:\b\s\w\ir\cache\builder\src\base\check.cc',
+            '205',
+        ),
+        (
+            'gurl_fuzzer',
+            'logging::NotReachedNoreturnError::~NotReachedNoreturnError',
+            0x7ff7c1c6621b,
+            0xb,
+            r'C:\b\s\w\ir\cache\builder\src\base\check.cc',
+            '378',
+        ),
+        (
+            'gurl_fuzzer',
+            'CheckIdempotency',
+            0x7ff7c1a81530,
+            0x530,
+            r'C:\b\s\w\ir\cache\builder\src\url\gurl_fuzzer.cc',
+            '32',
+        ),
+        (
+            'gurl_fuzzer',
+            'LLVMFuzzerTestOneInput',
+            0x7ff7c1a8223e,
+            0x42e,
+            r'C:\b\s\w\ir\cache\builder\src\url\gurl_fuzzer.cc',
+            '48',
+        ),
+        (
+            'gurl_fuzzer',
+            'fuzzer::Fuzzer::ExecuteCallback',
+            0x7ff7c1ad0a86,
+            0x386,
+            r'C:\b\s\w\ir\cache\builder\src\third_party\libFuzzer\src\FuzzerLoop.cpp',
+            '622',
+        ),
+        (
+            'gurl_fuzzer',
+            'fuzzer::Fuzzer::CrashResistantMergeInternalStep',
+            0x7ff7c1ae4a0b,
+            0xa0b,
+            r'C:\b\s\w\ir\cache\builder\src\third_party\libFuzzer\src\FuzzerMerge.cpp',
+            '239',
+        ),
+        (
+            'gurl_fuzzer',
+            'fuzzer::FuzzerDriver',
+            0x7ff7c1aa7793,
+            0x35b3,
+            r'C:\b\s\w\ir\cache\builder\src\third_party\libFuzzer\src\FuzzerDriver.cpp',
+            '898',
+        ),
+        (
+            'gurl_fuzzer',
+            'main',
+            0x7ff7c1a8525e,
+            0xde,
+            r'C:\b\s\w\ir\cache\builder\src\third_party\libFuzzer\src\FuzzerMain.cpp',
+            '20',
+        ),
+        (
+            'gurl_fuzzer',
+            '__scrt_common_main_seh',
+            0x7ff7c1e73a3f,
+            0x10f,
+            r'D:\a\_work\1\s\src\vctools\crt\vcstartup\src\startup\exe_common.inl',
+            '288',
+        ),
+        (
+            'KERNEL32',
+            'BaseThreadInitThunk',
+            0x7ffa9ee3dd37,
+            0x17,
+            None,
+            None,
+        ),
+        (
+            'ntdll',
+            'RtlUserThreadStart',
+            0x7ffa9f69f2bc,
+            0x2c,
+            None,
+            None,
+        ),
+    ]
+    actual_frames = [(
+        frame.module_name,
+        frame.function_name,
+        frame.function_base,
+        frame.function_offset,
+        frame.filename,
+        frame.fileline,
+    ) for frame in parsed.frames[0]]
+    self.assertEqual(actual_frames, expected_frames)
+
+  def test_check_failure_chrome_win_no_symbol_and_asan_thread_fallback(self):
+    """Tests Win2016 (No symbol) skipping and prefixed _asan_ filtering.
+
+    On older Windows hosts (e.g. Win2016), dbghelp.dll prints (No symbol) for
+    the fuzzer binary but still symbolizes DLL frames such as
+    clang_rt.asan_dynamic-x86_64!_asan_wrap_CreateThread. Without stripping the
+    module! prefix before ignore checks, _asan_wrap_CreateThread bypasses
+    ^_asan_ and leaks into crash_state ahead of the ASan frames below.
+    """
+    data = self._read_test_data(
+        'check_failure_chrome_win_no_symbol_fallback.txt')
+    expected_type = 'CHECK failure'
+    expected_address = ''
+    expected_state = ('!std::isnan(value) in indexed_db_leveldb_coding.cc\n'
+                      'absl::cleanup_internal::Storage<`lambda\n'
+                      'absl::Cleanup<absl::cleanup_internal::Tag,`lambda\n')
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, data, False)
+
+  def test_chrome_win_operator_not_equal(self):
+    """Tests that C++ operator!= is not split as a module! prefix."""
+    data = self._read_test_data(
+        'check_failure_chrome_win_operator_not_equal.txt')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_state, 'a != b in foo.cc\nFoo::operator!=\n')
+    self.assertEqual(
+        [(f.module_name, f.function_name) for f in parsed.frames[0]],
+        [('my_fuzzer', 'Foo::operator!='), (None, 'operator!=')])

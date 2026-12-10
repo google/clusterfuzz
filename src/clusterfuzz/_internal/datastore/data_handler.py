@@ -24,10 +24,12 @@ from typing import Mapping
 from typing import Sequence
 from typing import Type
 from typing import TypeAlias
+from urllib import parse
 
 from google.cloud import ndb
 
 from clusterfuzz._internal import fuzzing
+from clusterfuzz._internal import swarming
 from clusterfuzz._internal.base import dates
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import memoize
@@ -71,6 +73,20 @@ NUMERIC_METADATA_KEYS = frozenset({
     'last_regression_min',
     'last_tested_crash_revision',
     'last_tested_revision',
+})
+
+BUILD_URL_METADATA_KEY = 'build_url'
+ALLOWED_BUILD_URL_SCHEMES = frozenset({'gs', 'http', 'https'})
+FORBIDDEN_BUILD_URL_CHARS = frozenset('"\'<>`{}|^\\\ufeff')
+MIN_PRINTABLE_ASCII = 0x20
+ASCII_DEL = 0x7f
+
+_BLOCKED_ISSUE_METADATA_KEYS = frozenset({
+    BUILD_URL_METADATA_KEY,
+    'build_key',
+    'env',
+    'gn_args',
+    'predator_result',
 })
 
 # Value and dimension map for some crash types (timeout, ooms).
@@ -404,19 +420,23 @@ def get_arguments(testcase):
 def _get_memory_tool_options(testcase):
   """Return memory tool options as a string to pass on command line."""
   env = testcase.get_metadata('env')
-  if not env:
+  if not isinstance(env, dict):
     return []
 
   result = []
   for options_name, options_value in sorted(env.items()):
+    # The env metadata is derived from the output of an untrusted worker.
+    if (not environment.is_memory_tool_options_variable(options_name) or
+        not isinstance(options_value, dict)):
+      continue
+
     # Strip symbolize flag, use default symbolize=1.
     options_value.pop('symbolize', None)
     if not options_value:
       continue
 
     options_string = environment.join_memory_tool_options(options_value)
-    result.append('{options_name}="{options_string}"'.format(
-        options_name=options_name, options_string=shlex.quote(options_string)))
+    result.append(f'{options_name}={shlex.quote(options_string)}')
 
   return result
 
@@ -775,12 +795,30 @@ def _get_security_severity(crash, job_type, gestures):
   return None
 
 
-def store_testcase(crash, fuzzed_keys, minimized_keys, regression, fixed,
-                   one_time_crasher_flag, crash_revision, comment,
-                   absolute_path, fuzzer_name, fully_qualified_fuzzer_name,
-                   job_type, archived, archive_filename, http_flag, gestures,
-                   redzone, disable_ubsan, window_argument, timeout_multiplier,
-                   minimized_arguments, trusted):
+def store_testcase(crash,
+                   fuzzed_keys,
+                   minimized_keys,
+                   regression,
+                   fixed,
+                   one_time_crasher_flag,
+                   crash_revision,
+                   comment,
+                   absolute_path,
+                   fuzzer_name,
+                   fully_qualified_fuzzer_name,
+                   job_type,
+                   archived,
+                   archive_filename,
+                   http_flag,
+                   gestures,
+                   redzone,
+                   disable_ubsan,
+                   window_argument,
+                   timeout_multiplier,
+                   minimized_arguments,
+                   trusted,
+                   platform=None,
+                   platform_id=None):
   """Create a testcase and store it in the datastore using remote api."""
   # Initialize variable to prevent invalid values.
   if archived:
@@ -828,7 +866,8 @@ def store_testcase(crash, fuzzed_keys, minimized_keys, regression, fixed,
   testcase.trusted = trusted
 
   # Set metadata fields (e.g. build url, build key, platform string, etc).
-  set_initial_testcase_metadata(testcase)
+  set_initial_testcase_metadata(
+      testcase, platform=platform, platform_id=platform_id)
 
   # Set crash metadata.
   # TODO(https://github.com/google/clusterfuzz/pull/3333#discussion_r1369199761)
@@ -872,6 +911,75 @@ def get_filtered_gn_args() -> str | None:
   return None
 
 
+def _has_control_character(value: str) -> bool:
+  """Returns whether |value| contains an ASCII control character."""
+  return any(
+      ord(ch) < MIN_PRINTABLE_ASCII or ord(ch) == ASCII_DEL for ch in value)
+
+
+def sanitize_build_url(build_url: object) -> str | None:
+  """Validates and normalizes a build URL to an allowed scheme.
+
+  Accepts only gs://, http://, and https:// URLs with a non-empty hostname and
+  rejects control characters, embedded whitespace, and forbidden URI characters.
+  """
+  if not isinstance(build_url, str) or _has_control_character(build_url):
+    return None
+
+  cleaned = build_url.strip()
+  if (not cleaned or
+      any(ch.isspace() or ch in FORBIDDEN_BUILD_URL_CHARS for ch in cleaned)):
+    return None
+
+  try:
+    parsed = parse.urlsplit(cleaned)
+    hostname = parsed.hostname
+    _ = parsed.port
+  except ValueError:
+    return None
+
+  scheme = parsed.scheme.lower()
+  if scheme not in ALLOWED_BUILD_URL_SCHEMES:
+    return None
+
+  if not parsed.netloc or not hostname:
+    return None
+
+  scheme_prefix = f'{scheme}://'
+  return f'{scheme_prefix}{cleaned[len(scheme_prefix):]}'
+
+
+def get_build_url_for_display(build_url: object) -> str:
+  """Returns a safe http(s) build URL for UI rendering, or an empty string."""
+  sanitized = sanitize_build_url(build_url)
+  if not sanitized:
+    return ''
+
+  if sanitized.startswith(f'{storage.GS_PREFIX}/'):
+    return sanitized.replace(storage.GS_PREFIX, storage.OBJECT_URL, 1)
+
+  return sanitized
+
+
+def set_testcase_build_url(testcase: data_types.Testcase,
+                           build_url: object,
+                           update_testcase: bool = False) -> bool:
+  """Validates and stores |build_url| on |testcase| metadata if valid."""
+  if not build_url:
+    return False
+
+  sanitized_build_url = sanitize_build_url(build_url)
+  if not sanitized_build_url:
+    logs.warning(f'Ignoring invalid build_url: {build_url!r}')
+    return False
+
+  testcase.set_metadata(
+      BUILD_URL_METADATA_KEY,
+      sanitized_build_url,
+      update_testcase=update_testcase)
+  return True
+
+
 def set_build_metadata_to_testcase(testcase: data_types.Testcase,
                                    build_key: str | None = None,
                                    build_url: str | None = None,
@@ -887,9 +995,9 @@ def set_build_metadata_to_testcase(testcase: data_types.Testcase,
 
   build_url = (
       environment.get_value('BUILD_URL') if build_url is None else build_url)
-  if build_url and not testcase.get_metadata('build_url'):
-    dirty_flag = True
-    testcase.set_metadata('build_url', build_url, update_testcase=False)
+  if build_url and not testcase.get_metadata(BUILD_URL_METADATA_KEY):
+    if set_testcase_build_url(testcase, build_url, update_testcase=False):
+      dirty_flag = True
 
   gn_args = get_filtered_gn_args() if gn_args is None else gn_args
   if gn_args and not testcase.get_metadata('gn_args'):
@@ -900,11 +1008,21 @@ def set_build_metadata_to_testcase(testcase: data_types.Testcase,
     testcase.put()
 
 
-def set_initial_testcase_metadata(testcase: data_types.Testcase) -> None:
+def set_initial_testcase_metadata(testcase: data_types.Testcase,
+                                  platform: str | None = None,
+                                  platform_id: str | None = None) -> None:
   """Set various testcase metadata fields during testcase initialization."""
   set_build_metadata_to_testcase(testcase)
-  testcase.platform = environment.platform().lower()
-  testcase.platform_id = environment.get_platform_id()
+  platform = platform.strip() if platform else None
+  platform_id = platform_id.strip() if platform_id else None
+  if platform_id and not platform:
+    platform = environment.base_platform(platform_id)
+  elif platform and not platform_id:
+    platform_id = platform
+
+  testcase.platform = (platform or environment.platform()).lower()
+  testcase.platform_id = (
+      platform_id.lower() if platform_id else environment.get_platform_id())
 
 
 def update_testcase_comment(testcase, task_state, message=None):
@@ -962,6 +1080,15 @@ def get_open_testcase_id_iterator():
     yield key.id()
 
 
+def is_impact_required(testcase):
+  """Return whether an impact task is expected to run on a testcase."""
+  # Only require impact if it is feasible to run it. Don't require it if not
+  # (when regression fails).
+  # TODO(crbug.com/582825425): Require impact for Swarming jobs once supported.
+  return (testcase.regression != 'NA' and
+          not swarming.is_swarming_applicable(testcase.job_type))
+
+
 def critical_tasks_completed(testcase):
   """Check to see if all critical tasks have finished running on a test case."""
   if testcase.status == 'Unreproducible':
@@ -976,9 +1103,8 @@ def critical_tasks_completed(testcase):
   if not utils.is_chromium():
     return testcase.minimized_keys and testcase.regression
 
-  # Only require impact if it is feasible to run it. Don't require it if not
-  # (when regression fails).
-  impact_satisfied = testcase.is_impact_set_flag or testcase.regression == 'NA'
+  impact_satisfied = (
+      testcase.is_impact_set_flag or not is_impact_required(testcase))
 
   return bool(testcase.minimized_keys and testcase.regression and
               impact_satisfied and not testcase.analyze_pending)
@@ -1468,7 +1594,11 @@ def create_user_uploaded_testcase(key,
 
   if additional_metadata:
     for metadata_key, metadata_value in additional_metadata.items():
-      testcase.set_metadata(metadata_key, metadata_value, update_testcase=False)
+      if metadata_key == BUILD_URL_METADATA_KEY:
+        set_testcase_build_url(testcase, metadata_value, update_testcase=False)
+      else:
+        testcase.set_metadata(
+            metadata_key, metadata_value, update_testcase=False)
 
   testcase.timestamp = utils.utcnow()
   testcase.created = testcase.timestamp
@@ -1938,12 +2068,20 @@ def clear_progression_pending(testcase):
 
 def sanitize_issue_metadata(metadata):
   """Return |metadata| with entries an untrusted worker must not control
-  dropped. Revision keys are coerced to int, and entries that cannot be coerced
-  are dropped."""
+  (e.g. env) dropped. Revision keys are coerced to int, and entries that cannot
+  be coerced are dropped. Metadata that is not a mapping is dropped entirely."""
+  if not isinstance(metadata, Mapping):
+    logs.warning(f'Ignoring non-dict issue metadata: {type(metadata).__name__}')
+    return {}
+
   sanitized = {}
   for key, value in metadata.items():
     if not isinstance(key, str):
       logs.warning(f'Ignoring non-string issue metadata key: {key!r}')
+      continue
+
+    if key in _BLOCKED_ISSUE_METADATA_KEYS:
+      logs.warning(f'Ignoring issue metadata that must not be set: {key}')
       continue
 
     if key in NUMERIC_METADATA_KEYS:

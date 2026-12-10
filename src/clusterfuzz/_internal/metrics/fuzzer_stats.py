@@ -20,6 +20,7 @@ import json
 import os
 import random
 import re
+import string
 
 from clusterfuzz._internal.base import memoize
 from clusterfuzz._internal.base import utils
@@ -35,6 +36,8 @@ from clusterfuzz._internal.system import shell
 
 STATS_FILE_EXTENSION = '.stats2'
 
+# Nested step names should be prefixed with '<parent_step>_' (e.g.,
+# 'fuzz_process_exec') so it is clear their duration is nested in the parent.
 _STEPS_DURATION_FIELDS = [
     {
         'name': 'process_crash',
@@ -43,6 +46,56 @@ _STEPS_DURATION_FIELDS = [
     },
     {
         'name': 'build_setup',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'fuzzer_setup',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'engine_prepare',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'parse_crash',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'round_cleanup',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'bad_build_check',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'corpus_download',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'corpus_upload',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'fuzz',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'fuzz_process_exec',
+        'type': 'INTERVAL',
+        'mode': 'NULLABLE',
+    },
+    {
+        'name': 'testcase_generation',
         'type': 'INTERVAL',
         'mode': 'NULLABLE',
     },
@@ -149,6 +202,9 @@ JOB_RUN_SCHEMA = {
         }
     ]
 }
+
+# Ignore the repeated uppercase digits.
+STATS_SHARD_PREFIXES = string.hexdigits[:-6]
 
 
 class FuzzerStatsError(ValueError):

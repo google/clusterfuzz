@@ -360,8 +360,8 @@ def _utask_postprocess(output):
     # Switch build url to use the less-optimized symbolized build with better
     # stacktrace.
     if symbolize_task_output.build_url:
-      testcase.set_metadata(
-          'build_url', symbolize_task_output.build_url, update_testcase=False)
+      data_handler.set_testcase_build_url(
+          testcase, symbolize_task_output.build_url, update_testcase=False)
 
     data_handler.update_testcase_comment(testcase,
                                          data_types.TaskState.FINISHED)

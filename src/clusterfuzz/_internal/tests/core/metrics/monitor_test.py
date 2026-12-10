@@ -17,8 +17,10 @@
 import datetime
 import os
 import queue
+import threading
 import time
 import unittest
+from unittest import mock
 from unittest.mock import patch
 
 from clusterfuzz._internal.metrics import monitor
@@ -43,6 +45,13 @@ class InitializeTest(unittest.TestCase):
     self.mock.get.return_value = True
 
     os.environ['BOT_NAME'] = 'somebot'
+    self._reset_monitor_state()
+    self.addCleanup(self._reset_monitor_state)
+
+  def _reset_monitor_state(self):
+    monitor._active_monitoring_count = 0
+    monitor._monitoring_daemon = None
+    monitor._preemption_poller = None
 
   def test_local(self):
     """Tests no initialization on local development."""
@@ -66,6 +75,23 @@ class InitializeTest(unittest.TestCase):
     """Tests initialization."""
     monitor.initialize()
     self.assertEqual(1, self.mock.start.call_count)
+
+  def test_initialize_swarming_monitored_resource(self):
+    """Tests Swarming bots populate instance_id from BOT_NAME even with IS_K8S_ENV."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['BOT_NAME'] = 'mac-103-h527'
+    os.environ['APPLICATION_ID'] = 'clusterfuzz-development'
+
+    monitor.initialize()
+
+    self.assertEqual(1, self.mock.start.call_count)
+    self.assertEqual(monitor._monitored_resource.labels['instance_id'],
+                     'mac-103-h527')
+    self.assertEqual(monitor._monitored_resource.labels['project_id'],
+                     'clusterfuzz-development')
+    self.assertEqual(monitor._monitored_resource.labels['zone'],
+                     'us-central1-f')
 
 
 class MonitorTest(unittest.TestCase):
@@ -334,6 +360,235 @@ class TestMonitoringDaemon(unittest.TestCase):
     assert not daemon._flushing_thread.is_alive()
     assert calls == 1
 
+  def test_monitoring_daemon_flush_triggers_flush_without_stopping(self):
+    """Tests that flush() wakes the daemon to flush without terminating it."""
+    flushed = threading.Event()
+    calls = 0
+
+    def mock_flush():
+      nonlocal calls
+      calls += 1
+      flushed.set()
+
+    daemon = monitor._MonitoringDaemon(mock_flush, 10000)
+    daemon.start()
+    self.assertEqual(0, calls)
+
+    daemon.flush()
+    self.assertTrue(flushed.wait(timeout=5))
+    self.assertEqual(1, calls)
+    self.assertTrue(daemon._flushing_thread.is_alive())
+
+    daemon.stop()
+    self.assertFalse(daemon._flushing_thread.is_alive())
+    self.assertEqual(2, calls)
+
+  def test_monitoring_daemons_serialize_flushes(self):
+    """Tests that concurrent _MonitoringDaemon instances never flush in parallel."""
+    first_flush_started = threading.Event()
+    release_first_flush = threading.Event()
+    second_flush_started = threading.Event()
+
+    in_flight = 0
+    max_in_flight = 0
+    call_num = 0
+    state_lock = threading.Lock()
+
+    def controlled_flush():
+      nonlocal in_flight, max_in_flight, call_num
+      with state_lock:
+        call_num += 1
+        current_call = call_num
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+
+      try:
+        if current_call == 1:
+          first_flush_started.set()
+          self.assertTrue(release_first_flush.wait(timeout=5))
+        else:
+          second_flush_started.set()
+      finally:
+        with state_lock:
+          in_flight -= 1
+
+    daemon1 = monitor._MonitoringDaemon(controlled_flush, 10000)
+    daemon2 = monitor._MonitoringDaemon(controlled_flush, 10000)
+    daemon1.start()
+    daemon2.start()
+
+    daemon1.flush()
+    self.assertTrue(first_flush_started.wait(timeout=5))
+
+    daemon2.flush()
+    self.assertFalse(second_flush_started.wait(timeout=0.05))
+
+    release_first_flush.set()
+    self.assertTrue(second_flush_started.wait(timeout=5))
+
+    daemon1.stop()
+    daemon2.stop()
+    self.assertEqual(1, max_in_flight)
+
+
+class WrapWithMonitoringTest(unittest.TestCase):
+  """Tests for reference-counted wrap_with_monitoring."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.config.local_config.ProjectConfig.get',
+        'clusterfuzz._internal.google_cloud_utils.compute_metadata.is_gce',
+        'clusterfuzz._internal.google_cloud_utils.compute_metadata.is_preemptible',
+        'clusterfuzz._internal.metrics.monitor.check_module_loaded',
+        'clusterfuzz._internal.metrics.monitor._flush_metrics',
+        'google.cloud.monitoring_v3.MetricServiceClient',
+        'signal.signal',
+    ])
+    helpers.patch_environ(self, {'BOT_NAME': 'somebot'})
+    self.mock.check_module_loaded.return_value = True
+    self.mock.get.return_value = True
+    self.mock.is_gce.return_value = False
+    self.mock.is_preemptible.return_value = False
+
+    monitor.stop(force=True)
+    self.addCleanup(monitor.stop, force=True)
+
+  def test_concurrent_wrap_with_monitoring(self):
+    """Tests 0->1 initializes once, 2->1 flushes without stopping, 1->0 stops."""
+    flushed = threading.Event()
+    self.mock._flush_metrics.side_effect = flushed.set
+
+    t1_entered = threading.Event()
+    t2_entered = threading.Event()
+    release_t1 = threading.Event()
+    release_t2 = threading.Event()
+
+    def worker(entered_event, release_event):
+      with monitor.wrap_with_monitoring():
+        entered_event.set()
+        self.assertTrue(release_event.wait(timeout=5))
+
+    t1 = threading.Thread(target=worker, args=(t1_entered, release_t1))
+    t2 = threading.Thread(target=worker, args=(t2_entered, release_t2))
+
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      t1.start()
+      self.assertTrue(t1_entered.wait(timeout=5))
+      daemon = monitor._monitoring_daemon
+      self.assertIsNotNone(daemon)
+      self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(1, self.mock.MetricServiceClient.call_count)
+
+      t2.start()
+      self.assertTrue(t2_entered.wait(timeout=5))
+      self.assertEqual(2, monitor._active_monitoring_count)
+      self.assertEqual(1, self.mock.MetricServiceClient.call_count)
+      self.assertIs(daemon, monitor._monitoring_daemon)
+
+      # Exiting first context (2->1) triggers a flush without stopping daemon.
+      release_t1.set()
+      t1.join(timeout=5)
+      self.assertFalse(t1.is_alive())
+      self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertIs(daemon, monitor._monitoring_daemon)
+      self.assertTrue(flushed.wait(timeout=5))
+      self.assertTrue(daemon._flushing_thread.is_alive())
+
+      # Exiting last context (1->0) stops and clears the daemon.
+      release_t2.set()
+      t2.join(timeout=5)
+      self.assertFalse(t2.is_alive())
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(daemon._flushing_thread.is_alive())
+      self.assertEqual(2, self.mock._flush_metrics.call_count)
+
+  def test_sequential_wrap_with_monitoring(self):
+    """Tests sequential wrap_with_monitoring calls initialize and stop cleanly."""
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with monitor.wrap_with_monitoring():
+        first_daemon = monitor._monitoring_daemon
+        self.assertIsNotNone(first_daemon)
+        self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(first_daemon._flushing_thread.is_alive())
+
+      with monitor.wrap_with_monitoring():
+        second_daemon = monitor._monitoring_daemon
+        self.assertIsNotNone(second_daemon)
+        self.assertIsNot(first_daemon, second_daemon)
+        self.assertEqual(1, monitor._active_monitoring_count)
+      self.assertEqual(0, monitor._active_monitoring_count)
+      self.assertIsNone(monitor._monitoring_daemon)
+      self.assertFalse(second_daemon._flushing_thread.is_alive())
+
+  def test_force_stop_with_active_contexts(self):
+    """Tests stop(force=True) stops daemon even when count > 1."""
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with monitor.wrap_with_monitoring():
+        with monitor.wrap_with_monitoring():
+          daemon = monitor._monitoring_daemon
+          self.assertEqual(2, monitor._active_monitoring_count)
+          monitor.stop(force=True)
+          self.assertEqual(0, monitor._active_monitoring_count)
+          self.assertIsNone(monitor._monitoring_daemon)
+          self.assertFalse(daemon._flushing_thread.is_alive())
+      self.assertEqual(0, monitor._active_monitoring_count)
+
+  def test_initialize_exception_leaves_count_unchanged(self):
+    """Tests that an exception in initialize() leaves the count unchanged."""
+    self.mock.MetricServiceClient.side_effect = RuntimeError('init failed')
+    with self.assertRaises(RuntimeError):
+      with monitor.wrap_with_monitoring():
+        pass
+    self.assertEqual(0, monitor._active_monitoring_count)
+
+  def test_trigger_shutdown_cleanup(self):
+    """Tests _trigger_shutdown_cleanup runs callbacks and force-stops."""
+    callback = mock.Mock()
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with patch.object(monitor, '_on_sigterm_callbacks', [callback]):
+        with monitor.wrap_with_monitoring():
+          with monitor.wrap_with_monitoring():
+            daemon = monitor._monitoring_daemon
+            self.assertEqual(2, monitor._active_monitoring_count)
+            monitor._trigger_shutdown_cleanup()
+            callback.assert_called_once()
+            self.assertEqual(0, monitor._active_monitoring_count)
+            self.assertIsNone(monitor._monitoring_daemon)
+            self.assertFalse(daemon._flushing_thread.is_alive())
+        self.assertEqual(0, monitor._active_monitoring_count)
+
+  def test_preemptible_poller_refcounting(self):
+    """Tests _PreemptionPoller starts once on 0->1 and stops on 1->0."""
+    self.mock.is_preemptible.return_value = True
+    with patch.object(monitor, 'FLUSH_INTERVAL_SECONDS', 10000):
+      with patch.object(monitor, '_PreemptionPoller') as mock_poller_cls:
+        poller = mock_poller_cls.return_value
+        with monitor.wrap_with_monitoring():
+          self.assertEqual(1, monitor._active_monitoring_count)
+          self.assertIs(poller, monitor._preemption_poller)
+          mock_poller_cls.assert_called_once_with(
+              monitor.PREEMPTION_CHECK_INTERVAL)
+          poller.start.assert_called_once()
+          poller.stop.assert_not_called()
+
+          with monitor.wrap_with_monitoring():
+            self.assertEqual(2, monitor._active_monitoring_count)
+            self.assertIs(poller, monitor._preemption_poller)
+            mock_poller_cls.assert_called_once()
+            poller.start.assert_called_once()
+            poller.stop.assert_not_called()
+
+          self.assertEqual(1, monitor._active_monitoring_count)
+          self.assertIs(poller, monitor._preemption_poller)
+          poller.stop.assert_not_called()
+
+        self.assertEqual(0, monitor._active_monitoring_count)
+        self.assertIsNone(monitor._preemption_poller)
+        poller.stop.assert_called_once()
+
 
 @unittest.skip('Skip this because it\'s only used by metzman for debugging.')
 class JonathanDebugTest(unittest.TestCase):
@@ -403,86 +658,6 @@ class JonathanDebugTest(unittest.TestCase):
     ], result.buckets)
 
 
-class TimeMetricTrackerTest(unittest.TestCase):
-  """Tests for TimeMetricTracker."""
-
-  def setUp(self):
-    monitor.metrics_store().reset_for_testing()
-    helpers.patch(self, [
-        'clusterfuzz._internal.metrics.monitor.check_module_loaded',
-        'time.time',
-    ])
-    self.mock.check_module_loaded.return_value = True
-    self.mock_time = helpers.MockTime(start_time=10.0)
-    self.mock.time.side_effect = self.mock_time.time
-
-  def test_counter_metric_success(self):
-    """Test tracking time with CounterMetric and has_success_label=True."""
-    metric = monitor.CounterMetric(
-        'test_counter',
-        description='test',
-        field_spec=[
-            monitor.StringField('tag'),
-            monitor.BooleanField('success'),
-        ])
-    labels = {'tag': 'val'}
-    with monitor.TimeMetricTracker(metric, labels, has_success_label=True):
-      self.mock_time.advance(4.9)
-
-    self.assertEqual({'tag': 'val'}, labels)
-    self.assertEqual(4, metric.get({'tag': 'val', 'success': True}))
-
-  def test_counter_metric_fail_called(self):
-    """Test tracking time when fail() is explicitly called."""
-    metric = monitor.CounterMetric(
-        'test_counter',
-        description='test',
-        field_spec=[monitor.BooleanField('success')])
-    with monitor.TimeMetricTracker(metric, has_success_label=True) as tracker:
-      self.mock_time.advance(3.2)
-      tracker.fail()
-
-    self.assertEqual(3, metric.get({'success': False}))
-
-  def test_counter_metric_exception_raised(self):
-    """Test tracking time when an exception is raised inside the block."""
-    metric = monitor.CounterMetric(
-        'test_counter',
-        description='test',
-        field_spec=[monitor.BooleanField('success')])
-    with self.assertRaises(RuntimeError):
-      with monitor.TimeMetricTracker(metric, has_success_label=True):
-        self.mock_time.advance(7.6)
-        raise RuntimeError('test error')
-
-    self.assertEqual(7, metric.get({'success': False}))
-
-  def test_cumulative_distribution_metric(self):
-    """Test tracking float duration with CumulativeDistributionMetric."""
-    metric = monitor.CumulativeDistributionMetric(
-        'test_dist',
-        description='test',
-        bucketer=monitor.FixedWidthBucketer(width=1.0, num_finite_buckets=5),
-        field_spec=[monitor.StringField('tag')])
-    with monitor.TimeMetricTracker(metric, {'tag': 'val'}):
-      self.mock_time.advance(2.5)
-
-    dist = metric.get({'tag': 'val'})
-    self.assertEqual(1, dist.count)
-    self.assertAlmostEqual(2.5, dist.sum)
-
-  def test_gauge_metric(self):
-    """Test tracking float duration with Gauge."""
-    metric = monitor.GaugeMetric(
-        'test_gauge',
-        description='test',
-        field_spec=[monitor.StringField('tag')])
-    with monitor.TimeMetricTracker(metric, {'tag': 'val'}):
-      self.mock_time.advance(3.7)
-
-    self.assertEqual(3, metric.get({'tag': 'val'}))
-
-
 class TimeStatTrackerTest(unittest.TestCase):
   """Tests for TimeStatTracker."""
 
@@ -518,12 +693,12 @@ class TimeStatTrackerTest(unittest.TestCase):
     self.assertEqual(1, dist.count)
     self.assertAlmostEqual(4.5, dist.sum)
 
-  def test_track_failure_exception_not_reraised(self):
-    """Test TimeStatTrackerFailureException marks failure without re-raising."""
+  def test_track_step_fail(self):
+    """Test if step.fail() marks failure."""
     tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
-    with tracker.track('step_1'):
+    with tracker.track('step_1') as step:
       self.mock_time.advance(3.2)
-      raise monitor.TimeStatTrackerFailureException()
+      step.fail()
 
     self.assertEqual({'step_1': datetime.timedelta(seconds=3.2)}, tracker.stats)
     dist = self.metric.get({'tag': 'val', 'step': 'step_1', 'success': False})
@@ -572,8 +747,281 @@ class TimeStatTrackerTest(unittest.TestCase):
       self.mock_time.advance(4.5)
     with tracker.track('step_1'):
       self.mock_time.advance(3.2)
+    tracker.record('step_1', 2.3)
 
-    self.assertEqual({'step_1': datetime.timedelta(seconds=7.7)}, tracker.stats)
+    self.assertEqual(
+        {
+            'step_1': datetime.timedelta(seconds=10.0)
+        }, tracker.stats)
     dist = self.metric.get({'tag': 'val', 'step': 'step_1', 'success': True})
-    self.assertEqual(2, dist.count)
-    self.assertAlmostEqual(7.7, dist.sum)
+    self.assertEqual(3, dist.count)
+    self.assertAlmostEqual(10.0, dist.sum)
+
+  def test_sequential_steps_no_error(self):
+    """Test that sequential (non-nested) steps do not log errors."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('step_1'):
+      self.mock_time.advance(1.0)
+    with tracker.track('step_2'):
+      self.mock_time.advance(2.0)
+
+    self.mock.error.assert_not_called()
+    self.assertIsNone(tracker.current_step)
+
+  def test_nested_step_logs_error(self):
+    """Test that a nested step logs an error but is still tracked."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('outer'):
+      self.mock_time.advance(1.0)
+      with tracker.track('inner'):
+        self.mock_time.advance(2.0)
+
+    self.mock.error.assert_called_once()
+    error_message = self.mock.error.call_args[0][0]
+    self.assertIn('outer', error_message)
+    self.assertIn('inner', error_message)
+    self.assertEqual(
+        {
+            'outer': datetime.timedelta(seconds=3.0),
+            'inner': datetime.timedelta(seconds=2.0),
+        },
+        tracker.stats)
+    self.assertIsNone(tracker.current_step)
+
+  def test_nested_step_restores_parent(self):
+    """Test that the parent step is restored after a nested step exits."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('outer'):
+      with tracker.track('inner_1'):
+        self.assertEqual('inner_1', tracker.current_step)
+        with tracker.track('inner_1.2'):
+          self.assertEqual('inner_1.2', tracker.current_step)
+        self.assertEqual('inner_1', tracker.current_step)
+      self.assertEqual('outer', tracker.current_step)
+      with tracker.track('inner_2'):
+        pass
+
+    expected_nested_steps = [
+        ('outer', 'inner_1'),
+        ('inner_1', 'inner_1.2'),
+        ('outer', 'inner_2'),
+    ]
+    self.assertEqual(len(expected_nested_steps), self.mock.error.call_count)
+    for (parent_step, current_step), call_args in zip(
+        expected_nested_steps, self.mock.error.call_args_list):
+      error_message = call_args[0][0]
+      self.assertIn(parent_step, error_message)
+      self.assertIn(current_step, error_message)
+    self.assertIsNone(tracker.current_step)
+
+  def test_current_step_reset_on_exception(self):
+    """Test that current step is reset when the step raises."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with self.assertRaises(RuntimeError):
+      with tracker.track('step_1'):
+        raise RuntimeError('boom')
+
+    self.assertIsNone(tracker.current_step)
+    with tracker.track('step_2'):
+      pass
+    self.mock.error.assert_not_called()
+
+  def test_track_nested_expected_parent(self):
+    """Test that explicitly specifying expected_parent_step logs no error."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('outer'):
+      self.mock_time.advance(1.0)
+      with tracker.track('inner', expected_parent_step='outer'):
+        self.assertEqual('inner', tracker.current_step)
+        self.mock_time.advance(2.0)
+      self.assertEqual('outer', tracker.current_step)
+
+    self.mock.error.assert_not_called()
+    self.assertEqual(
+        {
+            'outer': datetime.timedelta(seconds=3.0),
+            'inner': datetime.timedelta(seconds=2.0),
+        },
+        tracker.stats)
+    outer_dist = self.metric.get({
+        'tag': 'val',
+        'step': 'outer',
+        'success': True
+    })
+    self.assertEqual(1, outer_dist.count)
+    self.assertAlmostEqual(3.0, outer_dist.sum)
+    inner_dist = self.metric.get({
+        'tag': 'val',
+        'step': 'inner',
+        'success': True
+    })
+    self.assertEqual(1, inner_dist.count)
+    self.assertAlmostEqual(2.0, inner_dist.sum)
+    self.assertIsNone(tracker.current_step)
+
+  def test_track_expected_parent_mismatch(self):
+    """Test that track logs an error when expected_parent_step does not match."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('outer'):
+      with tracker.track('inner', expected_parent_step='other'):
+        self.mock_time.advance(2.0)
+
+    self.mock.error.assert_called_once()
+    error_message = self.mock.error.call_args[0][0]
+    self.assertIn('outer', error_message)
+    self.assertIn('other', error_message)
+    self.assertIn('inner', error_message)
+    self.assertEqual(
+        {
+            'outer': datetime.timedelta(seconds=2.0),
+            'inner': datetime.timedelta(seconds=2.0),
+        },
+        tracker.stats)
+    self.assertIsNone(tracker.current_step)
+
+  def test_track_expected_parent_without_active_step(self):
+    """Test that track logs an error when expected_parent_step is set at top level."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('inner', expected_parent_step='outer'):
+      self.mock_time.advance(1.5)
+
+    self.mock.error.assert_called_once()
+    error_message = self.mock.error.call_args[0][0]
+    self.assertIn('outer', error_message)
+    self.assertIn('inner', error_message)
+    self.assertEqual({'inner': datetime.timedelta(seconds=1.5)}, tracker.stats)
+    self.assertIsNone(tracker.current_step)
+
+  def test_record_success(self):
+    """Test recording a manual measurement on success."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    tracker.record('step_1', 4.5)
+
+    self.mock.error.assert_not_called()
+    self.assertEqual({'step_1': datetime.timedelta(seconds=4.5)}, tracker.stats)
+    dist = self.metric.get({'tag': 'val', 'step': 'step_1', 'success': True})
+    self.assertEqual(1, dist.count)
+    self.assertAlmostEqual(4.5, dist.sum)
+
+  def test_record_failure(self):
+    """Test recording a manual measurement on failure."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    tracker.record('step_1', 3.2, False)
+
+    self.mock.error.assert_not_called()
+    self.assertEqual({'step_1': datetime.timedelta(seconds=3.2)}, tracker.stats)
+    dist = self.metric.get({'tag': 'val', 'step': 'step_1', 'success': False})
+    self.assertEqual(1, dist.count)
+    self.assertAlmostEqual(3.2, dist.sum)
+
+  def test_record_nested_expected_parent(self):
+    """Test manual measurement nested inside an expected parent step."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('outer'):
+      self.mock_time.advance(1.0)
+      tracker.record('inner', 2.5, expected_parent_step='outer')
+      self.assertEqual('outer', tracker.current_step)
+      self.mock_time.advance(2.0)
+
+    self.mock.error.assert_not_called()
+    self.assertEqual(
+        {
+            'outer': datetime.timedelta(seconds=3.0),
+            'inner': datetime.timedelta(seconds=2.5),
+        },
+        tracker.stats)
+    inner_dist = self.metric.get({
+        'tag': 'val',
+        'step': 'inner',
+        'success': True
+    })
+    self.assertEqual(1, inner_dist.count)
+    self.assertAlmostEqual(2.5, inner_dist.sum)
+    self.assertIsNone(tracker.current_step)
+
+  def test_record_nested_unexpected_parent(self):
+    """Test manual measurement logs an error when nested without expected parent."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('outer'):
+      tracker.record('inner', 2.0)
+
+    self.mock.error.assert_called_once()
+    error_message = self.mock.error.call_args[0][0]
+    self.assertIn('outer', error_message)
+    self.assertIn('inner', error_message)
+    self.assertEqual(
+        {
+            'outer': datetime.timedelta(seconds=0.0),
+            'inner': datetime.timedelta(seconds=2.0),
+        },
+        tracker.stats)
+    self.assertIsNone(tracker.current_step)
+
+  def test_track_self_nesting_logs_error(self):
+    """Test that track logs an error when expected_parent_step equals step."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('step_1'):
+      with tracker.track('step_1', expected_parent_step='step_1'):
+        self.mock_time.advance(1.5)
+
+    self.mock.error.assert_called_once()
+    error_message = self.mock.error.call_args[0][0]
+    self.assertIn('step_1', error_message)
+    self.assertIsNone(tracker.current_step)
+
+  def test_record_self_nesting_logs_error(self):
+    """Test that record logs an error when expected_parent_step equals step."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with tracker.track('step_1'):
+      tracker.record('step_1', 2.0, expected_parent_step='step_1')
+
+    self.mock.error.assert_called_once()
+    error_message = self.mock.error.call_args[0][0]
+    self.assertIn('step_1', error_message)
+    self.assertIsNone(tracker.current_step)
+
+  def test_record_negative_duration_clamped_to_zero(self):
+    """Test that negative durations log an error and are clamped to 0."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    tracker.record('step_1', -1.5)
+
+    self.mock.error.assert_called_once()
+    error_message = self.mock.error.call_args[0][0]
+    self.assertIn('step_1', error_message)
+    self.assertEqual({'step_1': datetime.timedelta(seconds=0.0)}, tracker.stats)
+    dist = self.metric.get({'tag': 'val', 'step': 'step_1', 'success': True})
+    self.assertEqual(1, dist.count)
+    self.assertAlmostEqual(0.0, dist.sum)
+
+  def test_track_nested_exception_unwinds(self):
+    """Test that an exception in a nested step fails both and unwinds state."""
+    tracker = monitor.TimeStatTracker(self.metric, {'tag': 'val'})
+    with self.assertRaises(ValueError):
+      with tracker.track('outer'):
+        self.mock_time.advance(1.0)
+        with tracker.track('inner', expected_parent_step='outer'):
+          self.mock_time.advance(2.0)
+          raise ValueError('boom')
+
+    self.mock.error.assert_not_called()
+    self.assertIsNone(tracker.current_step)
+    self.assertEqual(
+        {
+            'outer': datetime.timedelta(seconds=3.0),
+            'inner': datetime.timedelta(seconds=2.0),
+        },
+        tracker.stats)
+    outer_dist = self.metric.get({
+        'tag': 'val',
+        'step': 'outer',
+        'success': False
+    })
+    self.assertEqual(1, outer_dist.count)
+    self.assertAlmostEqual(3.0, outer_dist.sum)
+    inner_dist = self.metric.get({
+        'tag': 'val',
+        'step': 'inner',
+        'success': False
+    })
+    self.assertEqual(1, inner_dist.count)
+    self.assertAlmostEqual(2.0, inner_dist.sum)

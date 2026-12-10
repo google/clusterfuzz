@@ -12,8 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Storage tests."""
+from concurrent import futures
 import datetime
+import io
 import os
+import stat
+import tempfile
+import threading
 import unittest
 from unittest import mock
 import urllib.parse
@@ -319,19 +324,42 @@ class SignedUrlDownloadTest(fake_filesystem_unittest.TestCase):
     self.mock.use_async_http.return_value = False
 
   def test_failed_download_does_not_open_or_leave_empty_file(self):
-    """If download_signed_url raises, the destination file is never opened or
-    created."""
+    """If an HTTP download fails before or during streaming, the destination
+    file is never created and no temporary file is left behind."""
     filepath = '/bundle/data.db'
+    self.mock._provider.return_value = storage.GcsProvider()  # pylint: disable=protected-access
+
+    error_response = mock.MagicMock(ok=False, status_code=404, text='not found')
+    error_response.__enter__.return_value = error_response
+    session = mock.MagicMock()
+    session.get.return_value = error_response
 
     with mock.patch.object(
-        storage, 'download_signed_url', side_effect=RuntimeError('boom')), \
-         mock.patch('builtins.open', wraps=open) as mocked_open:
+        storage,
+        '_integration_test_env_doesnt_support_signed_urls',
+        return_value=False), \
+        mock.patch.object(storage, '_signed_url_session', return_value=session), \
+        mock.patch.object(storage.retry, 'sleep'), \
+        mock.patch('builtins.open', wraps=open) as mocked_open:
       self.assertFalse(
           storage._error_tolerant_download_signed_url_to_file(  # pylint: disable=protected-access
               ('https://storage.googleapis.com/b/data.db', filepath)))
       mocked_open.assert_not_called()
 
-    self.assertFalse(os.path.exists(filepath))
+      def broken_stream(chunk_size=1):
+        del chunk_size
+        yield b'partial'
+        raise storage.requests.exceptions.ChunkedEncodingError('dropped')
+
+      stream_response = mock.MagicMock(ok=True)
+      stream_response.__enter__.return_value = stream_response
+      stream_response.iter_content.side_effect = broken_stream
+      session.get.return_value = stream_response
+      self.assertFalse(
+          storage._error_tolerant_download_signed_url_to_file(  # pylint: disable=protected-access
+              ('https://storage.googleapis.com/b/data.db', filepath)))
+
+    self.assertEqual(os.listdir('/bundle'), [])
 
   def test_valid_bundle_paths(self):
     """Valid relative paths resolve under the bundle directory."""
@@ -439,11 +467,16 @@ class SignedUrlDownloadTest(fake_filesystem_unittest.TestCase):
         f'{bucket}/{urllib.parse.quote(rel)}{_SIGNED_QUERY}' for rel in blobs
     ]
 
+    def fake_download_to_filepath(url, filepath):
+      rel = storage._get_relative_path_from_signed_url(  # pylint: disable=protected-access
+          url, f'gs://{bucket}')
+      with open(filepath, 'wb') as fp:
+        fp.write(blobs[rel])
+
     with mock.patch.object(
-        storage,
-        'download_signed_url',
-        side_effect=lambda u: blobs[storage._get_relative_path_from_signed_url(  # pylint: disable=protected-access
-            u, f'gs://{bucket}')]):
+        self.provider,
+        'download_signed_url_to_filepath',
+        side_effect=fake_download_to_filepath):
       sync_results = storage.download_signed_urls_preserving_paths(
           urls, '/sync_bundle', f'gs://{bucket}')
 
@@ -478,8 +511,7 @@ class SignedUrlDownloadTest(fake_filesystem_unittest.TestCase):
     """An underivable URL falls back to a uuid name and redacts the query."""
     bad_url = 'https://custom.host.example/bucket/data.db' + _SIGNED_QUERY
 
-    with mock.patch.object(
-        storage, 'download_signed_url', return_value=b'content'), \
+    with mock.patch.object(self.provider, 'download_signed_url_to_filepath'), \
          mock.patch.object(storage.logs, 'error') as mock_error:
       results = storage.download_signed_urls_preserving_paths(
           [bad_url], '/fallback_dir', 'gs://bucket')
@@ -496,13 +528,19 @@ class SignedUrlDownloadTest(fake_filesystem_unittest.TestCase):
     root_url = 'https://storage.googleapis.com/b/' + _SIGNED_QUERY
     good_url = 'https://storage.googleapis.com/b/data.db' + _SIGNED_QUERY
 
+    def fake_download(_, filepath):
+      with open(filepath, 'wb') as fp:
+        fp.write(b'data')
+
     with mock.patch.object(
-        storage, 'download_signed_url', return_value=b'data') as mock_download, \
+        self.provider,
+        'download_signed_url_to_filepath',
+        side_effect=fake_download) as mock_download, \
          mock.patch.object(storage.logs, 'error') as mock_error:
       results = storage.download_signed_urls_preserving_paths(
           [root_url, good_url], '/root_dir', 'gs://b')
 
-    mock_download.assert_called_once_with(good_url)
+    mock_download.assert_called_once_with(good_url, '/root_dir/data.db')
     self.assertEqual([r.filepath for r in results], ['/root_dir/data.db'])
     self.assertEqual(os.listdir('/root_dir'), ['data.db'])
 
@@ -659,3 +697,174 @@ class GetRelativePathFromSignedUrlTest(unittest.TestCase):
           storage._get_relative_path_from_signed_url(  # pylint: disable=protected-access
               url, 'gs://b')
         self.assertNotIn('X-Goog-Signature', str(ctx.exception))
+
+
+class SignedUrlSessionTest(unittest.TestCase):
+  """Tests for the requests.Session shared by signed URL operations."""
+
+  def setUp(self):
+    self._reset_session()
+    self.addCleanup(self._reset_session)
+
+    patcher = mock.patch.object(
+        storage,
+        '_integration_test_env_doesnt_support_signed_urls',
+        return_value=False)
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
+  @staticmethod
+  def _reset_session():
+    """Drops the session cached for the current thread, if any."""
+    for name in ('signed_url_session', 'signed_url_session_pid'):
+      if hasattr(storage._local, name):  # pylint: disable=protected-access
+        delattr(storage._local, name)  # pylint: disable=protected-access
+
+  @staticmethod
+  def _session():
+    return storage._signed_url_session()  # pylint: disable=protected-access
+
+  def test_operations_reuse_one_session(self):
+    """Downloads, uploads and deletes all reuse a single session."""
+    # Bare requests.get/put/delete are mocked too, so a call site that stops
+    # using the session fails the assertions below instead of reaching the
+    # network.
+    with tempfile.TemporaryDirectory() as tmpdir, mock.patch.multiple(
+        storage.requests,
+        Session=mock.DEFAULT,
+        get=mock.DEFAULT,
+        put=mock.DEFAULT,
+        delete=mock.DEFAULT) as mocks:
+      session = mocks['Session'].return_value
+      response = session.get.return_value
+      response.__enter__.return_value = response
+      response.ok = True
+      response.content = b'data'
+      response.iter_content.return_value = [b'data']
+      provider = storage.GcsProvider()
+
+      provider.download_signed_url('https://signed/a')
+      provider.download_signed_url('https://signed/b')
+      provider.download_signed_url_to_filepath('https://signed/file',
+                                               os.path.join(tmpdir, 'file'))
+      provider.upload_signed_url(b'data', 'https://signed/c')
+      provider.delete_signed_url('https://signed/d')
+
+    mocks['Session'].assert_called_once()
+    self.assertEqual(session.get.call_count, 3)
+    session.put.assert_called_once()
+    session.delete.assert_called_once()
+
+  def test_new_session_per_thread(self):
+    """Concurrent calls across threads use distinct sessions."""
+    barrier = threading.Barrier(2, timeout=5)
+    sessions = []
+
+    def fake_get(url, **kwargs):
+      del kwargs
+      barrier.wait()
+      return mock.MagicMock(ok=True, content=url.encode())
+
+    session_class = storage.requests.Session
+
+    def make_session():
+      session = mock.create_autospec(session_class, instance=True)
+      session.get.side_effect = fake_get
+      sessions.append(session)
+      return session
+
+    provider = storage.GcsProvider()
+    with mock.patch.multiple(
+        storage.requests, Session=make_session, get=mock.DEFAULT) as mocks:
+      with futures.ThreadPoolExecutor(max_workers=2) as executor:
+        results = list(
+            executor.map(provider.download_signed_url,
+                         ['https://signed/a', 'https://signed/b']))
+
+    self.assertEqual(results, [b'https://signed/a', b'https://signed/b'])
+    self.assertEqual(len(sessions), 2)
+    self.assertIsNot(sessions[0], sessions[1])
+    sessions[0].get.assert_called_once()
+    sessions[1].get.assert_called_once()
+    self.assertEqual({s.get.call_args[0][0] for s in sessions},
+                     {'https://signed/a', 'https://signed/b'})
+    mocks['get'].assert_not_called()
+
+  def test_new_session_after_fork(self):
+    """A process that inherited its parent's session creates its own."""
+    parent_session = self._session()
+
+    with mock.patch.object(storage.os, 'getpid', return_value=os.getpid() + 1):
+      child_session = self._session()
+      self.assertIsNot(child_session, parent_session)
+      self.assertIs(self._session(), child_session)
+
+  def test_upload_rewinds_file_on_retry(self):
+    """A retry after a dropped connection rewinds a file-like body instead of
+    uploading from EOF."""
+    sent = []
+
+    def fake_send(request, **kwargs):
+      del kwargs
+      sent.append((request.headers.get('Content-Length'), request.body.read()))
+      if len(sent) == 1:
+        raise storage.requests.exceptions.ConnectionError('connection dropped')
+      response = storage.requests.Response()
+      response.status_code = 200
+      return response
+
+    payload = b'testcase-bytes'
+    with mock.patch.object(
+        storage, '_provider', return_value=storage.GcsProvider()), \
+        mock.patch.object(storage.retry, 'sleep'), \
+        mock.patch.object(self._session(), 'send', side_effect=fake_send):
+      result = storage.upload_signed_url(
+          io.BytesIO(payload), 'https://signed/upload')
+
+    self.assertTrue(result)
+    expected = (str(len(payload)), payload)
+    self.assertEqual(sent, [expected, expected])
+
+  def test_download_to_filepath_streams_and_retries(self):
+    """Streams chunks via a temp file without reading .content, retrying and
+    cleaning up partial temp files on truncated or dropped streams."""
+    attempts = 0
+
+    def fake_get(url, **kwargs):
+      nonlocal attempts
+      attempts += 1
+      self.assertEqual(url, 'https://signed/large.pdf')
+      self.assertTrue(kwargs.get('stream'))
+      response = mock.MagicMock(ok=True)
+      response.__enter__.return_value = response
+      type(response).content = mock.PropertyMock(
+          side_effect=AssertionError('.content must not be accessed'))
+      if attempts == 1:
+        response.iter_content.return_value = iter([b'stale-truncated'])
+        response.raw.length_remaining = 5
+      else:
+        response.iter_content.return_value = iter([b'chunk-1-', b'chunk-2'])
+        response.raw.length_remaining = 0
+      return response
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+      filepath = os.path.join(tmpdir, 'large.pdf')
+      with mock.patch.object(
+          storage, '_provider', return_value=storage.GcsProvider()), \
+          mock.patch.object(storage.retry, 'sleep'), \
+          mock.patch.object(self._session(), 'get', side_effect=fake_get):
+        result = storage.download_signed_url_to_filepath(
+            'https://signed/large.pdf', filepath)
+
+      self.assertEqual(result, filepath)
+      self.assertEqual(attempts, 2)
+      self.assertEqual(os.listdir(tmpdir), ['large.pdf'])
+      with open(filepath, 'rb') as fp:
+        self.assertEqual(fp.read(), b'chunk-1-chunk-2')
+
+      ref_path = os.path.join(tmpdir, 'ref')
+      with open(ref_path, 'wb') as fp:
+        fp.write(b'x')
+      self.assertEqual(
+          stat.S_IMODE(os.stat(filepath).st_mode),
+          stat.S_IMODE(os.stat(ref_path).st_mode))

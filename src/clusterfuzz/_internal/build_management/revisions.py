@@ -16,6 +16,7 @@
 import ast
 import base64
 import bisect
+import html
 import os
 import re
 import time
@@ -682,16 +683,21 @@ def get_start_and_end_revision(revision_range):
 
 def format_revision_list(revisions, use_html=True):
   """Converts component revision list to html."""
+
+  def escape(value):
+    return html.escape(str(value)) if use_html else value
+
   result = ''
   for revision in revisions:
     if revision['component']:
-      result += '%s: ' % revision['component']
+      result += '%s: ' % escape(revision['component'])
 
     if 'link_url' in revision and revision['link_url'] and use_html:
       result += '<a target="_blank" href="{link_url}">{link_text}</a>'.format(
-          link_url=revision['link_url'], link_text=revision['link_text'])
+          link_url=escape(revision['link_url']),
+          link_text=escape(revision['link_text']))
     else:
-      result += revision['link_text']
+      result += escape(revision['link_text'])
 
     if use_html:
       result += '<br />'

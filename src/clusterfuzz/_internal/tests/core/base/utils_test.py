@@ -482,15 +482,25 @@ class CheckServiceAccountEmailTest(unittest.TestCase):
 
   @parameterized.parameterized.expand([
       'project-id.domain.com@appspot.gserviceaccount.com',
-      '123-compute@developer.iam.gserviceaccount.com'
+      '123-compute@developer.iam.gserviceaccount.com',
+      '123-compute@developer.gserviceaccount.com',
+      'sa@gserviceaccount.com',
   ])
   def test_is_service_account(self, sa_email):
     """Test the expected service account email pattern."""
     self.assertTrue(utils.is_service_account(sa_email))
 
   @parameterized.parameterized.expand([
-      'test@google.com', 'test@chromium.com',
-      'test.not.email.gserviceaccount.com'
+      'test@google.com',
+      'test@chromium.com',
+      'test.not.email.gserviceaccount.com',
+      'alice@evilgserviceaccount.com',
+      'alice@sub.evilgserviceaccount.com',
+      'alice@.gserviceaccount.com',
+      '@appspot.gserviceaccount.com',
+      'a@b@appspot.gserviceaccount.com',
+      'alice@appspot.gserviceaccount.com.evil.com',
+      '',
   ])
   def test_is_not_service_account(self, email):
     """Test for email patterns that are not from service accounts."""
@@ -734,3 +744,67 @@ class CreateTempFileTest(unittest.TestCase):
       self.assertTrue(file_path.startswith(tmpdir))
       self.assertIn('prefix_', file_path)
       self.assertTrue(file_path.endswith('_suffix'))
+
+
+class GetInstanceNameTest(unittest.TestCase):
+  """Tests for get_instance_name."""
+
+  def setUp(self):
+    patcher = mock.patch.dict(os.environ, {}, clear=True)
+    self.addCleanup(patcher.stop)
+    patcher.start()
+
+  def test_swarming_with_k8s_env_uses_bot_name(self):
+    """Swarming bots use BOT_NAME even when IS_K8S_ENV=True and HOSTNAME is
+    unset."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['BOT_NAME'] = 'mac-103-h527'
+    self.assertEqual(utils.get_instance_name(), 'mac-103-h527')
+
+  def test_swarming_with_k8s_env_prefers_bot_name_over_hostname(self):
+    """Swarming bots prefer BOT_NAME over HOSTNAME when IS_K8S_ENV=True."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['BOT_NAME'] = 'lin-30-h709'
+    os.environ['HOSTNAME'] = 'container-hostname'
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+  def test_swarming_falls_back_to_hostname_when_bot_name_unset_or_empty(self):
+    """Swarming bots fall back to HOSTNAME when BOT_NAME is unset or empty."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['HOSTNAME'] = 'lin-30-h709'
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+    os.environ['BOT_NAME'] = ''
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+  def test_swarming_empty_when_bot_name_and_hostname_unset(self):
+    """Swarming bots return empty string when both BOT_NAME and HOSTNAME are
+    unset."""
+    os.environ['SWARMING_BOT'] = 'True'
+    self.assertEqual(utils.get_instance_name(), '')
+
+  def test_k8s_uses_hostname(self):
+    """Non-Swarming Kubernetes pods use HOSTNAME."""
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['HOSTNAME'] = 'k8s-pod-1'
+    os.environ['BOT_NAME'] = 'bot-1'
+    self.assertEqual(utils.get_instance_name(), 'k8s-pod-1')
+
+  def test_app_engine_uses_gae_instance(self):
+    """App Engine instances use GAE_INSTANCE."""
+    os.environ['GAE_ENV'] = 'standard'
+    os.environ['GAE_INSTANCE'] = 'gae-instance-1'
+    os.environ['BOT_NAME'] = 'bot-1'
+    self.assertEqual(utils.get_instance_name(), 'gae-instance-1')
+
+  def test_default_uses_bot_name(self):
+    """Standard bots fall back to BOT_NAME."""
+    os.environ['BOT_NAME'] = 'clusterfuzz-linux-0001'
+    self.assertEqual(utils.get_instance_name(), 'clusterfuzz-linux-0001')
+
+  def test_empty_when_unset(self):
+    """Returns empty string when no environment identity is set."""
+    self.assertEqual(utils.get_instance_name(), '')

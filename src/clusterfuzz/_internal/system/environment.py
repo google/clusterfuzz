@@ -28,6 +28,11 @@ import yaml
 
 from clusterfuzz._internal import fuzzing
 
+try:
+  import resource
+except ImportError:
+  resource = None
+
 # Tools supporting customization of options via ADDITIONAL_{TOOL_NAME}_OPTIONS.
 # FIXME: Support ADDITIONAL_UBSAN_OPTIONS and ADDITIONAL_LSAN_OPTIONS in an
 # ASAN instrumented build.
@@ -35,6 +40,11 @@ SUPPORTED_MEMORY_TOOLS_FOR_OPTIONS = [
     'HWASAN', 'ASAN', 'KASAN', 'CFI', 'MSAN', 'TSAN', 'UBSAN', 'NOSANITIZER',
     'MTE'
 ]
+
+# Environment variables holding the options of the tools above, e.g.
+# ASAN_OPTIONS.
+_MEMORY_TOOL_OPTIONS_VARIABLES = frozenset(
+    f'{tool}_OPTIONS' for tool in SUPPORTED_MEMORY_TOOLS_FOR_OPTIONS)
 
 SANITIZER_NAME_MAP = {
     'ASAN': 'address',
@@ -62,6 +72,16 @@ _UNSUFFIXED_ARCHS = {
     'x86_64',
     'x86',
 }
+
+TARGET_OPEN_FILE_LIMIT = 65535
+BUNDLED_GLIBC_SONAMES = (
+    'libc.so.6',
+    'libm.so.6',
+    'libpthread.so.0',
+    'librt.so.1',
+    'libdl.so.2',
+    'libresolv.so.2',
+)
 
 
 class UtaskMainRuntime(enum.Enum):
@@ -100,6 +120,15 @@ def _maybe_convert_to_int(value):
 # double quotes) colon.
 UNQUOTED_COLON_REGEX = re.compile('((?:[^\'":]|\'[^\']*\'|"[^"]*")+)')
 
+# Option names accepted in a memory tool options string from an untrusted
+# source. Sanitizer flags are plain identifiers. Spaces and tabs around a name
+# are accepted, because job definitions have them (e.g. after a colon) and
+# sanitizers skip them. This also keeps out names that mean something else once
+# the parsed options are stored as JSON, such as '__type__' (see
+# json_utils.JSONDecoder).
+_UNTRUSTED_MEMORY_TOOL_OPTION_NAME_REGEX = re.compile(
+    r'[ \t]*[A-Za-z][A-Za-z0-9_]*[ \t]*')
+
 
 def _parse_memory_tool_options(options_str):
   """Parses memory tool options into a dict."""
@@ -124,6 +153,29 @@ def _parse_memory_tool_options(options_str):
     parsed[option_name] = option_value
 
   return parsed
+
+
+def parse_memory_tool_options(options_str):
+  """Parses a memory tool options string (e.g. the value of ASAN_OPTIONS) into
+  a dict, without reading or changing the environment. Raises ValueError if
+  the string is malformed, has an option name that is not a plain identifier,
+  apart from spaces or tabs around it, or has a null byte, a carriage return or
+  a line feed."""
+  if any(char in options_str for char in ('\0', '\r', '\n')):
+    raise ValueError('Invalid character in memory tool options.')
+
+  parsed = _parse_memory_tool_options(options_str)
+  for option_name in parsed:
+    if not _UNTRUSTED_MEMORY_TOOL_OPTION_NAME_REGEX.fullmatch(option_name):
+      raise ValueError('Invalid memory tool option name.')
+
+  return parsed
+
+
+def is_memory_tool_options_variable(name):
+  """Returns whether |name| is the environment variable of a memory tool's
+  options, e.g. ASAN_OPTIONS."""
+  return name in _MEMORY_TOOL_OPTIONS_VARIABLES
 
 
 def _quote_value_if_needed(value):
@@ -373,6 +425,124 @@ def get_sanitizer_options_for_display():
   return result
 
 
+def ensure_open_file_limit(target_limit=TARGET_OPEN_FILE_LIMIT):
+  """Raises soft RLIMIT_NOFILE up to target_limit when allowed."""
+  from clusterfuzz._internal.metrics import logs
+
+  if resource is None:
+    return
+
+  try:
+    soft_limit, hard_limit = resource.getrlimit(resource.RLIMIT_NOFILE)
+  except (OSError, ValueError) as error:
+    logs.warning(f'Failed to query RLIMIT_NOFILE: {error}')
+    return
+
+  desired_soft = _compute_target_soft_nofile_limit(
+      soft_limit, hard_limit, target_limit, resource.RLIM_INFINITY)
+  if desired_soft <= soft_limit:
+    return
+
+  try:
+    resource.setrlimit(resource.RLIMIT_NOFILE, (desired_soft, hard_limit))
+  except (OSError, ValueError) as error:
+    logs.warning(
+        f'Failed to raise RLIMIT_NOFILE from {soft_limit} to {desired_soft}: '
+        f'{error}')
+
+
+def _compute_target_soft_nofile_limit(soft_limit, hard_limit, target_limit,
+                                      infinity_limit):
+  """Computes the target soft RLIMIT_NOFILE bounded by hard_limit."""
+  if soft_limit >= target_limit:
+    return soft_limit
+  if hard_limit == infinity_limit or hard_limit <= 0:
+    return target_limit
+  return min(target_limit, hard_limit)
+
+
+def _stringify_env(base_env=None):
+  """Returns a stringified environment dict for direct subprocess calls."""
+  raw_env = copy() if base_env is None else dict(base_env)
+  # FIXME: Since we are not using process_handler.run_process here, we can run
+  # into issues with unicode environment variable and values. Add this
+  # explicit hack to convert these into strings.
+  return {str(key): str(value) for key, value in raw_env.items()}
+
+
+def _get_standalone_llvm_symbolizer_env(symbolizer_path, base_env=None):
+  """Returns env for llvm-symbolizer without its dir in LD_LIBRARY_PATH."""
+  standalone_env = _stringify_env(base_env)
+  if platform() == 'WINDOWS':
+    return standalone_env
+
+  symbolizer_dir = os.path.dirname(symbolizer_path)
+  if symbolizer_dir:
+    _strip_directory_from_ld_library_path(standalone_env, symbolizer_dir)
+  return standalone_env
+
+
+def get_llvm_symbolizer_env(symbolizer_path, base_env=None):
+  """Returns a stringified environment safe for launching llvm-symbolizer."""
+  symbolizer_env = _stringify_env(base_env)
+  if platform() == 'WINDOWS':
+    return symbolizer_env
+
+  symbolizer_dir = os.path.dirname(symbolizer_path)
+  if not symbolizer_dir:
+    return symbolizer_env
+
+  if _directory_contains_bundled_glibc(symbolizer_dir):
+    _strip_directory_from_ld_library_path(symbolizer_env, symbolizer_dir)
+    return symbolizer_env
+
+  # Set LD_LIBRARY_PATH to use the right libstdc++.
+  symbolizer_env['LD_LIBRARY_PATH'] = symbolizer_dir
+  return symbolizer_env
+
+
+def _directory_contains_bundled_glibc(directory):
+  """Returns True when directory bundles core glibc shared libraries."""
+  return any(
+      os.path.isfile(os.path.join(directory, soname))
+      for soname in BUNDLED_GLIBC_SONAMES)
+
+
+def _strip_directory_from_ld_library_path(env_map, directory_to_remove):
+  """Removes directory_to_remove from LD_LIBRARY_PATH if present."""
+  current_path = env_map.get('LD_LIBRARY_PATH')
+  if not current_path:
+    return
+  target_norm = os.path.normpath(directory_to_remove)
+  kept_entries = [
+      entry for entry in current_path.split(os.pathsep)
+      if entry and os.path.normpath(entry) != target_norm
+  ]
+  if kept_entries:
+    env_map['LD_LIBRARY_PATH'] = os.pathsep.join(kept_entries)
+    return
+  env_map.pop('LD_LIBRARY_PATH', None)
+
+
+def _probe_llvm_symbolizer(llvm_symbolizer_path):
+  """Probes llvm-symbolizer in standalone and LLVMSymbolizer environments."""
+  standalone_env = _get_standalone_llvm_symbolizer_env(llvm_symbolizer_path)
+  symbolizer_env = get_llvm_symbolizer_env(llvm_symbolizer_path)
+  probes = [('without build dir in LD_LIBRARY_PATH', standalone_env)]
+  if symbolizer_env != standalone_env:
+    probes.append(('with build dir in LD_LIBRARY_PATH', symbolizer_env))
+
+  for probe_label, env in probes:
+    return_code = subprocess.call(
+        [llvm_symbolizer_path, '--help'],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        env=env)
+    if return_code != 0:
+      return return_code, probe_label
+  return 0, ''
+
+
 def get_llvm_symbolizer_path():
   """Get the path of the llvm-symbolizer binary."""
   # Imported here to avoid a circular import (logs imports environment).
@@ -387,16 +557,14 @@ def get_llvm_symbolizer_path():
     os.chmod(llvm_symbolizer_path, 0o750)
 
     try:
-      return_code = subprocess.call(
-          [llvm_symbolizer_path, '--help'],
-          stdout=subprocess.DEVNULL,
-          stderr=subprocess.DEVNULL)
+      return_code, failed_probe = _probe_llvm_symbolizer(llvm_symbolizer_path)
     except OSError as e:
       # E.g. the binary was built for the wrong architecture.
       logs.warning(f'Failed to execute build llvm-symbolizer at '
                    f'{llvm_symbolizer_path}, falling back to the default '
                    f'one. Exception: {e}')
       return_code = None
+      failed_probe = ''
 
     if return_code == 0:
       # llvm-symbolize works, return it.
@@ -404,8 +572,8 @@ def get_llvm_symbolizer_path():
 
     if return_code is not None:
       logs.warning(f'Failed to execute build llvm-symbolizer at '
-                   f'{llvm_symbolizer_path}, falling back to the default '
-                   f'one. Return code: {return_code}')
+                   f'{llvm_symbolizer_path} ({failed_probe}), falling back '
+                   f'to the default one. Return code: {return_code}')
 
   # Either
   # 1. llvm-symbolizer was not found in build archive. OR
@@ -676,6 +844,19 @@ def get_value(environment_variable, default_value=None, env=None):
 
   # Evaluate the value of the environment variable with string fallback.
   return _eval_value(value_string)
+
+
+def get_int(environment_variable, default_value=None, env=None):
+  """Return an integer environment variable value."""
+  value = get_value(environment_variable, env=env)
+  if value is None:
+    return default_value
+  # bool is a subclass of int in Python, so reject booleans explicitly.
+  if not isinstance(value, int) or isinstance(value, bool):
+    raise ValueError(
+        f'Environment variable {environment_variable} must be an int, '
+        f'got {value!r}.')
+  return value
 
 
 def _job_substring_match(search_string, job_name):
@@ -1208,9 +1389,9 @@ def is_ephemeral():
   return get_value('EPHEMERAL')
 
 
-def is_android(plt=None):
+def is_android(plt: str | None = None) -> bool:
   """Return True if we are on android platform."""
-  return 'ANDROID' in (plt or platform())
+  return 'ANDROID' in (plt or platform()).upper()
 
 
 def is_android_auto(plt=None):

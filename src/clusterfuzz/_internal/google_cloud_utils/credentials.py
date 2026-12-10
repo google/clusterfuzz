@@ -12,7 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Cloud credential helpers."""
+from collections.abc import Sequence
 import json
+import re
 
 from google.auth import compute_engine
 from google.auth import credentials
@@ -44,6 +46,11 @@ _SCOPES = [
 ]
 
 _SIGNING_KEY_SECRET_ID = 'gcs-signer-key'
+_MAX_SERVICE_ACCOUNT_EMAIL_LENGTH = 254
+_SERVICE_ACCOUNT_EMAIL_REGEX = re.compile(
+    r'[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?'
+    r'@(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+gserviceaccount\.com',
+    re.ASCII | re.IGNORECASE)
 
 
 def _use_anonymous_credentials():
@@ -103,15 +110,67 @@ def get_signing_credentials(service_account_info):
   return signing_creds, token
 
 
-def get_scoped_service_account_credentials(
-    scopes: list[str]) -> impersonated_credentials.Credentials | None:
-  """Gets scoped credentials by self-impersonating the service account."""
-  creds, _ = get_default()
+def get_service_account_email(creds=None) -> str | None:
+  """Gets the default service account email, if available."""
+  if creds is None:
+    creds, _ = get_default()
   service_account_email = getattr(creds, 'service_account_email', None)
   if service_account_email == 'default':
     # Resolve the default service account email using GCE metadata server.
     service_account_email = compute_metadata.get(
         'instance/service-accounts/default/email')
+  if isinstance(service_account_email, str):
+    service_account_email = service_account_email.strip()
+  return service_account_email or None
+
+
+def is_valid_service_account_email(email: str) -> bool:
+  """Returns whether email is a valid GCP service account email."""
+  if not isinstance(email, str):
+    return False
+
+  if len(email) > _MAX_SERVICE_ACCOUNT_EMAIL_LENGTH or '..' in email:
+    return False
+
+  return bool(_SERVICE_ACCOUNT_EMAIL_REGEX.fullmatch(email))
+
+
+def get_impersonated_credentials(
+    target_principal: str,
+    scopes: Sequence[str],
+) -> impersonated_credentials.Credentials | None:
+  """Gets short-lived credentials by impersonating a target service account."""
+  if not isinstance(target_principal, str):
+    logs.warning('Invalid target service account email type for impersonation.')
+    return None
+
+  principal = target_principal.strip()
+  if not is_valid_service_account_email(principal):
+    logs.warning('Invalid target service account email for impersonation.')
+    return None
+  principal = principal.lower()
+
+  if not _has_valid_scopes(scopes):
+    logs.warning(
+        'No valid target scopes provided for service account impersonation.')
+    return None
+
+  creds, _ = get_default()
+  if isinstance(creds, credentials.AnonymousCredentials):
+    logs.warning(
+        'Cannot impersonate service account using anonymous credentials.')
+    return None
+
+  logs.info(f'Impersonating service account: {principal}')
+  normalized_scopes = [scope.strip() for scope in scopes]
+  return _create_impersonated_credentials(creds, principal, normalized_scopes)
+
+
+def get_scoped_service_account_credentials(
+    scopes: list[str]) -> impersonated_credentials.Credentials | None:
+  """Gets scoped credentials by self-impersonating the service account."""
+  creds, _ = get_default()
+  service_account_email = get_service_account_email(creds=creds)
 
   if not service_account_email:
     logs.warning('Could not retrieve service account email when getting scoped'
@@ -120,12 +179,29 @@ def get_scoped_service_account_credentials(
 
   logs.info(
       f'Using scoped credentials from service account: {service_account_email}')
-  scoped_creds = impersonated_credentials.Credentials(
-      source_credentials=creds,
-      target_principal=service_account_email,
-      target_scopes=scopes,
-  )
-  request = requests.Request()
-  scoped_creds.refresh(request)
+  return _create_impersonated_credentials(creds, service_account_email, scopes)
 
-  return scoped_creds
+
+def _has_valid_scopes(scopes) -> bool:
+  """Returns whether scopes is a non-empty sequence of non-empty strings."""
+  if (not isinstance(scopes, Sequence) or isinstance(scopes,
+                                                     (str, bytes, bytearray))):
+    return False
+
+  return bool(scopes) and all(
+      isinstance(scope, str) and bool(scope.strip()) for scope in scopes)
+
+
+def _create_impersonated_credentials(
+    source_creds,
+    target_principal: str,
+    scopes: Sequence[str],
+) -> impersonated_credentials.Credentials:
+  """Creates and refreshes impersonated credentials for a target principal."""
+  impersonated_creds = impersonated_credentials.Credentials(
+      source_credentials=source_creds,
+      target_principal=target_principal,
+      target_scopes=list(scopes),
+  )
+  impersonated_creds.refresh(requests.Request())
+  return impersonated_creds

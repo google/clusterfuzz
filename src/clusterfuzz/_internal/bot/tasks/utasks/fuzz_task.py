@@ -15,7 +15,6 @@
 
 import collections
 import datetime
-import enum
 import itertools
 import json
 import os
@@ -28,6 +27,7 @@ from typing import Any
 from typing import Dict
 from typing import List
 from typing import Optional
+import uuid
 
 from google.cloud import ndb
 
@@ -599,26 +599,6 @@ def _track_testcase_run_result(fuzzer, job_type, new_crash_count,
   monitoring_metrics.NEW_CRASH_COUNT.insert(new_crash_count, labels)
 
 
-class CorpusSyncStage(enum.Enum):
-  """Stages of corpus synchronization."""
-  PREPROCESS = 'preprocess'
-  DOWNLOAD = 'download'
-  UPLOAD = 'upload'
-
-
-def _track_sync_corpus_metric(fuzzer: str, job: str, stage: CorpusSyncStage):
-  """Context manager to track time spent synchronizing corpus with GCS."""
-  labels = {
-      'fuzzer': fuzzer,
-      'job': job,
-      'platform': environment.platform(),
-      'runtime': environment.get_runtime().value,
-      'stage': stage.value,
-  }
-  return monitor.TimeMetricTracker(
-      monitoring_metrics.SYNC_CORPUS_TIME, labels, has_success_label=True)
-
-
 def _last_sync_time(sync_file_path):
   """Read and parse the last sync file for the GCS corpus."""
   if not os.path.exists(sync_file_path):
@@ -740,9 +720,10 @@ class GcsCorpus:
     return new_files
 
 
-def upload_testcase_run_stats(testcase_run):
+def upload_testcase_run_stats(testcase_run, index: int):
   """Upload TestcaseRun stats."""
-  fuzzer_stats.upload_stats([testcase_run])
+  filename = f'{postprocess_get_unique_file_prefix()}-{index}.json'
+  fuzzer_stats.upload_stats([testcase_run], filename=filename)
 
 
 def add_additional_testcase_run_data(testcase_run, fully_qualified_fuzzer_name,
@@ -832,6 +813,27 @@ def truncate_fuzzer_output(output, limit):
   return ''.join([output[:left], separator, output[-right:]])
 
 
+def postprocess_get_unique_file_prefix() -> str:
+  """Return a filename prefix for JobRun and TestcaseRun stats.
+
+  The prefix should be the same on every retry of a task, in order to not
+  upload duplicated JobRun and TestcaseRun stats. It must also begin with a hex
+  digit because load_bigquery_stats would silently skip it otherwise.
+  """
+  task_id = os.environ.get('CF_TASK_ID')
+  if not task_id:
+    logs.error('Missing CF_TASK_ID environment variable, falling back to '
+               'random UUID. JobRun or TestcaseRun stats might be duplicated.')
+    return str(uuid.uuid4())
+  if task_id[0] not in fuzzer_stats.STATS_SHARD_PREFIXES:
+    logs.error(
+        f'CF_TASK_ID ({task_id!r}) does not start with a lowercase hex digit, '
+        'falling back to random UUID. JobRun or TestcaseRun stats might be '
+        'duplicated.')
+    return str(uuid.uuid4())
+  return task_id
+
+
 def upload_job_run_stats(
     fuzzer_name: str,
     job_type: str,
@@ -853,7 +855,8 @@ def upload_job_run_stats(
       new_crash_count, known_crash_count, groups, testcases_generated,
       testcase_generation_duration, testcase_execution_duration,
       fuzzing_duration, steps_duration)
-  fuzzer_stats.upload_stats([job_run])
+  filename = f'{postprocess_get_unique_file_prefix()}.json'
+  fuzzer_stats.upload_stats([job_run], filename=filename)
 
   _track_testcase_run_result(fuzzer_name, job_type, new_crash_count,
                              known_crash_count)
@@ -1201,7 +1204,9 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       timeout_multiplier=get_testcase_timeout_multiplier(
           group.context.timeout_multiplier, crash, group.context.test_timeout),
       minimized_arguments=crash.arguments,
-      trusted=is_trusted)
+      trusted=is_trusted,
+      platform=uworker_output.platform,
+      platform_id=uworker_output.platform_id)
   testcase = data_handler.get_testcase_by_id(testcase_id)
   events.emit(
       events.TestcaseCreationEvent(
@@ -1217,10 +1222,13 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       update=True)
 
   if group.context.fuzzer_metadata:
-    for key, value in group.context.fuzzer_metadata.items():
-      testcase.set_metadata(key, value, update_testcase=False)
+    sanitized_metadata = data_handler.sanitize_issue_metadata(
+        group.context.fuzzer_metadata)
+    if sanitized_metadata:
+      for key, value in sanitized_metadata.items():
+        testcase.set_metadata(key, value, update_testcase=False)
 
-    testcase.put()
+      testcase.put()
 
   if crash.fuzzing_strategies:
     testcase.set_metadata(
@@ -1481,9 +1489,15 @@ def _add_issue_metadata_from_environment(metadata):
     metadata['issue_labels'] = _append(metadata.get('issue_labels'), labels)
 
 
-def run_engine_fuzzer(engine_impl, target_name, sync_corpus_directory,
-                      testcase_directory):
+def run_engine_fuzzer(
+    engine_impl,
+    target_name,
+    sync_corpus_directory,
+    testcase_directory,
+    steps_time_tracker: monitor.TimeStatTracker | None = None):
   """Run engine for fuzzing."""
+  if steps_time_tracker is None:
+    steps_time_tracker = monitor.TimeStatTracker()
   if environment.is_trusted_host():
     from clusterfuzz._internal.bot.untrusted_runner import tasks_host
     logs.info('Running remote engine fuzz.')
@@ -1497,7 +1511,8 @@ def run_engine_fuzzer(engine_impl, target_name, sync_corpus_directory,
   target_path = engine_common.find_fuzzer_path(build_dir, target_name)
   if target_path is None:
     raise FuzzTargetNotFoundError(f'{target_path} is not found.')
-  options = engine_impl.prepare(sync_corpus_directory, target_path, build_dir)
+  with steps_time_tracker.track('engine_prepare'):
+    options = engine_impl.prepare(sync_corpus_directory, target_path, build_dir)
 
   fuzz_test_timeout = environment.get_value('FUZZ_TEST_TIMEOUT')
   additional_processing_time = engine_impl.fuzz_additional_processing_timeout(
@@ -1507,8 +1522,18 @@ def run_engine_fuzzer(engine_impl, target_name, sync_corpus_directory,
     raise FuzzTaskError(f'Invalid engine timeout: '
                         f'{fuzz_test_timeout} - {additional_processing_time}')
 
-  result = engine_impl.fuzz(target_path, options, testcase_directory,
-                            adjusted_fuzz_test_timeout)
+  with steps_time_tracker.track('fuzz'):
+    result = engine_impl.fuzz(target_path, options, testcase_directory,
+                              adjusted_fuzz_test_timeout)
+    if result.time_executed is not None:
+      # AFL: count only the last round's time, since earlier rounds'
+      # results are discarded.
+      steps_time_tracker.record(
+          'fuzz_process_exec',
+          result.time_executed,
+          expected_parent_step='fuzz')
+    else:
+      logs.error('Engine fuzz result missing time_executed.')
 
   logs.info('Used strategies.', strategies=options.strategies)
   for strategy, value in options.strategies.items():
@@ -1531,7 +1556,9 @@ def run_engine_fuzzer(engine_impl, target_name, sync_corpus_directory,
   _add_issue_metadata_from_environment(fuzzer_metadata)
 
   # Cleanup fuzzer temporary artifacts (e.g. mutations dir, merge dirs. etc).
-  fuzzer_utils.cleanup()
+  with steps_time_tracker.track('round_cleanup') as step:
+    if not fuzzer_utils.cleanup():
+      step.fail()
 
   return result, fuzzer_metadata, options.strategies
 
@@ -1586,8 +1613,7 @@ class FuzzingSession:
 
   def sync_corpus(self, sync_corpus_directory):
     """Sync corpus from GCS."""
-    with _track_sync_corpus_metric(self.fully_qualified_fuzzer_name,
-                                   self.job_type, CorpusSyncStage.DOWNLOAD):
+    with self.steps_time_tracker.track('corpus_download'):
       # Corpus should always be set at this point.
       self.gcs_corpus = GcsCorpus(self.fuzzer_name,
                                   self.fuzz_target.project_qualified_name(),
@@ -1610,9 +1636,7 @@ class FuzzingSession:
 
   def sync_new_corpus_files(self):
     """Sync new files from corpus to GCS."""
-    with _track_sync_corpus_metric(self.fully_qualified_fuzzer_name,
-                                   self.job_type,
-                                   CorpusSyncStage.UPLOAD) as tracker:
+    with self.steps_time_tracker.track('corpus_upload') as step:
       new_files = self.gcs_corpus.get_new_files()
       new_files_count = len(new_files)
       logs.info('%d new corpus files generated by fuzzer %s (job %s).' %
@@ -1642,7 +1666,7 @@ class FuzzingSession:
         success = bool(upload_success)
 
       if not success:
-        tracker.fail()
+        step.fail()
 
   def generate_blackbox_testcases(
       self, fuzzer, job_type, fuzzer_directory,
@@ -1808,7 +1832,7 @@ class FuzzingSession:
                             self.job_type) as tracker:
           result, cur_fuzzer_metadata, fuzzing_strategies = run_engine_fuzzer(
               engine_impl, self.fuzz_target.binary, sync_corpus_directory,
-              self.testcase_directory)
+              self.testcase_directory, self.steps_time_tracker)
           # Timeouts are only accounted for in libfuzzer, this can be None
           tracker.timeout = bool(result.timed_out)
       except FuzzTargetNotFoundError:
@@ -1831,16 +1855,22 @@ class FuzzingSession:
       # testcases, and stats.
       log_time = datetime.datetime.utcfromtimestamp(
           float(testcase_run.timestamp))
-      crash_result_obj = crash_result.CrashResult(
-          return_code, result.time_executed, result.logs)
-      output = crash_result_obj.get_stacktrace()
-      # TODO(metzman): Consider uploading this with a signed URL.
-      if result.crashes:
-        # We only upload the first, because they will clobber each other if we
-        # upload more.
-        result_crash = result.crashes[0].input_path
-      else:
-        result_crash = None
+      with self.steps_time_tracker.track('parse_crash'):
+        crash_result_obj = crash_result.CrashResult(
+            return_code, result.time_executed, result.logs)
+        output = crash_result_obj.get_stacktrace()
+        # TODO(metzman): Consider uploading this with a signed URL.
+        if result.crashes:
+          # We only upload the first, because they will clobber each other if we
+          # upload more.
+          result_crash = result.crashes[0].input_path
+          crashes.extend([
+              Crash.from_engine_crash(crash, fuzzing_strategies)
+              for crash in result.crashes
+              if crash
+          ])
+        else:
+          result_crash = None
 
       fuzzer_run_output_data = testcase_manager.FuzzerRunOutputData.from_memory(
           output=output,
@@ -1855,12 +1885,6 @@ class FuzzingSession:
                                        self.fuzz_target.fully_qualified_name(),
                                        self.job_type, revision)
       self.fuzz_task_output.testcase_run_jsons.append(testcase_run.to_json())
-      if result.crashes:
-        crashes.extend([
-            Crash.from_engine_crash(crash, fuzzing_strategies)
-            for crash in result.crashes
-            if crash
-        ])
 
     logs.info('All fuzzing rounds complete.')
     self.sync_new_corpus_files()
@@ -1965,11 +1989,13 @@ class FuzzingSession:
     # Run the fuzzer to generate testcases. If error occurred while trying
     # to run the fuzzer, bail out.
     testcase_generation_start = time.time()
-    generate_result = self.generate_blackbox_testcases(
-        fuzzer, job_type, fuzzer_directory, testcase_count)
+    with self.steps_time_tracker.track('testcase_generation') as step:
+      generate_result = self.generate_blackbox_testcases(
+          fuzzer, job_type, fuzzer_directory, testcase_count)
 
-    if not generate_result.success:
-      return None, None, None, None
+      if not generate_result.success:
+        step.fail()
+        return None, None, None, None
 
     generation_time = datetime.timedelta(seconds=time.time() -
                                          testcase_generation_start)
@@ -2039,48 +2065,55 @@ class FuzzingSession:
         logs.error('Unable to create temporary crash queue.')
         break
 
-      while thread_index < max_threads and test_number < len(
-          testcase_file_paths):
-        testcase_file_path = testcase_file_paths[test_number]
-        gestures = testcases_metadata[testcase_file_path]['gestures']
+      with self.steps_time_tracker.track('fuzz') as step:
+        while thread_index < max_threads and test_number < len(
+            testcase_file_paths):
+          testcase_file_path = testcase_file_paths[test_number]
+          gestures = testcases_metadata[testcase_file_path]['gestures']
 
-        env_copy = environment.copy()
+          env_copy = environment.copy()
 
-        thread = process_handler.get_process()(
-            target=testcase_manager.run_testcase_and_return_result_in_queue,
-            args=(temp_queue, thread_index, testcase_file_path, gestures,
-                  env_copy))
+          thread = process_handler.get_process()(
+              target=testcase_manager.run_testcase_and_return_result_in_queue,
+              args=(temp_queue, thread_index, testcase_file_path, gestures,
+                    env_copy))
 
-        try:
-          thread.start()
-        except:
+          try:
+            thread.start()
+          except:
+            process_handler.terminate_stale_application_instances()
+            thread_error_occurred = True
+            logs.error('Unable to start new thread.')
+            step.fail()
+            break
+
+          threads.append(thread)
+          thread_index += 1
+          test_number += 1
+
+          if test_number % testcases_before_stale_process_cleanup == 0:
+            needs_stale_process_cleanup = True
+
+          time.sleep(thread_delay)
+
+        with self.steps_time_tracker.track(
+            'fuzz_process_exec', expected_parent_step='fuzz') as exec_step:
+          if thread_error_occurred:
+            exec_step.fail()
+          with _TrackFuzzTime(self.fully_qualified_fuzzer_name,
+                              job_type) as tracker:
+            tracker.timeout = utils.wait_until_timeout(threads, thread_timeout)
+
+      with self.steps_time_tracker.track('round_cleanup'):
+        # Allow for some time to finish processing before terminating the
+        # processes.
+        process_handler.terminate_hung_threads(threads)
+
+        # It is not necessary to clean up stale instances on every batch, but
+        # should be done at regular intervals to ensure we are in a good state.
+        if needs_stale_process_cleanup:
           process_handler.terminate_stale_application_instances()
-          thread_error_occurred = True
-          logs.error('Unable to start new thread.')
-          break
-
-        threads.append(thread)
-        thread_index += 1
-        test_number += 1
-
-        if test_number % testcases_before_stale_process_cleanup == 0:
-          needs_stale_process_cleanup = True
-
-        time.sleep(thread_delay)
-
-      with _TrackFuzzTime(self.fully_qualified_fuzzer_name,
-                          job_type) as tracker:
-        tracker.timeout = utils.wait_until_timeout(threads, thread_timeout)
-
-      # Allow for some time to finish processing before terminating the
-      # processes.
-      process_handler.terminate_hung_threads(threads)
-
-      # It is not necessary to clean up stale instances on every batch, but
-      # should be done at regular intervals to ensure we are in a good state.
-      if needs_stale_process_cleanup:
-        process_handler.terminate_stale_application_instances()
-        needs_stale_process_cleanup = False
+          needs_stale_process_cleanup = False
 
       self._add_crashes_from_temp_queue(temp_queue, crashes)
       process_handler.close_queue(temp_queue)
@@ -2114,10 +2147,13 @@ class FuzzingSession:
     # Restore old values before attempting to test for reproducibility.
     set_test_timeout(self.test_timeout, 1.0)
 
-    if crashes:
-      crashes = [
-          Crash.from_testcase_manager_crash(crash) for crash in crashes if crash
-      ]
+    with self.steps_time_tracker.track('parse_crash'):
+      if crashes:
+        crashes = [
+            Crash.from_testcase_manager_crash(crash)
+            for crash in crashes
+            if crash
+        ]
     executed_testcase_file_paths = testcase_file_paths
     executed_testcases_metadata = testcases_metadata
     if test_number < len(testcase_file_paths):
@@ -2132,26 +2168,31 @@ class FuzzingSession:
   def run(self):
     """Run the fuzzing session."""
     start_time = time.time()
-    # Update LSAN local blacklist with global blacklist.
-    global_blacklisted_functions = (
-        self.uworker_input.fuzz_task_input.global_blacklisted_functions)
-    if global_blacklisted_functions:
-      leak_blacklist.copy_global_to_local_blacklist(
-          global_blacklisted_functions)
+    with self.steps_time_tracker.track('fuzzer_setup') as step:
+      # Update LSAN local blacklist with global blacklist, or clear stale ones.
+      global_blacklisted_functions = (
+          self.uworker_input.fuzz_task_input.global_blacklisted_functions)
+      if global_blacklisted_functions:
+        leak_blacklist.copy_global_to_local_blacklist(
+            global_blacklisted_functions)
+      elif environment.get_value('LSAN'):
+        leak_blacklist.create_empty_local_blacklist()
 
-    # Ensure that that the fuzzer still exists.
-    logs.info('Setting up fuzzer and data bundles.')
-    self.fuzzer = setup.update_fuzzer_and_data_bundles(
-        self.uworker_input.setup_input)
-    if not self.fuzzer:
-      logs.error(f'Unable to setup fuzzer {self.fuzzer_name}.')
+      # Ensure that that the fuzzer still exists.
+      logs.info('Setting up fuzzer and data bundles.')
+      self.fuzzer = setup.update_fuzzer_and_data_bundles(
+          self.uworker_input.setup_input)
 
-      # Artificial sleep to slow down continuous failed fuzzer runs if the bot
-      # is using command override for task execution.
-      failure_wait_interval = environment.get_value('FAIL_WAIT')
-      time.sleep(failure_wait_interval)
-      return uworker_msg_pb2.Output(  # pylint: disable=no-member
-          error_type=uworker_msg_pb2.ErrorType.FUZZ_NO_FUZZER)  # pylint: disable=no-member
+      if not self.fuzzer:
+        logs.error(f'Unable to setup fuzzer {self.fuzzer_name}.')
+        step.fail()
+
+        # Artificial sleep to slow down continuous failed fuzzer runs if the bot
+        # is using command override for task execution.
+        failure_wait_interval = environment.get_value('FAIL_WAIT')
+        time.sleep(failure_wait_interval)
+        return uworker_msg_pb2.Output(  # pylint: disable=no-member
+            error_type=uworker_msg_pb2.ErrorType.FUZZ_NO_FUZZER)  # pylint: disable=no-member
     uworker_io.check_running_fuzzer_safe(self.fuzzer)
 
     # Update the session's test_timeout to use the fuzzer's timeout (if any).
@@ -2165,11 +2206,11 @@ class FuzzingSession:
     self.testcase_directory = environment.get_value('FUZZ_INPUTS')
 
     fuzz_target = self.fuzz_target.binary if self.fuzz_target else None
-    with self.steps_time_tracker.track('build_setup'):
+    with self.steps_time_tracker.track('build_setup') as step:
       build_setup_result = build_manager.setup_build(
           environment.get_value('APP_REVISION'), fuzz_target=fuzz_target)
       if not build_setup_result:
-        raise monitor.TimeStatTrackerFailureException
+        step.fail()
     _add_build_metadata_to_output(self.fuzz_task_output)
 
     engine_impl = engine.get(self.fuzzer.name)
@@ -2196,8 +2237,9 @@ class FuzzingSession:
     logs.info('Checking for bad build.')
     crash_revision = environment.get_value('APP_REVISION')
 
-    build_data = testcase_manager.check_for_bad_build(self.job_type,
-                                                      crash_revision)
+    with self.steps_time_tracker.track('bad_build_check'):
+      build_data = testcase_manager.check_for_bad_build(self.job_type,
+                                                        crash_revision)
     self.fuzz_task_output.build_data.CopyFrom(build_data)
     _track_build_run_result(self.job_type, crash_revision,
                             build_data.is_bad_build)
@@ -2348,12 +2390,12 @@ class FuzzingSession:
 
 
 def _upload_testcase_run_jsons(testcase_run_jsons):
-  for testcase_run in testcase_run_jsons:
+  for index, testcase_run in enumerate(testcase_run_jsons):
     testcase_run = fuzzer_stats.BaseRun.from_json(testcase_run)
     if not testcase_run:
       logs.error('Failed to create testcase_run')
       continue
-    upload_testcase_run_stats(testcase_run)
+    upload_testcase_run_stats(testcase_run, index)
   # TODO(metzman): Find out if this can be a single upload.
 
 
@@ -2480,16 +2522,14 @@ def _utask_preprocess(fuzzer_name, job_type, uworker_env):
     logs.log_contexts.add_metadata('fuzz_target', fuzz_target.binary)
     fuzz_task_input.fuzz_target.CopyFrom(
         uworker_io.entity_to_protobuf(fuzz_target))
-    with _track_sync_corpus_metric(fuzz_target.fully_qualified_name(), job_type,
-                                   CorpusSyncStage.PREPROCESS):
-      fuzz_task_input.corpus.CopyFrom(
-          corpus_manager.get_fuzz_target_corpus(
-              fuzzer_name,
-              fuzz_target.project_qualified_name(),
-              include_delete_urls=False,
-              max_upload_urls=_get_max_corpus_uploads_per_task(),
-              max_download_urls=25000,
-              use_backup=True).serialize())
+    fuzz_task_input.corpus.CopyFrom(
+        corpus_manager.get_fuzz_target_corpus(
+            fuzzer_name,
+            fuzz_target.project_qualified_name(),
+            include_delete_urls=False,
+            max_upload_urls=_get_max_corpus_uploads_per_task(),
+            max_download_urls=25000,
+            use_backup=True).serialize())
 
   fuzz_task_input.trials.extend(trials.preprocess_get_db_trials())
   web_tests_url = environment.get_value('WEB_TESTS_URL')
@@ -2506,8 +2546,9 @@ def _utask_preprocess(fuzzer_name, job_type, uworker_env):
 
   if environment.get_value('LSAN'):
     # Copy global blacklist into local suppressions file if LSan is enabled.
+    project_name = data_handler.get_project_name(job_type)
     fuzz_task_input.global_blacklisted_functions.extend(
-        leak_blacklist.get_global_blacklisted_functions())
+        leak_blacklist.get_global_blacklisted_functions(project_name))
 
   return uworker_msg_pb2.Input(  # pylint: disable=no-member
       fuzz_task_input=fuzz_task_input,

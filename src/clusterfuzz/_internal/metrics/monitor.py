@@ -19,6 +19,7 @@
 import bisect
 import collections
 import contextlib
+import dataclasses
 import datetime
 import functools
 import itertools
@@ -155,7 +156,7 @@ def _trigger_shutdown_cleanup():
     except Exception as e:
       logs.error(f'Error in callback: {e}')
   logs.info('Stopping monitoring daemon.')
-  stop()
+  stop(force=True)
 
 
 def handle_sigterm(signo, stack_frame):  #pylint: disable=unused-argument
@@ -167,8 +168,8 @@ def handle_sigterm(signo, stack_frame):  #pylint: disable=unused-argument
 @contextlib.contextmanager
 def wrap_with_monitoring():
   """Wraps execution so we flush metrics on exit"""
+  initialize()
   try:
-    initialize()
     # Signals can only be handled in the main thread/interpreter
     # GAE crons do not satisfy this condition
     if not environment.is_running_on_app_engine():
@@ -181,26 +182,35 @@ def wrap_with_monitoring():
 class _MonitoringDaemon():
   """Wrapper for the daemon threads responsible for flushing metrics."""
 
+  _flush_lock = threading.Lock()
+
   def __init__(self, flush_function, tick_interval):
     self._tick_interval = tick_interval
     self._flush_function = flush_function
     self._flushing_thread = threading.Thread(
         name='flushing_thread', target=self._flush_loop, daemon=True)
-    self._flushing_thread_stop_event = threading.Event()
+    self._wake_event = threading.Event()
+    self._should_stop = False
 
   def _flush_loop(self):
     while True:
-      should_stop = self._flushing_thread_stop_event.wait(
-          timeout=self._tick_interval)
-      self._flush_function()
+      self._wake_event.wait(timeout=self._tick_interval)
+      self._wake_event.clear()
+      should_stop = self._should_stop
+      with _MonitoringDaemon._flush_lock:
+        self._flush_function()
       if should_stop:
         break
 
   def start(self):
     self._flushing_thread.start()
 
+  def flush(self):
+    self._wake_event.set()
+
   def stop(self):
-    self._flushing_thread_stop_event.set()
+    self._should_stop = True
+    self._wake_event.set()
     self._flushing_thread.join()
 
 
@@ -627,53 +637,21 @@ class SplitMetricHelper:
     self.job_metric.insert(value, labels=job_labels)
 
 
-class TimeMetricTracker:
-  """Context manager to track time for any metric."""
-
-  def __init__(self,
-               metric: Metric | SplitMetricHelper,
-               labels=None,
-               has_success_label: bool = False):
-    """Initializes the tracker.
-
-    Args:
-      metric: The metric which is being tracked.
-      labels: The dictionary containing the labels of the metric.
-      has_success_label: If True, a label 'success' is added to the labels
-        dictionary upon exit, which is True if and only if no exception
-        was raised and the fail method was not called.
-    """
-    self.metric = metric
-    self.labels = dict(labels) if labels else {}
-    self.has_success_label = has_success_label
-    self.start_time = None
-    self.failed = False
-
-  def __enter__(self):
-    self.start_time = time.time()
-    self.failed = False
-    return self
-
-  def __exit__(self, exc_type, value, traceback):
-    duration = time.time() - self.start_time
-    if self.has_success_label:
-      self.labels['success'] = not self.failed and exc_type is None
-
-    self.metric.insert(duration, labels=self.labels)
+@dataclasses.dataclass
+class _StepTracker:
+  success: bool = True
 
   def fail(self):
-    self.failed = True
-
-
-class TimeStatTrackerFailureException(Exception):
-  pass
+    self.success = False
 
 
 class TimeStatTracker:
-  """Reusable context manager to keep track of time stats.
+  """Keeps track of time stats.
 
   Time measurements are emitted to the supplied Cloud Monitoring metric and
   are saved as datetime.timedelta in the |self.stats| dictionary as well.
+  There should be only one instance of this class per metric type for the
+  nested steps safety checks to work.
   """
 
   def __init__(self, metric: Metric | None = None, common_labels=None):
@@ -699,38 +677,93 @@ class TimeStatTracker:
     if 'step' in self.common_labels or 'success' in self.common_labels:
       logs.warning('Labels "step" or "success" are in common_labels '
                    'and will be overwritten.')
+    self.current_step: str | None = None
+
+  def _check_parent_step(self, name: str, expected_parent_step: str | None):
+    """Logs an error if parent step is invalid or mismatches current step."""
+    if expected_parent_step == name:
+      logs.error(f'Step "{name}" cannot be nested inside itself.')
+      return
+    if self.current_step == expected_parent_step:
+      return
+    if expected_parent_step is None:
+      logs.error(f'Step "{name}" is nested inside step "{self.current_step}".')
+    elif self.current_step is None:
+      logs.error(f'Step "{name}" expected to be nested inside step '
+                 f'"{expected_parent_step}", but no step is active.')
+    else:
+      logs.error(f'Step "{name}" expected to be nested inside step '
+                 f'"{expected_parent_step}", but is nested inside step '
+                 f'"{self.current_step}".')
+
+  def _record(self, name: str, duration_secs: float, success: bool):
+    """Records a duration measurement for |name| in stats and metric."""
+    if duration_secs < 0:
+      # Clamp negative durations (e.g., from wall-clock adjustments) to 0.
+      logs.error(f'Negative duration ({duration_secs}s) recorded for step '
+                 f'"{name}", clamping to 0.')
+      duration_secs = 0.0
+    duration = datetime.timedelta(seconds=duration_secs)
+    if name in self.stats:
+      self.stats[name] += duration
+    else:
+      self.stats[name] = duration
+    if self.metric:
+      self.metric.insert(
+          duration_secs,
+          labels={
+              **self.common_labels, 'step': name,
+              'success': success
+          })
+
+  def record(self,
+             name: str,
+             duration_secs: float,
+             success: bool = True,
+             expected_parent_step: str | None = None):
+    """Records a manual time measurement for the stat named |name|.
+
+    Args:
+      name: The name of the step being measured.
+      duration_secs: The measured duration in seconds.
+      success: Whether the step succeeded.
+      expected_parent_step: The name of the parent step this measurement is
+        expected to be nested inside, or None if it should not be nested. An
+        error is logged if the current step does not match and the method
+        executes normally.
+    """
+    self._check_parent_step(name, expected_parent_step)
+    self._record(name, duration_secs, success)
 
   @contextlib.contextmanager
-  def track(self, name: str):
-    """Tracks the stat named |name|.
+  def track(self, name: str, expected_parent_step: str | None = None):
+    """Context manager that tracks the stat named |name|.
 
-    Any raised exception is treated as a failure and re-raised, except for
-    TimeStatTrackerFailureException, which marks the step as failed without
-    propagating.
+    Yields a step tracker whose fail() method, when invoked, marks the step as
+    failed without interrupting the block. Any raised exception is also treated
+    as a failure and re-raised.
+
+    Args:
+      name: The name of the step being tracked.
+      expected_parent_step: The name of the parent step this step is expected to
+        be nested inside, or None if it should not be nested. An error is logged
+        if the current step does not match and the method executes normally.
     """
+    parent_step = self.current_step
+    self._check_parent_step(name, expected_parent_step)
     start = time.time()
-    success = True
+    step = _StepTracker()
+
+    self.current_step = name
     try:
-      yield
-    except TimeStatTrackerFailureException:
-      success = False
+      yield step
     except:
-      success = False
+      step.fail()
       raise
     finally:
+      self.current_step = parent_step
       duration_secs = time.time() - start
-      duration = datetime.timedelta(seconds=duration_secs)
-      if name in self.stats:
-        self.stats[name] += duration
-      else:
-        self.stats[name] = duration
-      if self.metric:
-        self.metric.insert(
-            duration_secs,
-            labels={
-                **self.common_labels, 'step': name,
-                'success': success
-            })
+      self._record(name, duration_secs, step.success)
 
 
 # Global state.
@@ -739,6 +772,9 @@ _monitoring_v3_client = None
 _monitoring_daemon = None
 _preemption_poller = None
 _monitored_resource = None
+_active_monitoring_count = 0
+# This is reentrant in order to avoid deadlock in signal handler
+_monitoring_lock = threading.RLock()
 
 # Add fields very conservatively here. There is a limit of 10 labels per metric
 # descriptor, and metrics should be low in cardinality. That is, only add fields
@@ -773,24 +809,25 @@ def stub_unavailable(module):
 def _initialize_monitored_resource():
   """Monitored resources."""
   global _monitored_resource
-  _monitored_resource = monitored_resource_pb2.MonitoredResource()  # pylint: disable=no-member
+  resource = monitored_resource_pb2.MonitoredResource()  # pylint: disable=no-member
 
   # TODO(ochang): Use generic_node when that is available.
-  _monitored_resource.type = 'gce_instance'
+  resource.type = 'gce_instance'
 
   # The project ID must be the same as the one we write metrics to, not the ID
   # where the instance lives.
-  _monitored_resource.labels['project_id'] = utils.get_application_id()
+  resource.labels['project_id'] = utils.get_application_id()
 
-  _monitored_resource.labels['instance_id'] = utils.get_instance_name()
+  resource.labels['instance_id'] = utils.get_instance_name()
 
   if compute_metadata.is_gce():
     # Returned in the form projects/{id}/zones/{zone}
     zone = compute_metadata.get('instance/zone').split('/')[-1]
-    _monitored_resource.labels['zone'] = zone
+    resource.labels['zone'] = zone
   else:
     # Default zone for instances not on GCE.
-    _monitored_resource.labels['zone'] = 'us-central1-f'
+    resource.labels['zone'] = 'us-central1-f'
+  _monitored_resource = resource
 
 
 def _time_to_timestamp(interval, attr, time_seconds):
@@ -802,7 +839,13 @@ def _time_to_timestamp(interval, attr, time_seconds):
 
 
 def initialize():
-  """Initialize if monitoring is enabled for this bot."""
+  """Initializes monitoring if enabled.
+
+  Reference-counted across concurrent callers: only the first active caller
+  initializes the client, monitored resource, and background daemons. Each call
+  should be paired with a corresponding stop() call.
+  """
+  global _active_monitoring_count
   global _monitoring_v3_client
   global _monitoring_daemon
   global _preemption_poller
@@ -813,25 +856,65 @@ def initialize():
   if not local_config.ProjectConfig().get('monitoring.enabled'):
     return
 
-  if check_module_loaded(monitoring_v3):
-    _initialize_monitored_resource()
-    _monitoring_v3_client = monitoring_v3.MetricServiceClient(
-        credentials=credentials.get_default()[0])
-    _monitoring_daemon = _MonitoringDaemon(_flush_metrics,
-                                           FLUSH_INTERVAL_SECONDS)
-    _monitoring_daemon.start()
+  if not check_module_loaded(monitoring_v3):
+    return
 
-    if compute_metadata.is_preemptible():
-      _preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
-      _preemption_poller.start()
+  with _monitoring_lock:
+    if _active_monitoring_count == 0:
+      _initialize_monitored_resource()
+      _monitoring_v3_client = monitoring_v3.MetricServiceClient(
+          credentials=credentials.get_default()[0])
+      monitoring_daemon = _MonitoringDaemon(_flush_metrics,
+                                            FLUSH_INTERVAL_SECONDS)
+      monitoring_daemon.start()
+
+      try:
+        if compute_metadata.is_preemptible():
+          preemption_poller = _PreemptionPoller(PREEMPTION_CHECK_INTERVAL)
+          preemption_poller.start()
+          _preemption_poller = preemption_poller
+        _monitoring_daemon = monitoring_daemon
+      except:
+        monitoring_daemon.stop()
+        raise
+
+    _active_monitoring_count += 1
 
 
-def stop():
-  """Stops monitoring and cleans up (only if monitoring is enabled)."""
-  if _monitoring_daemon:
-    _monitoring_daemon.stop()
-  if _preemption_poller:
-    _preemption_poller.stop()
+def stop(force=False):
+  """Stops monitoring and flushes metrics (only if monitoring is enabled).
+
+  Decrements the active caller count and flushes metrics. When the count
+  reaches 0 (or when |force| is True), stops and cleans up the background
+  daemons.
+  """
+  global _active_monitoring_count
+  global _monitoring_daemon
+  global _preemption_poller
+  daemon_to_stop = None
+  poller_to_stop = None
+  daemon_to_flush = None
+  with _monitoring_lock:
+    if force:
+      _active_monitoring_count = 0
+    elif _active_monitoring_count > 0:
+      _active_monitoring_count -= 1
+
+    if _active_monitoring_count == 0:
+      daemon_to_stop = _monitoring_daemon
+      poller_to_stop = _preemption_poller
+      _monitoring_daemon = None
+      _preemption_poller = None
+    else:
+      daemon_to_flush = _monitoring_daemon
+
+  # This is done outside of the lock to make sure it does not deadlock.
+  if daemon_to_stop:
+    daemon_to_stop.stop()
+  if poller_to_stop:
+    poller_to_stop.stop()
+  if daemon_to_flush:
+    daemon_to_flush.flush()
 
 
 def metrics_store():

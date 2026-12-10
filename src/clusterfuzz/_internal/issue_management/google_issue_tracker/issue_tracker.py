@@ -446,6 +446,11 @@ class Issue(issue_tracker.Issue):
     return self._ccs
 
   @property
+  def collaborators(self):
+    """The issue collaborator list."""
+    return self._collaborators
+
+  @property
   def labels(self):
     """The issue labels list."""
     return self._labels
@@ -1130,14 +1135,16 @@ class IssueTracker(issue_tracker.IssueTracker):
                                query_filters=None,
                                only_open=None):
     """Finds issues with additional query filters."""
+    query = _get_query(
+        string_keywords=keywords,
+        query_filters=query_filters,
+        only_open=only_open)
+    if not query:
+      return
     page_token = None
     while True:
       issues = self._execute(self.client.issues().list(
-          query=_get_query(
-              string_keywords=keywords,
-              query_filters=query_filters,
-              only_open=only_open),
-          pageToken=page_token))
+          query=query, pageToken=page_token))
       if "issues" not in issues:
         return
       for issue in issues['issues']:
@@ -1157,13 +1164,13 @@ class IssueTracker(issue_tracker.IssueTracker):
                                    query_filters=None,
                                    only_open=None):
     """Finds issues (web URL) with additional query filters."""
-    return (self._url + '?' + urllib.parse.urlencode({
-        'q':
-            _get_query(
-                string_keywords=keywords,
-                query_filters=query_filters,
-                only_open=only_open),
-    }))
+    query = _get_query(
+        string_keywords=keywords,
+        query_filters=query_filters,
+        only_open=only_open)
+    if not query or not self._url:
+      return None
+    return self._url + '?' + urllib.parse.urlencode({'q': query})
 
   def issue_url(self, issue_id):
     """Returns the issue URL with the given ID."""
@@ -1201,15 +1208,38 @@ def _parse_datetime(date_string):
   return datetime_obj
 
 
+def _sanitize_keyword(keyword):
+  """Sanitizes a keyword before quoting it in a search query."""
+  if keyword is None:
+    return ''
+  # Replace double quotes (including Unicode quote lookalikes), backslashes,
+  # and C0/C1 control characters (including CR, LF, and NUL) with spaces so
+  # untrusted crash-state text cannot break out of quoted literals or inject
+  # search operators.
+  cleaned = re.sub(r'["\\\x00-\x1f\x7f-\x9f\u201c-\u201f\uff02]+', ' ',
+                   str(keyword))
+  return ' '.join(cleaned.split())
+
+
 def _get_query(string_keywords, only_open, query_filters):
   """Gets a search query."""
-  query = ' '.join('"{}"'.format(keyword) for keyword in string_keywords)
+  parts = []
+  for keyword in string_keywords or ():
+    sanitized = _sanitize_keyword(keyword)
+    if sanitized:
+      parts.append('"{}"'.format(sanitized))
   if query_filters:
-    query += ' '
-    query += ' '.join('{}'.format(keyword) for keyword in query_filters)
+    for query_filter in query_filters:
+      if query_filter is None:
+        continue
+      cleaned_filter = str(query_filter).strip()
+      if cleaned_filter:
+        parts.append(cleaned_filter)
+  if not parts:
+    return ''
   if only_open:
-    query += ' status:open'
-  return query
+    parts.append('status:open')
+  return ' '.join(parts)
 
 
 # Uncomment for local testing. Will need access to a service account for these

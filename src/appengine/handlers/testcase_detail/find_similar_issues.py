@@ -49,6 +49,7 @@ class Handler(base_handler.Handler):
 
   @handler.get(handler.JSON)
   @handler.check_admin_access_if_oss_fuzz
+  @handler.check_user_access(need_privileged_access=True)
   @handler.check_testcase_access
   def get(self, testcase):
     """Find similar issues."""

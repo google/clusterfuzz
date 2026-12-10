@@ -14,7 +14,9 @@
 """Test to see if test cases are fixed."""
 
 import json
+import re
 import time
+from typing import Iterable
 from typing import List
 
 from clusterfuzz._internal.base import bisection
@@ -39,6 +41,12 @@ from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.protos import uworker_msg_pb2
 from clusterfuzz._internal.system import environment
+from clusterfuzz.stacktraces import constants as stacktrace_constants
+
+EXTREME_REVISIONS_TO_TEST = 3
+PROGRESSION_RETRY_TASK_NAME = tasks.PROGRESSION_RETRY_TASK_NAME
+BAD_MIN_BUILD_RETRY_TASK_NAME = tasks.PROGRESSION_BAD_MIN_BUILD_RETRY_TASK_NAME
+PROGRESSION_RETRY_KEYS = tasks.PROGRESSION_RETRY_METADATA_KEYS
 
 
 def _maybe_clear_progression_last_min_max_metadata(
@@ -80,16 +88,57 @@ def _save_current_fixed_range_indices(testcase, uworker_output):
       'last_progression_max', last_progression_max, update_testcase=False)
 
 
+def _clear_pending_and_persist(testcase: data_types.Testcase) -> None:
+  """Clears progression_pending and retry metadata, then persists."""
+  dirty = False
+  if testcase.get_metadata('progression_pending'):
+    data_handler.clear_progression_pending(testcase)
+    dirty = True
+  for retry_key in PROGRESSION_RETRY_KEYS:
+    if testcase.get_metadata(retry_key) is not None:
+      testcase.delete_metadata(retry_key, update_testcase=False)
+      dirty = True
+  if dirty:
+    testcase.put()
+
+
+def _reschedule_progression_task(testcase: data_types.Testcase,
+                                 testcase_id: str,
+                                 job_type: str,
+                                 wait_time=None) -> bool:
+  """Schedules a progression task if testcase is open and job exists."""
+  if not testcase.open:
+    _clear_pending_and_persist(testcase)
+    logs.info(
+        f'Skipping progression reschedule for closed testcase {testcase_id}.')
+    return False
+
+  try:
+    tasks.add_task('progression', testcase_id, job_type, wait_time=wait_time)
+  except tasks.Error as error:
+    _clear_pending_and_persist(testcase)
+    logs.warning(
+        f'Cannot reschedule progression task for testcase {testcase_id}: '
+        f'{error}')
+    return False
+
+  return True
+
+
 def handle_progression_timeout(uworker_output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Job has exceeded the deadline. Recreate the task to pick up where we left
   off."""
   testcase_id = uworker_output.uworker_input.testcase_id
   job_type = uworker_output.uworker_input.job_type
   testcase = data_handler.get_testcase_by_id(testcase_id)
+  if not testcase.open:
+    _clear_pending_and_persist(testcase)
+    return
+
   _save_current_fixed_range_indices(testcase, uworker_output)
   data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
                                        uworker_output.error_message)
-  tasks.add_task('progression', testcase_id, job_type)
+  _reschedule_progression_task(testcase, testcase_id, job_type)
 
 
 def handle_progression_build_not_found(uworker_output: uworker_msg_pb2.Output):  # pylint: disable=no-member
@@ -118,6 +167,27 @@ def handle_progression_revision_list_error(
                                          'Failed to fetch revision list')
 
 
+def handle_progression_testcase_setup_error(
+    uworker_output: uworker_msg_pb2.Output):  # pylint: disable=no-member
+  """Handles testcase setup errors for progression tasks."""
+  testcase_id = uworker_output.uworker_input.testcase_id
+  testcase = data_handler.get_testcase_by_id(testcase_id)
+  if not testcase.open:
+    _clear_pending_and_persist(testcase)
+    logs.info(
+        f'Skipping progression reschedule for closed testcase {testcase_id}.')
+    return
+
+  try:
+    setup.handle_setup_testcase_error(uworker_output)
+  except tasks.Error as error:
+    refreshed_testcase = data_handler.get_testcase_by_id(testcase_id)
+    _clear_pending_and_persist(refreshed_testcase)
+    logs.warning(
+        f'Cannot reschedule progression task for testcase {testcase_id}: '
+        f'{error}')
+
+
 def _cleanup_stacktrace_blob_from_storage(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Cleanup the blob created in preprocess if it wasn't used to store the
   filterd stacktrace."""
@@ -142,6 +212,8 @@ def crash_on_latest(uworker_output: uworker_msg_pb2.Output):  # pylint: disable=
 
   testcase.last_tested_crash_stacktrace = (
       progression_task_output.last_tested_crash_stacktrace)
+  for retry_key in PROGRESSION_RETRY_KEYS:
+    testcase.delete_metadata(retry_key, update_testcase=False)
   data_handler.update_progression_completion_metadata(
       testcase,
       progression_task_output.crash_revision,
@@ -154,7 +226,8 @@ def crash_on_latest(uworker_output: uworker_msg_pb2.Output):  # pylint: disable=
 
   # Since we've verified that the test case is still crashing, clear out any
   # metadata indicating potential flake from previous runs.
-  task_creation.mark_unreproducible_if_flaky(testcase, 'progression', False)
+  task_creation.mark_unreproducible_if_flaky(testcase,
+                                             PROGRESSION_RETRY_TASK_NAME, False)
 
 
 def handle_progression_bad_state_min_max(
@@ -188,24 +261,40 @@ def handle_progression_no_crash(uworker_output: uworker_msg_pb2.Output):  # pyli
   testcase_id = uworker_output.uworker_input.testcase_id
   job_type = uworker_output.uworker_input.job_type
   testcase = data_handler.get_testcase_by_id(testcase_id)
-  # Retry once on another bot to confirm our result.
+  if not testcase.open:
+    _clear_pending_and_persist(testcase)
+    return
+
+  testcase.delete_metadata(
+      f'{BAD_MIN_BUILD_RETRY_TASK_NAME}_retry', update_testcase=False)
   if data_handler.is_first_attempt_for_task(
-      'progression', testcase, reset_after_retry=True):
-    tasks.add_task('progression', testcase_id, job_type)
+      PROGRESSION_RETRY_TASK_NAME, testcase, reset_after_retry=True):
+    if not _reschedule_progression_task(testcase, testcase_id, job_type):
+      return
     error_message = (
         uworker_output.error_message +
         ', will retry on another bot to confirm result.')
+    testcase.set_metadata(
+        'last_tested_revision',
+        uworker_output.progression_task_output.crash_revision,
+        update_testcase=False)
     data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
                                          error_message)
-    data_handler.update_progression_completion_metadata(
-        testcase, uworker_output.progression_task_output.crash_revision)
     return
 
-  data_handler.clear_progression_pending(testcase)
   data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
                                        uworker_output.error_message)
-  task_creation.mark_unreproducible_if_flaky(testcase, 'progression', True)
-  return
+  if testcase.get_metadata('potentially_flaky'):
+    data_handler.clear_progression_pending(testcase)
+  try:
+    task_creation.mark_unreproducible_if_flaky(
+        testcase, PROGRESSION_RETRY_TASK_NAME, True)
+  except tasks.Error as error:
+    refreshed_testcase = data_handler.get_testcase_by_id(testcase_id)
+    _clear_pending_and_persist(refreshed_testcase)
+    logs.warning(
+        f'Cannot reschedule progression task for testcase {testcase_id}: '
+        f'{error}')
 
 
 def handle_progression_build_setup_error(
@@ -216,23 +305,91 @@ def handle_progression_build_setup_error(
   testcase_id = uworker_output.uworker_input.testcase_id
   job_type = uworker_output.uworker_input.job_type
   testcase = data_handler.get_testcase_by_id(testcase_id)
+  if not testcase.open:
+    _clear_pending_and_persist(testcase)
+    return
+
   data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
                                        uworker_output.error_message)
   build_fail_wait = environment.get_value('FAIL_WAIT')
-  tasks.add_task(
-      'progression', testcase_id, job_type, wait_time=build_fail_wait)
+  _reschedule_progression_task(
+      testcase, testcase_id, job_type, wait_time=build_fail_wait)
 
 
 def handle_progression_bad_build(uworker_output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Handles unrecoverable bad build errors."""
-  # Though bad builds when narrowing the range are recoverable, certain builds
-  # being marked as bad may be unrecoverable. Recoverable ones should not
-  # reach this point.
   testcase_id = uworker_output.uworker_input.testcase_id
   testcase = data_handler.get_testcase_by_id(testcase_id)
+  if not testcase.open:
+    _clear_pending_and_persist(testcase)
+    return
+
   error_message = 'Unable to recover from bad build'
+  if uworker_output.error_message:
+    error_message = f'{error_message}: {uworker_output.error_message}'
+
+  task_output = uworker_output.progression_task_output
+  if task_output.passed_on_latest and _is_unfiled_auto_close_candidate(
+      testcase):
+    _handle_unfiled_bad_min_revision_after_clean_latest(
+        testcase, uworker_output, error_message)
+    return
+
+  for retry_key in PROGRESSION_RETRY_KEYS:
+    testcase.delete_metadata(retry_key, update_testcase=False)
+  data_handler.clear_progression_pending(testcase)
   data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
                                        error_message)
+
+
+def _is_unfiled_auto_close_candidate(testcase: data_types.Testcase) -> bool:
+  """Returns True when an unfiled testcase can close after clean trunk."""
+  has_associated_bug = bool(testcase.bug_information or
+                            testcase.group_bug_information or
+                            testcase.has_bug_flag or testcase.github_issue_num)
+  if has_associated_bug:
+    return False
+  if testcase.uploader_email or testcase.analyze_pending:
+    return False
+  return testcase.status in ('Processed', 'Duplicate')
+
+
+def _handle_unfiled_bad_min_revision_after_clean_latest(
+    testcase: data_types.Testcase,
+    uworker_output: uworker_msg_pb2.Output,  # pylint: disable=no-member
+    error_message: str) -> None:
+  """Retries once, then closes unfiled testcases passing on latest trunk."""
+  testcase_id = uworker_output.uworker_input.testcase_id
+  job_type = uworker_output.uworker_input.job_type
+  latest_revision = uworker_output.progression_task_output.max_revision
+  base_message = error_message.rstrip('.')
+
+  testcase.delete_metadata(
+      f'{PROGRESSION_RETRY_TASK_NAME}_retry', update_testcase=False)
+  if data_handler.is_first_attempt_for_task(
+      BAD_MIN_BUILD_RETRY_TASK_NAME, testcase, reset_after_retry=True):
+    if not _reschedule_progression_task(testcase, testcase_id, job_type):
+      return
+    testcase.set_metadata(
+        'last_tested_revision', latest_revision, update_testcase=False)
+    retry_message = (
+        f'{base_message}, will retry on another bot to confirm result.')
+    data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
+                                         retry_message)
+    return
+
+  testcase.fixed = 'NA'
+  testcase.open = False
+  close_message = (
+      f'{base_message}. Closing unfiled testcase since latest revision '
+      f'r{latest_revision} did not crash')
+  data_handler.update_progression_completion_metadata(
+      testcase, latest_revision, message=close_message)
+  events.emit(
+      events.TestcaseRejectionEvent(
+          testcase=testcase,
+          rejection_reason=(
+              events.RejectionReason.PROGRESSION_MIN_REVISION_BAD_BUILD)))
 
 
 def _write_to_bigquery(testcase, progression_range_start,
@@ -244,6 +401,45 @@ def _write_to_bigquery(testcase, progression_range_start,
       range_name='fixed',
       start=progression_range_start,
       end=progression_range_end)
+
+
+_FATAL_EXECUTION_RETURN_CODES = frozenset({126, 127})
+_ELF_VERSION_NOT_FOUND_REGEX = re.compile(
+    r": version [`'\"][A-Za-z0-9_.-]+[`'\"] not found \(required by ")
+_LINUX_SYMBOL_LOOKUP_ERROR_REGEX = re.compile(
+    r': symbol lookup error: .+: undefined symbol: ')
+_LOADER_FAILURE_REGEXES = (
+    stacktrace_constants.LIBRARY_NOT_FOUND_LINUX_REGEX,
+    stacktrace_constants.LIBRARY_NOT_FOUND_ANDROID_REGEX,
+    stacktrace_constants.SYMBOL_NOT_FOUND_REGEX,
+    _ELF_VERSION_NOT_FOUND_REGEX,
+    _LINUX_SYMBOL_LOOKUP_ERROR_REGEX,
+)
+
+
+def _has_loader_failure_output(text: str) -> bool:
+  """Returns True when process output matches an OS loader or ABI failure."""
+  if not text:
+    return False
+  return ('unshare: failed to execute ' in text or
+          any(r.search(text) for r in _LOADER_FAILURE_REGEXES))
+
+
+def _is_fatal_execution_or_linker_failure(crash_result) -> bool:
+  """Returns True if execution failed due to OS loader / library errors."""
+  if crash_result is None or not crash_result.raw_return_code:
+    return False
+
+  has_loader_failure = (
+      crash_result.raw_return_code in _FATAL_EXECUTION_RETURN_CODES or
+      _has_loader_failure_output(crash_result.output))
+  if not has_loader_failure:
+    return False
+
+  if crash_result.is_crash() and crash_result.get_type() != 'Missing-library':
+    return False
+
+  return True
 
 
 def _log_output(revision, crash_result):
@@ -279,6 +475,16 @@ def _check_fixed_for_custom_binary(testcase: data_types.Testcase,
       test_timeout,
       http_flag=testcase.http_flag)
   _log_output(revision, result)
+
+  if _is_fatal_execution_or_linker_failure(result):
+    error_message = (f'Target execution failed with loader error '
+                     f'(code={result.raw_return_code}) on custom build '
+                     f'r{revision}.')
+    logs.warning(error_message)
+    return uworker_msg_pb2.Output(  # pylint: disable=no-member
+        progression_task_output=uworker_msg_pb2.ProgressionTaskOutput(),  # pylint: disable=no-member
+        error_message=error_message,
+        error_type=uworker_msg_pb2.ErrorType.PROGRESSION_BAD_BUILD)  # pylint: disable=no-member
 
   # If this still crashes on the most recent build, it's not fixed. The task
   # will be rescheduled by a cron job and re-attempted eventually.
@@ -369,6 +575,17 @@ def _testcase_reproduces_in_revision(
       test_timeout,
       http_flag=testcase.http_flag)
   _log_output(revision, result)
+  if _is_fatal_execution_or_linker_failure(result):
+    progression_task_output.build_data_list[-1].should_ignore_crash_result = (
+        True)
+    error_message = (f'Target execution failed with loader error '
+                     f'(code={result.raw_return_code}) at r{revision}. '
+                     'Skipping')
+    logs.warning(error_message)
+    return None, uworker_msg_pb2.Output(  # pylint: disable=no-member
+        progression_task_output=progression_task_output,
+        error_message=error_message,
+        error_type=uworker_msg_pb2.ErrorType.PROGRESSION_BAD_BUILD)  # pylint: disable=no-member
   return result, None
 
 
@@ -518,31 +735,35 @@ def find_fixed_range(uworker_input):
   # for bisecting the progression range. Set start to the revision where noticed
   # the crash. Set end to the trunk revision. Also, use min, max from past run
   # if it timed out.
-  min_revision = testcase.get_metadata('last_progression_min')
-  max_revision = testcase.get_metadata('last_progression_max')
+  raw_min_revision = testcase.get_metadata('last_progression_min')
+  raw_max_revision = testcase.get_metadata('last_progression_max')
+  min_revision = build_manager.parse_revision_metadata(raw_min_revision)
+  max_revision = build_manager.parse_revision_metadata(raw_max_revision)
+  testing_latest_revision = max_revision is None
   progression_task_output = uworker_msg_pb2.ProgressionTaskOutput(  # pylint: disable=no-member
       clear_min_max_metadata=False,
       build_data_list=[])
-  if min_revision or max_revision:
+  if raw_min_revision is not None or raw_max_revision is not None:
     # Clear these to avoid using them in next run. If this run fails, then we
     # should try next run without them to see it succeeds. If this run succeeds,
     # we should still clear them to avoid capping max revision in next run.
     progression_task_output.clear_min_max_metadata = True
 
-  last_tested_revision = testcase.get_metadata('last_tested_crash_revision')
-  known_crash_revision = last_tested_revision or testcase.crash_revision
-  if not min_revision:
-    min_revision = known_crash_revision
-    # If the min_revision (based on last_tested_crash_revision or
-    # known_crash_revision) no longer exists, then use the first
-    # revision in the list so that progression does not error out with
-    # "Build not found"
+  last_tested_revision = build_manager.parse_revision_metadata(
+      testcase.get_metadata('last_tested_crash_revision'))
+  crash_revision = build_manager.parse_revision_metadata(
+      testcase.crash_revision)
+  known_crash_revision = last_tested_revision or crash_revision
+  if min_revision is None:
     min_revision_in_list = revisions.get_first_revision_in_list(revision_list)
-    if min_revision < min_revision_in_list:
-      logs.info(f'Build {min_revision} might not exist in the list. Hence '
-                f'updating the min_revision to {min_revision_in_list}')
+    if (known_crash_revision is None or
+        known_crash_revision < min_revision_in_list):
+      logs.info(f'Build {known_crash_revision} might not exist in the list. '
+                f'Hence updating the min_revision to {min_revision_in_list}')
       min_revision = min_revision_in_list
-  if not max_revision:
+    else:
+      min_revision = known_crash_revision
+  if max_revision is None:
     max_revision = revisions.get_last_revision_in_list(revision_list)
 
   logs.info(
@@ -601,25 +822,32 @@ def find_fixed_range(uworker_input):
         progression_task_output=progression_task_output,
         issue_metadata=json.dumps(issue_metadata))
 
-  # Verify that we do crash in the min revision. This is assumed to be true
-  # while we are doing the bisect.
-  result, error = _testcase_reproduces_in_revision(
-      testcase, testcase_file_path, job_type, min_revision, fuzz_target,
-      progression_task_output)
-  if error is not None:
-    return error
+  if (testing_latest_revision and known_crash_revision is not None and
+      max_revision > known_crash_revision and min_index < max_index):
+    progression_task_output.passed_on_latest = True
+    progression_task_output.max_revision = int(max_revision)
 
-  if result and not result.is_crash():
-    error_message = f'Minimum revision r{min_revision} did not crash.'
-    progression_task_output.crash_revision = int(min_revision)
-    return uworker_msg_pb2.Output(  # pylint: disable=no-member
-        progression_task_output=progression_task_output,
-        issue_metadata=json.dumps(issue_metadata),
-        error_message=error_message,
-        error_type=uworker_msg_pb2.ErrorType.PROGRESSION_NO_CRASH)  # pylint: disable=no-member
+  min_index, max_index, min_error = _verify_or_advance_min_revision(
+      testcase,
+      testcase_file_path,
+      job_type,
+      fuzz_target,
+      revision_list=revision_list,
+      bad_revisions=bad_revisions,
+      min_revision=min_revision,
+      min_index=min_index,
+      max_index=max_index,
+      deadline=deadline,
+      issue_metadata=issue_metadata,
+      progression_task_output=progression_task_output)
+  if min_error is not None:
+    return min_error
 
   last_progression_min = None
   last_progression_max = None
+  if revision_list[min_index] > min_revision:
+    last_progression_min = int(revision_list[min_index])
+    last_progression_max = int(revision_list[max_index])
   # Start a binary search to find last non-crashing revision. At this point, we
   # know that we do crash in the min_revision, and do not crash in max_revision.
   while time.time() < deadline:
@@ -663,13 +891,13 @@ def find_fixed_range(uworker_input):
         progression_task_output)
     if error is not None:
       if error.error_type == uworker_msg_pb2.ErrorType.PROGRESSION_BAD_BUILD:  # pylint: disable=no-member
-        # Skip this revision.
         del revision_list[middle_index]
         max_index -= 1
         continue
-      # Only bad build errors are recoverable.
-      progression_task_output.last_progression_min = int(last_progression_min)
-      progression_task_output.last_progression_max = int(last_progression_max)
+      if last_progression_min is not None:
+        progression_task_output.last_progression_min = int(last_progression_min)
+      if last_progression_max is not None:
+        progression_task_output.last_progression_max = int(last_progression_max)
       error.progression_task_output.CopyFrom(progression_task_output)
       return error
 
@@ -694,6 +922,131 @@ def find_fixed_range(uworker_input):
       issue_metadata=json.dumps(issue_metadata),
       progression_task_output=progression_task_output,
       error_type=uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT)  # pylint: disable=no-member
+
+
+def _verify_or_advance_min_revision(
+    testcase: data_types.Testcase,
+    testcase_file_path: str,
+    job_type: str,
+    fuzz_target: data_types.FuzzTarget | None,
+    *,
+    revision_list: List[int],
+    bad_revisions: Iterable[int] = (),
+    min_revision: int,
+    min_index: int,
+    max_index: int,
+    deadline: float,
+    issue_metadata: dict[str, MetadataValue],
+    progression_task_output: uworker_msg_pb2.ProgressionTaskOutput,  # pylint: disable=no-member
+) -> tuple[int, int, uworker_msg_pb2.Output | None]:  # pylint: disable=no-member
+  """Verifies crash at min_revision, skipping bounded bad starting builds."""
+  initial_min_revision = min_revision
+  result, error = _testcase_reproduces_in_revision(
+      testcase, testcase_file_path, job_type, initial_min_revision, fuzz_target,
+      progression_task_output)
+  if error is None:
+    if result and not result.is_crash():
+      progression_task_output.crash_revision = int(initial_min_revision)
+      return min_index, max_index, uworker_msg_pb2.Output(  # pylint: disable=no-member
+          progression_task_output=progression_task_output,
+          issue_metadata=json.dumps(issue_metadata),
+          error_message=
+          f'Minimum revision r{initial_min_revision} did not crash.',
+          error_type=uworker_msg_pb2.ErrorType.PROGRESSION_NO_CRASH)  # pylint: disable=no-member
+    if revision_list[min_index] < initial_min_revision:
+      revision_list.insert(min_index + 1, initial_min_revision)
+      if max_index > min_index:
+        max_index += 1
+      min_index += 1
+    return min_index, max_index, None
+
+  if not _is_recoverable_bad_min_build(error, progression_task_output):
+    return min_index, max_index, error
+
+  known_bad_revisions = frozenset(
+      rev for rev in bad_revisions if rev > initial_min_revision)
+  tested_bad_revisions: set[int] = set()
+
+  for _ in range(EXTREME_REVISIONS_TO_TEST):
+    if (min_index < len(revision_list) and
+        revision_list[min_index] < initial_min_revision):
+      min_index += 1
+    else:
+      del revision_list[min_index]
+      max_index -= 1
+    if min_index >= max_index:
+      return min_index, max_index, error
+
+    candidate_revision = revision_list[min_index]
+    skipped_bad_count = _count_skipped_bad_revisions(
+        known_bad_revisions, tested_bad_revisions, initial_min_revision,
+        candidate_revision)
+    if skipped_bad_count >= EXTREME_REVISIONS_TO_TEST:
+      return min_index, max_index, error
+
+    if time.time() >= deadline:
+      timeout_message = (
+          f'Timed out, current range '
+          f'r{revision_list[min_index]}:r{revision_list[max_index]}')
+      return min_index, max_index, uworker_msg_pb2.Output(  # pylint: disable=no-member
+          error_message=timeout_message,
+          issue_metadata=json.dumps(issue_metadata),
+          progression_task_output=progression_task_output,
+          error_type=uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT)  # pylint: disable=no-member
+
+    result, candidate_error = _testcase_reproduces_in_revision(
+        testcase, testcase_file_path, job_type, candidate_revision, fuzz_target,
+        progression_task_output)
+    if candidate_error is not None:
+      if _is_recoverable_bad_min_build(candidate_error,
+                                       progression_task_output):
+        tested_bad_revisions.add(candidate_revision)
+        error = candidate_error
+        continue
+      return min_index, max_index, candidate_error
+
+    if result and result.is_crash():
+      logs.info(
+          f'Skipped bad min revision r{initial_min_revision} and confirmed '
+          f'crash at r{candidate_revision}.')
+      return min_index, max_index, None
+
+    return min_index, max_index, uworker_msg_pb2.Output(  # pylint: disable=no-member
+        progression_task_output=progression_task_output,
+        issue_metadata=json.dumps(issue_metadata),
+        error_message=(
+            f'Bad build at r{initial_min_revision}; subsequent build '
+            f'r{candidate_revision} did not crash'),
+        error_type=uworker_msg_pb2.ErrorType.PROGRESSION_BAD_BUILD)  # pylint: disable=no-member
+
+  return min_index, max_index, error
+
+
+def _count_skipped_bad_revisions(
+    known_bad_revisions: frozenset[int],
+    tested_bad_revisions: set[int],
+    initial_min_revision: int,
+    candidate_revision: int,
+) -> int:
+  """Counts distinct bad revisions strictly between min and candidate."""
+  return sum(1 for rev in (known_bad_revisions | tested_bad_revisions)
+             if initial_min_revision < rev < candidate_revision)
+
+
+def _is_recoverable_bad_min_build(
+    error: uworker_msg_pb2.Output,  # pylint: disable=no-member
+    progression_task_output: uworker_msg_pb2.ProgressionTaskOutput  # pylint: disable=no-member
+) -> bool:
+  """Returns True when error is a recoverable bad-build health check failure."""
+  if error.error_type != uworker_msg_pb2.ErrorType.PROGRESSION_BAD_BUILD:  # pylint: disable=no-member
+    return False
+  if not progression_task_output.build_data_list:
+    return False
+  last_build_data = progression_task_output.build_data_list[-1]
+  if not last_build_data.is_bad_build:
+    return False
+  return not _has_loader_failure_output(
+      last_build_data.build_run_console_output)
 
 
 def utask_main(uworker_input):
@@ -721,10 +1074,9 @@ _ERROR_HANDLER = uworker_handle_errors.CompositeErrorHandler({
         handle_progression_revision_list_error,
     uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT:  # pylint: disable=no-member
         handle_progression_timeout,
-}).compose_with(
-    setup.ERROR_HANDLER,
-    uworker_handle_errors.UNHANDLED_ERROR_HANDLER,
-)
+    uworker_msg_pb2.ErrorType.TESTCASE_SETUP:  # pylint: disable=no-member
+        handle_progression_testcase_setup_error,
+}).compose_with(uworker_handle_errors.UNHANDLED_ERROR_HANDLER,)
 
 
 def utask_postprocess(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
@@ -759,14 +1111,23 @@ def utask_postprocess(output: uworker_msg_pb2.Output):  # pylint: disable=no-mem
       return
 
     if output.uworker_input.progression_task_input.custom_binary:
-      # Retry once on another bot to confirm our results and in case this bot is
-      # in a bad state which we didn't catch through our usual means.
+      if not testcase.open:
+        _clear_pending_and_persist(testcase)
+        return
       if data_handler.is_first_attempt_for_task(
-          'progression', testcase, reset_after_retry=True):
-        tasks.add_task('progression', output.uworker_input.testcase_id,
-                       output.uworker_input.job_type)
-        data_handler.update_progression_completion_metadata(
-            testcase, task_output.crash_revision)
+          PROGRESSION_RETRY_TASK_NAME, testcase, reset_after_retry=True):
+        if _reschedule_progression_task(testcase,
+                                        output.uworker_input.testcase_id,
+                                        output.uworker_input.job_type):
+          testcase.set_metadata(
+              'last_tested_revision',
+              task_output.crash_revision,
+              update_testcase=False)
+          retry_message = (
+              'Latest custom build did not crash, will retry on another bot '
+              'to confirm result.')
+          data_handler.update_testcase_comment(
+              testcase, data_types.TaskState.ERROR, retry_message)
         return
 
       # The bug is fixed.
