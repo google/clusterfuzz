@@ -16,6 +16,7 @@
 import abc
 import dataclasses
 import io
+import ntpath
 import os
 import posixpath
 import tarfile
@@ -24,6 +25,7 @@ from typing import Callable
 from typing import List
 from typing import Optional
 from typing import Union
+import unicodedata
 import zipfile
 
 import requests
@@ -83,6 +85,104 @@ def _is_attempting_path_traversal(archive_name: StrBytesPathLike,
   return False
 
 
+_FUZZ_PREFIX = 'fuzz-'
+_FLAGS_PREFIX = 'flags-'
+_WINDOWS_ILLEGAL_CHARS_TABLE = str.maketrans(':<>|"?*', '_______')
+
+
+def _normalize_component(name: str) -> str:
+  """Normalizes a filename component across POSIX/Windows/macOS quirks."""
+  return unicodedata.normalize('NFC', name).rstrip(' .').casefold()
+
+
+def _candidate_components(path: str,
+                          strip_ads: bool = False,
+                          all_components: bool = False) -> set[str]:
+  """Returns path components |path| could resolve to across extractors."""
+  _, path_no_drive = ntpath.splitdrive(path)
+  unified_paths = {path.replace('\\', '/')}
+  if path_no_drive:
+    unified_paths.add(path_no_drive.replace('\\', '/'))
+
+  raw_names = set()
+  for unified in unified_paths:
+    # Standard POSIX normalization (tar / os.path).
+    norm_parts = [
+        p for p in posixpath.normpath(unified).lstrip('/').split('/')
+        if p not in ('', '.', '..')
+    ]
+    # zipfile._extract_member drops '', '.', and '..' segments instead of
+    # collapsing '..', so 'flags-x/..' extracts as 'flags-x'.
+    zip_parts = [p for p in unified.split('/') if p not in ('', '.', '..')]
+
+    # zipfile._sanitize_windows_name / Win32 translate illegal characters to '_'
+    # and strip trailing spaces and dots from each path segment (e.g.
+    # 'flags-x/...' or 'flags-x/ ' -> 'flags-x', 'flags-a?b' -> 'flags-a_b').
+    win_sanitized = unified.translate(_WINDOWS_ILLEGAL_CHARS_TABLE)
+    win_parts = [
+        p.rstrip(' .')
+        for p in win_sanitized.split('/')
+        if p not in ('', '.', '..')
+    ]
+    win_parts = [p for p in win_parts if p]
+
+    for parts in (norm_parts, zip_parts, win_parts):
+      if not parts:
+        continue
+      if all_components:
+        raw_names.update(parts)
+      else:
+        raw_names.add(parts[-1])
+
+  candidates = set()
+  for name in raw_names:
+    candidates.add(name)
+    if strip_ads and ':' in name:
+      # NTFS alternate data streams (e.g. "flags-x::$DATA") write to "flags-x".
+      candidates.add(name.split(':', 1)[0])
+  return candidates
+
+
+def _expected_flags_names(testcase_path: str) -> set[str]:
+  """Returns normalized flags-<suffix> names |testcase_path| could load."""
+  if not isinstance(testcase_path, str) or not testcase_path:
+    return set()
+
+  unified = testcase_path.replace('\\', '/')
+  is_absolute = (
+      testcase_path[1:3] == ':\\' or testcase_path.startswith(('/', '\\')) or
+      bool(ntpath.splitdrive(testcase_path)[0]))
+
+  candidate_bases = set(_candidate_components(testcase_path, strip_ads=True))
+  if is_absolute and '/bot/' not in unified and len(unified) > 4:
+    # setup._get_testcase_file_and_path slices absolute paths lacking '/bot/'
+    # at [-1 + len('/bot/'):] == [4:], turning e.g. 'c:\afuzz-x' or '/abcfuzz-x'
+    # into '<ROOT>/bot/fuzz-x'.
+    candidate_bases.update(_candidate_components(unified[4:], strip_ads=True))
+
+  expected = set()
+  for base in candidate_bases:
+    if base.startswith(_FUZZ_PREFIX):
+      expected.add(
+          _normalize_component(_FLAGS_PREFIX + base[len(_FUZZ_PREFIX):]))
+  return expected
+
+
+def is_matching_flags_member(member_name: str, testcase_path: str) -> bool:
+  """Returns whether |member_name| is a flags file for |testcase_path|."""
+  if not isinstance(member_name, str) or not member_name:
+    return False
+  expected = _expected_flags_names(testcase_path)
+  if not expected:
+    return False
+
+  member_candidates = {
+      _normalize_component(name) for name in _candidate_components(
+          member_name, strip_ads=True, all_components=True)
+  }
+  return bool(expected & member_candidates)
+
+
 @dataclasses.dataclass
 class ArchiveMemberInfo:
   """Represents an archive member. A member can either be a file or a directory.
@@ -92,11 +192,23 @@ class ArchiveMemberInfo:
     is_dir: whether this member is a directory.
     size_bytes: the extracted size of the member.
     mode: the mode of the member (file system attributes).
+    linkname: link target for tar symlink/hardlink members, if any.
   """
   name: str
   is_dir: bool
   size_bytes: int
   mode: int
+  linkname: str = ''
+
+
+def is_flags_member_for_testcase(member: ArchiveMemberInfo,
+                                 testcase_path: str) -> bool:
+  """Returns whether |member| names or links to a flags file for
+  |testcase_path|."""
+  if is_matching_flags_member(getattr(member, 'name', ''), testcase_path):
+    return True
+  linkname = getattr(member, 'linkname', '')
+  return bool(linkname and is_matching_flags_member(linkname, testcase_path))
 
 
 class ArchiveReader(abc.ABC):
@@ -174,7 +286,7 @@ class ArchiveReader(abc.ABC):
     Returns:
         whether the extraction was successful.
     """
-    if not members:
+    if members is None:
       members = [f.name for f in self.list_members()]
 
     archive_file_unpack_count = 0
@@ -282,8 +394,11 @@ class TarArchiveReader(ArchiveReader):
   def list_members(self) -> List[ArchiveMemberInfo]:
     return [
         ArchiveMemberInfo(
-            name=f.name, is_dir=f.isdir(), size_bytes=f.size, mode=f.mode)
-        for f in self._archive.getmembers()
+            name=f.name,
+            is_dir=f.isdir(),
+            size_bytes=f.size,
+            mode=f.mode,
+            linkname=f.linkname or '') for f in self._archive.getmembers()
     ]
 
   def open(self, member: str):

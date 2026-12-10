@@ -138,16 +138,36 @@ def _read_to_bytesio(gcs_path):
   return io.BytesIO(data)
 
 
+def _inspect_uploaded_archive(uploaded_file, filename):
+  """Reads an uploaded archive once, returning (input_file, has_flags_file)."""
+  blob_reader = _read_to_bytesio(uploaded_file.gcs_path)
+  try:
+    with archive.open(filename, blob_reader) as reader:
+      members = reader.list_members()
+      file_path_input = None
+      for file_pattern in RUN_FILE_PATTERNS:
+        for member in members:
+          if member.name.startswith('__MACOSX/'):
+            continue
+          if file_pattern in member.name:
+            file_path_input = member.name
+            break
+        if file_path_input:
+          break
+      if not file_path_input:
+        return None, False
+      has_flags_file = any(
+          archive.is_flags_member_for_testcase(member, file_path_input)
+          for member in members)
+      return file_path_input, has_flags_file
+  except Exception as e:
+    raise helpers.EarlyExitError('Failed to read uploaded archive.', 400) from e
+
+
 def guess_input_file(uploaded_file, filename):
   """Guess the main test case file from an archive."""
-  for file_pattern in RUN_FILE_PATTERNS:
-    blob_reader = _read_to_bytesio(uploaded_file.gcs_path)
-    with archive.open(filename, blob_reader) as reader:
-      file_path_input = reader.get_first_file_matching(file_pattern)
-      if file_path_input:
-        return file_path_input
-
-  return None
+  file_path_input, _ = _inspect_uploaded_archive(uploaded_file, filename)
+  return file_path_input
 
 
 def query_testcase(testcase_id):
@@ -617,11 +637,17 @@ class UploadHandlerCommon:
           helpers.log('Uploaded multiple testcases.', helpers.VIEW_OPERATION)
           return self.render_json({'multiple': True})
 
-        file_path_input = guess_input_file(uploaded_file, filename)
+        file_path_input, has_flags_file = _inspect_uploaded_archive(
+            uploaded_file, filename)
         if not file_path_input:
           raise helpers.EarlyExitError(
               ("Unable to detect which file to launch. The main file\'s name "
                'must contain either of %s.' % str(RUN_FILE_PATTERNS)), 400)
+
+        if has_flags_file:
+          raise helpers.EarlyExitError(
+              'Testcase archives cannot contain flags- files. '
+              'Use the additional arguments field instead.', 400)
 
     else:
       raise helpers.EarlyExitError('Please select a file to upload.', 400)

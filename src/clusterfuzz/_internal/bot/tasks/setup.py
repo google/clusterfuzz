@@ -16,6 +16,8 @@
 import datetime
 import os
 import shlex
+import shutil
+import stat
 import time
 from typing import Optional
 import zipfile
@@ -427,6 +429,148 @@ def download_testcase(testcase_download_url, dst):
   return storage.download_signed_url_to_filepath(testcase_download_url, dst)
 
 
+def _add_owner_rwx(path):
+  """Adds owner rwx bits to |path| without stripping existing permissions."""
+  if not path or os.path.islink(path):
+    return
+  try:
+    mode = stat.S_IMODE(os.lstat(path).st_mode)
+    os.chmod(path, mode | 0o700)
+  except OSError:
+    pass
+
+
+def _make_tree_writable(root_dir):
+  """Makes |root_dir| and descendants writable without following symlinks."""
+  _add_owner_rwx(root_dir)
+  for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+    for name in dirnames:
+      _add_owner_rwx(os.path.join(dirpath, name))
+    for name in filenames:
+      _add_owner_rwx(os.path.join(dirpath, name))
+
+
+def _handle_rmtree_error(func, path, unused_exc_info):
+  """Clears read-only permissions and retries removal without a shell."""
+  _add_owner_rwx(path)
+  _add_owner_rwx(os.path.dirname(path))
+  if func in (os.unlink, os.remove, os.rmdir):
+    try:
+      func(path)
+    except OSError as error:
+      logs.error(f'Failed to remove unexpected flags path {path}: {error}')
+  else:
+    logs.error(f'Failed to remove unexpected flags path {path} via {func}.')
+
+
+def _lstat_exists_strict(path, parent_dir):
+  """Checks if |path| exists via lstat, distinguishing missing vs EACCES.
+
+  Returns:
+    True if |path| exists, False if definitely absent, or None on permission or
+    other stat errors (caller must fail closed).
+  """
+  for attempt in range(2):
+    try:
+      os.lstat(path)
+      return True
+    except (FileNotFoundError, NotADirectoryError):
+      return False
+    except PermissionError:
+      if attempt == 0 and parent_dir:
+        _add_owner_rwx(parent_dir)
+        continue
+      return None
+    except OSError:
+      return None
+  return None
+
+
+def _unlink_file_or_link(path):
+  """Removes a regular file or symlink (including Windows dir symlinks)."""
+  try:
+    os.remove(path)
+  except (PermissionError, IsADirectoryError):
+    if os.path.islink(path):
+      os.rmdir(path)
+    else:
+      raise
+
+
+def _is_path_within(path, base_dir):
+  """Returns whether |path| is equal to or inside |base_dir|."""
+  try:
+    return os.path.commonpath([base_dir, path]) == base_dir
+  except ValueError:
+    return False
+
+
+def _remove_matching_flags_file(testcase_file_path, input_directory=None):
+  """Removes any sibling flags-<suffix> file for a fuzz-<suffix> testcase.
+
+  Returns:
+    Tuple of (safe, removed), where |safe| is False if a flags file still
+    exists on disk after cleanup (caller must fail closed), and |removed| is
+    True if an entry was removed.
+  """
+  testcase_filename = os.path.basename(testcase_file_path)
+  if not testcase_filename.startswith(testcase_manager.FUZZ_PREFIX):
+    return True, False
+
+  flags_filename = (
+      testcase_manager.FLAGS_PREFIX +
+      testcase_filename[len(testcase_manager.FUZZ_PREFIX):])
+  parent_dir = os.path.dirname(testcase_file_path)
+  if input_directory:
+    real_input_dir = os.path.realpath(input_directory)
+    real_parent_dir = os.path.realpath(parent_dir)
+    if not _is_path_within(real_parent_dir, real_input_dir):
+      abs_input_dir = os.path.abspath(input_directory)
+      abs_parent_dir = os.path.abspath(parent_dir)
+      if _is_path_within(abs_parent_dir, abs_input_dir):
+        logs.error(f'Refusing to inspect flags path outside {input_directory}: '
+                   f'{parent_dir}')
+        return False, False
+      # testcase_file_path points outside input_directory (e.g. a data bundle
+      # or FUZZ_INPUTS_DISK), where extract_all(input_directory) did not write.
+      return True, False
+
+  flags_file_path = os.path.join(parent_dir, flags_filename)
+  exists = _lstat_exists_strict(flags_file_path, parent_dir)
+  if exists is False:
+    return True, False
+  if exists is None:
+    logs.error(f'Unable to inspect unexpected flags path {flags_file_path}.')
+    return False, False
+
+  logs.warning(
+      f'Removing unexpected flags file {flags_file_path} after unpack.')
+  if os.path.isdir(flags_file_path) and not os.path.islink(flags_file_path):
+    _make_tree_writable(flags_file_path)
+    try:
+      shutil.rmtree(flags_file_path, onerror=_handle_rmtree_error)
+    except OSError as error:
+      logs.error(f'Failed to remove unexpected flags directory '
+                 f'{flags_file_path}: {error}')
+  else:
+    _add_owner_rwx(flags_file_path)
+    try:
+      _unlink_file_or_link(flags_file_path)
+    except OSError:
+      try:
+        _add_owner_rwx(parent_dir)
+        _unlink_file_or_link(flags_file_path)
+      except OSError as error:
+        logs.error(f'Failed to remove unexpected flags file {flags_file_path}: '
+                   f'{error}')
+
+  if _lstat_exists_strict(flags_file_path, parent_dir) is not False:
+    logs.error(
+        f'Unexpected flags file {flags_file_path} still exists after cleanup.')
+    return False, False
+  return True, True
+
+
 def unpack_testcase(testcase, testcase_download_url):
   """Unpacks a testcase and returns all files it is composed of."""
   # Figure out where the testcase file should be stored.
@@ -449,10 +593,34 @@ def unpack_testcase(testcase, testcase_download_url):
   file_list = []
   if archived:
     with archive.open(temp_filename) as reader:
-      reader.extract_all(input_directory)
-      file_list = [f.name for f in reader.list_members()]
+      all_members = reader.list_members()
+      skipped_names = {
+          member.name
+          for member in all_members
+          if archive.is_flags_member_for_testcase(member, testcase_file_path)
+      }
+      for skipped_name in sorted(skipped_names):
+        logs.warning(
+            f'Skipping flags file {skipped_name} from testcase archive.')
+      members = [
+          member.name
+          for member in all_members
+          if member.name not in skipped_names
+      ]
+      if members:
+        reader.extract_all(input_directory, members=members)
+      file_list = members
 
     shell.remove_file(temp_filename)
+    flags_safe, flags_removed = _remove_matching_flags_file(
+        testcase_file_path, input_directory=input_directory)
+    if not flags_safe:
+      return None, testcase_file_path
+    if flags_removed:
+      file_list = [
+          name for name in file_list
+          if os.path.lexists(os.path.join(input_directory, name))
+      ]
 
     file_exists = False
     for file_name in file_list:

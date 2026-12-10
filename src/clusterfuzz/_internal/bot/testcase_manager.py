@@ -303,6 +303,12 @@ def get_additional_command_line_flags(testcase_path):
   additional_command_line_flags = (
       environment.get_value('ADDITIONAL_COMMAND_LINE_FLAGS', ''))
 
+  # Only fuzz tasks generate and read sibling flags-<suffix> files from disk;
+  # fuzz_task persists those flags into testcase.minimized_arguments for all
+  # subsequent tasks.
+  if environment.get_value('TASK_NAME') != 'fuzz':
+    return additional_command_line_flags.strip()
+
   # If we don't have a fuzz prefix, no need to look further for flags file.
   testcase_filename = os.path.basename(testcase_path)
   if not testcase_filename.startswith(FUZZ_PREFIX):
@@ -1097,7 +1103,8 @@ def get_command_line_for_application(file_to_run='',
     http_ip = '127.0.0.1'
     http_port_1 = environment.get_value('HTTP_PORT_1', 8000)
     relative_testcase_path = file_to_run[len(input_directory + os.path.sep):]
-    relative_testcase_path = relative_testcase_path.replace('\\', '/')
+    relative_testcase_path = utils.quote_url_path(
+        relative_testcase_path.replace('\\', '/'))
     testcase_http_url = 'http://%s:%d/%s' % (http_ip, http_port_1,
                                              relative_testcase_path)
 

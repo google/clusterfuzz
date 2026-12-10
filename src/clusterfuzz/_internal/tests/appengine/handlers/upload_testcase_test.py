@@ -18,8 +18,10 @@ import datetime
 import io
 import json
 import os
+import tarfile
 import unittest
 from unittest import mock
+import zipfile
 
 import flask
 
@@ -479,6 +481,317 @@ class UploadOAuthTest(unittest.TestCase):
     priv_tc = data_handler.get_testcase_by_id(priv_resp.json['id'])
     self.assertEqual('--enable-features=TestFeature',
                      priv_tc.get_metadata('uploaded_additional_args'))
+
+  def _make_zip_bytes(self, entries):
+    """Builds an in-memory zip archive from (name, data) pairs."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as zf:
+      for name, content in entries:
+        zf.writestr(name, content)
+    return buf.getvalue()
+
+  def _make_tar_bytes(self, entries, symlinks=()):
+    """Builds an in-memory tar archive from regular files and symlinks."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+      for name, target in symlinks:
+        info = tarfile.TarInfo(name)
+        info.type = tarfile.SYMTYPE
+        info.linkname = target
+        tf.addfile(info)
+      for name, content in entries:
+        info = tarfile.TarInfo(name)
+        info.size = len(content)
+        tf.addfile(info, io.BytesIO(content))
+    return buf.getvalue()
+
+  def test_archive_flags_file_rejected_matrix(self):
+    """Tests that archives containing a matching flags-<suffix> member are
+    rejected consistently across platforms, archive quirks, and user roles."""
+    self._setup_upload_jobs_and_targets()
+    data_types.Job(
+        name='libfuzzer_proj_windows',
+        environment_string=(
+            'PROJECT_NAME = proj\nJOB_NAME = libfuzzer_proj_windows'),
+        platform='WINDOWS').put()
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.is_oss_fuzz',
+        'clusterfuzz._internal.base.utils.is_chromium',
+        'clusterfuzz._internal.base.tasks.task_utils.'
+        'is_remotely_executing_utasks',
+        'clusterfuzz._internal.google_cloud_utils.storage.read_data',
+    ])
+
+    def domain_user_access(need_privileged_access=False, **_):
+      return not need_privileged_access
+
+    def privileged_access(**_):
+      return True
+
+    def job_scoped_external_access(need_privileged_access=False,
+                                   job_type=None,
+                                   fuzzer_name=None):
+      if need_privileged_access:
+        return False
+      return bool(job_type or fuzzer_name)
+
+    zip_basic = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-x', b'; id #'),
+    ])
+    zip_upper_subdir = self._make_zip_bytes([
+        ('sub/fuzz-x', b'A'),
+        ('SUB/FLAGS-X', b'--gpu-launcher=cmd'),
+    ])
+    zip_backslash = self._make_zip_bytes([
+        (r'sub\fuzz-x', b'A'),
+        (r'sub\flags-x', b'--renderer-cmd-prefix=cmd'),
+    ])
+    zip_dotdot = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-x/..', b'--gpu-launcher=cmd'),
+    ])
+    zip_drive_prefix = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('c:flags-x', b'--gpu-launcher=cmd'),
+    ])
+    zip_abs_slice_drive = self._make_zip_bytes([
+        (r'c:\afuzz-x', b'A'),
+        ('flags-x', b'--gpu-launcher=cmd'),
+    ])
+    zip_abs_slice_posix = self._make_zip_bytes([
+        ('/abcfuzz-x', b'A'),
+        ('flags-x', b'--gpu-launcher=cmd'),
+    ])
+    tar_symlink = self._make_tar_bytes(
+        [('fuzz-x', b'A'), ('evil', b'; id #')],
+        symlinks=[('evil', 'flags-x')],
+    )
+    tar_ntfs_ads = self._make_tar_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-x::$DATA', b'--gpu-launcher=cmd'),
+    ])
+    tar_testcase_ads = self._make_tar_bytes([
+        ('fuzz-x::$DATA', b'A'),
+        ('flags-x', b'--gpu-launcher=cmd'),
+    ])
+    zip_trailing_space = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-x/ ', b'--gpu-launcher=cmd'),
+    ])
+    zip_trailing_dot_space = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-x/ . ', b'--gpu-launcher=cmd'),
+    ])
+    zip_flags_dir_shell = self._make_zip_bytes([
+        ('fuzz-a$(id)', b'A'),
+        ('flags-a$(id)/dummy', b'--gpu-launcher=cmd'),
+    ])
+    zip_nested_dir_shell = self._make_zip_bytes([
+        ('dir$(id)/fuzz-1', b'A'),
+        ('dir$(id)/flags-1/dummy', b'--gpu-launcher=cmd'),
+    ])
+
+    denied_cases = [
+        ('android_zip_basic', domain_user_access, False, True,
+         'libfuzzer_proj_android', True, 'payload.zip', zip_basic),
+        ('mac_zip_upper_subdir', domain_user_access, False, True,
+         'libfuzzer_proj_mac', True, 'payload.zip', zip_upper_subdir),
+        ('windows_zip_backslash', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.zip', zip_backslash),
+        ('windows_zip_dotdot', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.zip', zip_dotdot),
+        ('windows_zip_drive_prefix', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.zip', zip_drive_prefix),
+        ('windows_zip_abs_slice_drive', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.zip', zip_abs_slice_drive),
+        ('android_zip_abs_slice_posix', domain_user_access, False, True,
+         'libfuzzer_proj_android', True, 'payload.zip', zip_abs_slice_posix),
+        ('android_tar_symlink', domain_user_access, False, True,
+         'libfuzzer_proj_android', True, 'payload.tar', tar_symlink),
+        ('windows_tar_ntfs_ads', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.tar', tar_ntfs_ads),
+        ('windows_tar_testcase_ads', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.tar', tar_testcase_ads),
+        ('windows_zip_trailing_space', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.zip', zip_trailing_space),
+        ('windows_zip_trailing_dot_space', domain_user_access, False, True,
+         'libfuzzer_proj_windows', True, 'payload.zip', zip_trailing_dot_space),
+        ('android_zip_flags_dir_shell', domain_user_access, False, True,
+         'libfuzzer_proj_android', True, 'payload.zip', zip_flags_dir_shell),
+        ('android_zip_nested_dir_shell', domain_user_access, False, True,
+         'libfuzzer_proj_android', True, 'payload.zip', zip_nested_dir_shell),
+        ('oss_fuzz_linux', domain_user_access, True, False,
+         'libfuzzer_proj_linux', False, 'payload.zip', zip_basic),
+        ('external_user_linux', job_scoped_external_access, False, True,
+         'libfuzzer_proj_linux', False, 'payload.zip', zip_basic),
+        ('privileged_user_android', privileged_access, False, True,
+         'libfuzzer_proj_android', True, 'payload.zip', zip_basic),
+        ('domain_user_linux_uworker', domain_user_access, False, True,
+         'libfuzzer_proj_linux', False, 'payload.zip', zip_basic),
+    ]
+
+    for (case_name, access_fn, is_oss_fuzz, is_chromium, job_name,
+         sign_agreement, archive_name, archive_bytes) in denied_cases:
+      with self.subTest(case=case_name):
+        self.mock.read_data.reset_mock()
+        self.mock.has_access.side_effect = access_fn
+        self.mock.is_oss_fuzz.return_value = is_oss_fuzz
+        self.mock.is_chromium.return_value = is_chromium
+        self.mock.is_remotely_executing_utasks.return_value = is_chromium
+        self.mock.get_blob_info.return_value.filename = archive_name
+        self.mock.get_blob_info.return_value.gcs_path = f'gs://b/{archive_name}'
+        self.mock.read_data.return_value = archive_bytes
+
+        form_data = {
+            'job': job_name,
+            'target': 'target',
+            'revision': '1337',
+            'file': (io.BytesIO(archive_bytes), archive_name),
+        }
+        if sign_agreement:
+          form_data['trustedAgreement'] = upload_testcase.TRUSTED_AGREEMENT_TEXT
+
+        with self.app.test_client() as client:
+          response = client.post(
+              '/', headers=self.oauth_headers, data=form_data)
+        self.assertEqual(400, response.status_code, response.data)
+        self.assertIn('Testcase archives cannot contain flags- files.',
+                      response.json['message'])
+        self.mock.read_data.assert_called_once_with(f'gs://b/{archive_name}')
+
+  def test_unprivileged_archive_flags_reupload_by_testcase_id_rejected(self):
+    """Tests that re-uploading an existing archive testcase containing flags-*
+    to a restricted job via testcaseId is rejected."""
+    self._setup_upload_jobs_and_targets()
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.is_oss_fuzz',
+        'clusterfuzz._internal.base.utils.is_chromium',
+        'clusterfuzz._internal.base.tasks.task_utils.'
+        'is_remotely_executing_utasks',
+        'clusterfuzz._internal.google_cloud_utils.storage.read_data',
+        'libs.access.can_user_access_testcase',
+    ])
+    self.mock.is_oss_fuzz.return_value = False
+    self.mock.is_chromium.return_value = True
+    self.mock.is_remotely_executing_utasks.return_value = True
+    self.mock.can_user_access_testcase.return_value = True
+    self.mock.has_access.side_effect = (
+        lambda need_privileged_access=False, **_: not need_privileged_access)
+
+    archive_bytes = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-x', b'; id #'),
+    ])
+    existing = data_types.Testcase(
+        fuzzed_keys='existing_blob',
+        job_type='libfuzzer_proj_linux',
+        crash_type='Crash',
+        crash_state='state')
+    existing.put()
+    self.mock.get_blob_info.return_value.filename = 'existing.zip'
+    self.mock.get_blob_info.return_value.gcs_path = 'gs://b/existing.zip'
+    self.mock.read_data.return_value = archive_bytes
+
+    with mock.patch.object(
+        upload_testcase.UploadHandlerOAuth, 'get_upload', return_value=None):
+      with self.app.test_client() as client:
+        response = client.post(
+            '/',
+            headers=self.oauth_headers,
+            data={
+                'job': 'libfuzzer_proj_android',
+                'target': 'target',
+                'revision': '1337',
+                'testcaseId': str(existing.key.id()),
+                'trustedAgreement': upload_testcase.TRUSTED_AGREEMENT_TEXT,
+            })
+    self.assertEqual(400, response.status_code, response.data)
+    self.assertIn('Testcase archives cannot contain flags- files.',
+                  response.json['message'])
+
+  def test_archive_flags_check_allows_legitimate_and_fails_closed(self):
+    """Tests unrelated flags-* files, single-pass GCS reads, and fail-closed
+    400 handling on unmocked corrupt archives."""
+    self._setup_upload_jobs_and_targets()
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.is_oss_fuzz',
+        'clusterfuzz._internal.base.utils.is_chromium',
+        'clusterfuzz._internal.base.tasks.task_utils.'
+        'is_remotely_executing_utasks',
+        'clusterfuzz._internal.google_cloud_utils.storage.read_data',
+    ])
+    self.mock.is_oss_fuzz.return_value = False
+    self.mock.is_chromium.return_value = True
+    self.mock.is_remotely_executing_utasks.return_value = True
+    self.mock.has_access.side_effect = (
+        lambda need_privileged_access=False, **_: not need_privileged_access)
+
+    # Unrelated flags-helper.js next to index.html is allowed on Android.
+    web_zip = self._make_zip_bytes([
+        ('index.html', b'<html></html>'),
+        ('flags-helper.js', b'console.log(1);'),
+    ])
+    self.mock.get_blob_info.return_value.filename = 'web.zip'
+    self.mock.get_blob_info.return_value.gcs_path = 'gs://b/web.zip'
+    self.mock.read_data.return_value = web_zip
+    with self.app.test_client() as client:
+      resp = client.post(
+          '/',
+          headers=self.oauth_headers,
+          data={
+              'job': 'libfuzzer_proj_android',
+              'target': 'target',
+              'revision': '1337',
+              'trustedAgreement': upload_testcase.TRUSTED_AGREEMENT_TEXT,
+              'file': (io.BytesIO(web_zip), 'web.zip'),
+          })
+    self.assertEqual(200, resp.status_code, resp.data)
+    self.mock.read_data.assert_called_once_with('gs://b/web.zip')
+
+    # Non-matching flags-other next to fuzz-x is allowed on Android.
+    self.mock.read_data.reset_mock()
+    non_matching_zip = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-other', b'not-read'),
+    ])
+    self.mock.get_blob_info.return_value.filename = 'other.zip'
+    self.mock.get_blob_info.return_value.gcs_path = 'gs://b/other.zip'
+    self.mock.read_data.return_value = non_matching_zip
+    with self.app.test_client() as client:
+      resp = client.post(
+          '/',
+          headers=self.oauth_headers,
+          data={
+              'job': 'libfuzzer_proj_android',
+              'target': 'target',
+              'revision': '1337',
+              'trustedAgreement': upload_testcase.TRUSTED_AGREEMENT_TEXT,
+              'file': (io.BytesIO(non_matching_zip), 'other.zip'),
+          })
+    self.assertEqual(200, resp.status_code, resp.data)
+    self.mock.read_data.assert_called_once_with('gs://b/other.zip')
+
+    # Unmocked corrupt zip and corrupt tar fail closed with HTTP 400.
+    for corrupt_name in ('corrupt.zip', 'corrupt.tar'):
+      with self.subTest(archive=corrupt_name):
+        self.mock.read_data.reset_mock()
+        self.mock.get_blob_info.return_value.filename = corrupt_name
+        self.mock.get_blob_info.return_value.gcs_path = f'gs://b/{corrupt_name}'
+        self.mock.read_data.return_value = b'not-a-valid-archive'
+        with self.app.test_client() as client:
+          resp = client.post(
+              '/',
+              headers=self.oauth_headers,
+              data={
+                  'job': 'libfuzzer_proj_android',
+                  'target': 'target',
+                  'revision': '1337',
+                  'trustedAgreement': upload_testcase.TRUSTED_AGREEMENT_TEXT,
+                  'file': (io.BytesIO(b'not-a-valid-archive'), corrupt_name),
+              })
+        self.assertEqual(400, resp.status_code, resp.data)
+        self.assertIn('Failed to read uploaded archive.', resp.json['message'])
 
   def test_external_upload_uaf(self):
     """Test external upload (uaf)."""
