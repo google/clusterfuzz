@@ -17,6 +17,7 @@ from user upload."""
 import json
 import os
 import stat
+import tempfile
 
 from google.cloud import ndb
 
@@ -67,44 +68,44 @@ def _get_extracted_testcase_path(testcases_directory, member_name):
   return file_path
 
 
-def execute_task(metadata_id, job_type):
-  """Unpack a bundled testcase archive and create analyze jobs for each item."""
-  metadata = ndb.Key(data_types.BundledArchiveMetadata, int(metadata_id)).get()
-  if not metadata:
-    logs.error('Invalid bundle metadata id %s.' % metadata_id)
-    return
+def _unpack_bundle(
+    metadata_id: str | int,
+    job_type: str,
+    metadata: data_types.BundledArchiveMetadata,
+    upload_metadata: data_types.TestcaseUploadMetadata,
+    job: data_types.Job,
+    work_directory: str,
+) -> None:
+  """Downloads, extracts, and creates testcases for a bundled archive.
 
-  bot_name = environment.get_value('BOT_NAME')
-  upload_metadata = data_types.TestcaseUploadMetadata.query(
-      data_types.TestcaseUploadMetadata.blobstore_key ==
-      metadata.blobstore_key).get()
-  if not upload_metadata:
-    logs.error('Invalid upload metadata key %s.' % metadata.blobstore_key)
-    return
+  Re-queues the unpack task if downloading fails or opening/unpacking the
+  archive raises an error. Partial extraction failures log a warning and
+  continue with whichever members extracted. Deletes `upload_metadata` once
+  all extracted members have been processed.
 
-  job = data_types.Job.query(data_types.Job.name == metadata.job_type).get()
-  if not job:
-    logs.error('Invalid job_type %s.' % metadata.job_type)
-    return
-
-  # Update the upload metadata with this bot name.
-  upload_metadata.bot_name = bot_name
-  upload_metadata.put()
-
-  # We can't use FUZZ_INPUTS directory since it is constrained
-  # by tmpfs limits.
-  testcases_directory = environment.get_value('FUZZ_INPUTS_DISK')
-
+  Args:
+    metadata_id: ID of the `BundledArchiveMetadata` entity, used for logging
+      and re-queueing retries.
+    job_type: Job name associated with the unpack task, used when re-queueing.
+    metadata: Bundle metadata describing the archive blob and testcase fields.
+    upload_metadata: Upload metadata for the archive, deleted on completion.
+    job: Target `Job` entity for the created testcases.
+    work_directory: Per-task temporary directory where the archive is downloaded
+      and extracted into a subdirectory.
+  """
   # Retrieve multi-testcase archive.
-  archive_path = os.path.join(testcases_directory, metadata.archive_filename)
+  archive_path = os.path.join(work_directory, metadata.archive_filename)
   if not blobs.read_blob_to_disk(metadata.blobstore_key, archive_path):
     logs.error(f'Could not retrieve archive for bundle {metadata_id}.')
     tasks.add_task('unpack', metadata_id, job_type)
     return
 
+  extract_directory = os.path.join(work_directory, 'extracted')
+  os.mkdir(extract_directory)
+
   try:
     with archive.open(archive_path) as reader:
-      if not reader.extract_all(testcases_directory):
+      if not reader.extract_all(extract_directory):
         logs.warning(
             f'Some members of the archive for bundle {metadata_id} could not '
             'be extracted. Only the extracted ones will be unpacked.')
@@ -126,8 +127,7 @@ def execute_task(metadata_id, job_type):
     if f.is_dir:
       continue
 
-    absolute_file_path = _get_extracted_testcase_path(testcases_directory,
-                                                      f.name)
+    absolute_file_path = _get_extracted_testcase_path(extract_directory, f.name)
     if not absolute_file_path:
       continue
 
@@ -175,4 +175,50 @@ def execute_task(metadata_id, job_type):
   # one for each testcase.
   upload_metadata.key.delete()
 
-  shell.clear_testcase_directories()
+
+def execute_task(metadata_id: str | int, job_type: str) -> None:
+  """Unpacks a bundled testcase archive and queues analyze tasks for each item.
+
+  Downloads and extracts the archive inside a per-task temporary directory under
+  `FUZZ_INPUTS_DISK` and always clears testcase directories before returning.
+
+  Args:
+    metadata_id: ID of the `BundledArchiveMetadata` entity to unpack.
+    job_type: Job name associated with the unpack task.
+  """
+  metadata = ndb.Key(data_types.BundledArchiveMetadata, int(metadata_id)).get()
+  if not metadata:
+    logs.error('Invalid bundle metadata id %s.' % metadata_id)
+    return
+
+  bot_name = environment.get_value('BOT_NAME')
+  upload_metadata = data_types.TestcaseUploadMetadata.query(
+      data_types.TestcaseUploadMetadata.blobstore_key ==
+      metadata.blobstore_key).get()
+  if not upload_metadata:
+    logs.error('Invalid upload metadata key %s.' % metadata.blobstore_key)
+    return
+
+  job = data_types.Job.query(data_types.Job.name == metadata.job_type).get()
+  if not job:
+    logs.error('Invalid job_type %s.' % metadata.job_type)
+    return
+
+  # Update the upload metadata with this bot name.
+  upload_metadata.bot_name = bot_name
+  upload_metadata.put()
+
+  # We can't use FUZZ_INPUTS directory since it is constrained
+  # by tmpfs limits.
+  testcases_directory = environment.get_value('FUZZ_INPUTS_DISK')
+  if os.path.isdir(testcases_directory) and os.listdir(testcases_directory):
+    shell.clear_testcase_directories()
+  os.makedirs(testcases_directory, exist_ok=True)
+
+  try:
+    with tempfile.TemporaryDirectory(
+        dir=testcases_directory, ignore_cleanup_errors=True) as work_directory:
+      _unpack_bundle(metadata_id, job_type, metadata, upload_metadata, job,
+                     work_directory)
+  finally:
+    shell.clear_testcase_directories()
