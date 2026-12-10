@@ -19,6 +19,7 @@ import unittest
 from pyfakefs import fake_filesystem_unittest
 
 from clusterfuzz._internal.base import errors
+from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.tasks import setup
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.datastore import data_types
@@ -169,6 +170,60 @@ class ClearOldDataBundlesIfNeededTest(fake_filesystem_unittest.TestCase):
     setup._clear_old_data_bundles_if_needed()
     self.assertEqual([str(i) for i in range(1, 5)],
                      sorted(os.listdir(self.data_bundles_dir), key=int))
+
+
+# pylint: disable=protected-access
+class UpdateDataBundleTest(unittest.TestCase):
+  """Tests update_data_bundle."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.setup._prepare_update_data_bundle',
+        'clusterfuzz._internal.bot.tasks.setup._should_update_data_bundle',
+        ('clusterfuzz._internal.bot.tasks.utasks.uworker_io.'
+         'entity_from_protobuf'),
+        'clusterfuzz._internal.system.environment.is_uworker',
+    ])
+    self.mock._prepare_update_data_bundle.return_value = '/data-bundles/bundle'
+    self.mock._should_update_data_bundle.return_value = False
+
+  def test_uworker_empty_urls_returns_false(self):
+    """Tests that update_data_bundle returns False on uworker when corpus_urls
+    is empty."""
+    self.mock.is_uworker.return_value = True
+    fuzzer = data_types.Fuzzer(name='test_fuzzer', data_bundle_name='mybundle')
+    bundle = data_types.DataBundle(name='mybundle', sync_to_worker=True)
+    self.mock.entity_from_protobuf.return_value = bundle
+    bundle_corpus = uworker_msg_pb2.DataBundleCorpus()
+
+    self.assertFalse(setup.update_data_bundle(fuzzer, bundle_corpus))
+    self.mock._prepare_update_data_bundle.assert_not_called()
+
+  def test_uworker_search_index_empty_urls_proceeds(self):
+    """Tests that search-index bundles pass through on uworker when corpus_urls
+    is empty."""
+    self.mock.is_uworker.return_value = True
+    bundle_name = f'{testcase_manager.SEARCH_INDEX_BUNDLE_PREFIX}mybundle'
+    fuzzer = data_types.Fuzzer(name='test_fuzzer', data_bundle_name=bundle_name)
+    bundle = data_types.DataBundle(name=bundle_name, sync_to_worker=True)
+    self.mock.entity_from_protobuf.return_value = bundle
+    bundle_corpus = uworker_msg_pb2.DataBundleCorpus()
+
+    self.assertTrue(setup.update_data_bundle(fuzzer, bundle_corpus))
+    self.mock._prepare_update_data_bundle.assert_called_once_with(
+        fuzzer, bundle)
+
+  def test_non_uworker_empty_urls_proceeds(self):
+    """Tests that non-uworkers pass through when corpus_urls is empty."""
+    self.mock.is_uworker.return_value = False
+    fuzzer = data_types.Fuzzer(name='test_fuzzer', data_bundle_name='mybundle')
+    bundle = data_types.DataBundle(name='mybundle', sync_to_worker=True)
+    self.mock.entity_from_protobuf.return_value = bundle
+    bundle_corpus = uworker_msg_pb2.DataBundleCorpus()
+
+    self.assertTrue(setup.update_data_bundle(fuzzer, bundle_corpus))
+    self.mock._prepare_update_data_bundle.assert_called_once_with(
+        fuzzer, bundle)
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -495,3 +550,199 @@ class SetupLocalTestcaseTest(unittest.TestCase):
     self.assertIsNone(path)
     self.mock_logs['error'].assert_called_with(
         'Error setting up testcase locally: mock prepare error')
+
+
+class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
+  """Tests for _setup_memory_tools_environment."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.logs.error',
+        'clusterfuzz._internal.system.environment.'
+        'reset_current_memory_tool_options',
+    ])
+    self.testcase = data_types.Testcase()
+
+  def test_no_env(self):
+    """Test that the default options are used without env metadata."""
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_memory_tool_options(self):
+    """Test that memory tool options are set or removed."""
+    os.environ['UBSAN_OPTIONS'] = 'halt_on_error=1'
+    self.testcase.set_metadata(
+        'env', {
+            'ASAN_OPTIONS': {
+                'redzone': 64,
+                'symbolize': 1
+            },
+            'UBSAN_OPTIONS': {},
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('redzone=64:symbolize=1', os.environ['ASAN_OPTIONS'])
+    self.assertNotIn('UBSAN_OPTIONS', os.environ)
+    self.mock.error.assert_not_called()
+    self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_unexpected_variables(self):
+    """Test that variables other than memory tool options are neither set nor
+    removed."""
+    os.environ['CF_TRIAGE_MARKER'] = 'marker=1'
+    self.testcase.set_metadata(
+        'env', {
+            'CF_TRIAGE_MARKER': {},
+            'CF_TRIAGE_MARKER_2': {
+                'marker': 1
+            },
+            'ASAN_OPTIONS': {
+                'redzone': 64
+            },
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('marker=1', os.environ['CF_TRIAGE_MARKER'])
+    self.assertNotIn('CF_TRIAGE_MARKER_2', os.environ)
+    self.assertEqual('redzone=64', os.environ['ASAN_OPTIONS'])
+    self.assertEqual(2, self.mock.error.call_count)
+    self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_only_unexpected_variables(self):
+    """Test that the default options are used if the env metadata only has
+    unexpected variables."""
+    self.testcase.redzone = 64
+    self.testcase.disable_ubsan = True
+    self.testcase.set_metadata(
+        'env', {'CF_TRIAGE_MARKER': {
+            'marker': 1
+        }}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('CF_TRIAGE_MARKER', os.environ)
+    self.mock.reset_current_memory_tool_options.assert_called_once_with(
+        redzone_size=64, disable_ubsan=True)
+
+  def test_env_not_a_dict(self):
+    """Test that env metadata that is not a dict is ignored without raising,
+    and that the default options are used."""
+    for env in ('ASAN_OPTIONS=redzone=64', ['ASAN_OPTIONS'], 1):
+      with self.subTest(env=env):
+        self.mock.reset_current_memory_tool_options.reset_mock()
+        self.testcase.set_metadata('env', env, update_testcase=False)
+        setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+        self.assertNotIn('ASAN_OPTIONS', os.environ)
+        self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_options_not_a_dict(self):
+    """Test that options that are not a dict neither set nor remove the
+    variable, and that the default options are used."""
+    os.environ['UBSAN_OPTIONS'] = 'halt_on_error=1'
+    self.testcase.set_metadata(
+        'env', {
+            'ASAN_OPTIONS': 'redzone=64',
+            'UBSAN_OPTIONS': None,
+            'MSAN_OPTIONS': ['x'],
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.assertNotIn('MSAN_OPTIONS', os.environ)
+    self.assertEqual('halt_on_error=1', os.environ['UBSAN_OPTIONS'])
+    self.assertEqual(3, self.mock.error.call_count)
+    self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_options_cannot_be_set(self):
+    """Test that options that cannot be set in the environment are ignored
+    without raising, and that the default options are used."""
+    self.testcase.set_metadata(
+        'env', {'ASAN_OPTIONS': {
+            'a': 'b\x00c'
+        }}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.mock.error.assert_called_once()
+    self.mock.reset_current_memory_tool_options.assert_called_once()
+
+  def test_options_cannot_be_set_with_valid_options(self):
+    """Test that options that cannot be set are ignored while valid options for
+    another variable are applied, without using the default options."""
+    self.testcase.set_metadata(
+        'env', {
+            'ASAN_OPTIONS': {
+                'a': 'b\x00c'
+            },
+            'UBSAN_OPTIONS': {
+                'halt_on_error': 1
+            },
+        },
+        update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.assertEqual('halt_on_error=1', os.environ['UBSAN_OPTIONS'])
+    self.mock.error.assert_called_once()
+    self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_empty_options(self):
+    """Test that empty options remove the variable without using the default
+    options."""
+    os.environ['ASAN_OPTIONS'] = 'redzone=64'
+    self.testcase.set_metadata(
+        'env', {'ASAN_OPTIONS': {}}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+    self.mock.error.assert_not_called()
+    self.mock.reset_current_memory_tool_options.assert_not_called()
+
+
+@test_utils.with_cloud_emulators('datastore')
+class SetupLeakBlacklistTest(unittest.TestCase):
+  """Tests project-scoped LSan blacklist handling in setup."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.setup.get_signed_testcase_download_url',
+        'clusterfuzz._internal.bot.tasks.setup.prepare_environment_for_testcase',
+        'clusterfuzz._internal.bot.tasks.setup.set_default_app_args',
+        'clusterfuzz._internal.bot.tasks.setup.unpack_testcase',
+        'clusterfuzz._internal.fuzzing.leak_blacklist.copy_global_to_local_blacklist',
+        'clusterfuzz._internal.fuzzing.leak_blacklist.create_empty_local_blacklist',
+        'clusterfuzz._internal.fuzzing.leak_blacklist.get_global_blacklisted_functions',
+        'clusterfuzz._internal.system.shell.clear_testcase_directories',
+    ])
+    self.mock.get_signed_testcase_download_url.return_value = 'https://signed'
+    self.mock.unpack_testcase.return_value = (['input'], '/tmp/input')
+    self.mock.get_global_blacklisted_functions.return_value = ['proj_a_leak']
+    os.environ['LSAN'] = 'True'
+
+    self.testcase = test_utils.create_generic_testcase()
+    self.testcase.project_name = 'project-a'
+    self.testcase.fuzzer_name = ''
+    self.testcase.put()
+
+  def test_preprocess_scopes_blacklist_by_project(self):
+    """Test preprocess fetches blacklisted functions scoped to project_name."""
+    uworker_env = {'JOB_NAME': 'libfuzzer_asan_a', 'TASK_NAME': 'minimize'}
+    setup_input = setup.preprocess_setup_testcase(
+        self.testcase, uworker_env, with_deps=False)
+    self.mock.get_global_blacklisted_functions.assert_called_once_with(
+        'project-a')
+    self.assertEqual(
+        list(setup_input.global_blacklisted_functions), ['proj_a_leak'])
+
+  def test_preprocess_skips_blacklist_for_analyze_task(self):
+    """Test analyze tasks do not receive project leak blacklists."""
+    uworker_env = {'JOB_NAME': 'libfuzzer_asan_a', 'TASK_NAME': 'analyze'}
+    setup_input = setup.preprocess_setup_testcase(
+        self.testcase, uworker_env, with_deps=False)
+    self.mock.get_global_blacklisted_functions.assert_not_called()
+    self.assertEqual(list(setup_input.global_blacklisted_functions), [])
+
+  def test_setup_testcase_clears_local_blacklist_when_empty(self):
+    """Test empty global blacklist clears stale local lsan_suppressions.txt."""
+    setup_input = uworker_msg_pb2.SetupInput(
+        testcase_download_url='https://signed')
+    setup.setup_testcase(self.testcase, 'libfuzzer_asan_a', setup_input)
+    self.mock.copy_global_to_local_blacklist.assert_not_called()
+    self.mock.create_empty_local_blacklist.assert_called_once_with()

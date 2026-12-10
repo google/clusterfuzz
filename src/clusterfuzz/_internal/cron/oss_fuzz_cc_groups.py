@@ -17,36 +17,50 @@ from clusterfuzz._internal.base import retry
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.datastore import ndb_utils
+from clusterfuzz._internal.google_cloud_utils import credentials
 from clusterfuzz._internal.google_cloud_utils import google_groups
 from clusterfuzz._internal.metrics import logs
 
 _CC_GROUP_SUFFIX = '-ccs@oss-fuzz.com'
 _CC_GROUP_DESC = 'External CCs in OSS-Fuzz issue tracker for project'
 _API_DELAY = 3  # 3s delay to avoid cloud identity api rate limits.
+_GMAIL_DOMAINS = frozenset({'gmail.com', 'googlemail.com'})
 
 
-def normalize_email_for_group(email):
-  """Normalize an email address for google groups."""
-  email = email.strip().lower()
-
-  parts = email.split('@')
-  if len(parts) != 2:
-    logs.error(f'Email with unexpected format: {email}')
+def _parse_email(email: str | None) -> tuple[str, str] | None:
+  """Parse an email into lowercase (local, domain), or None if malformed."""
+  if not isinstance(email, str):
     return None
-  local, domain = parts
 
-  # Convert googlemail to gmail
-  if domain in 'googlemail.com':
-    domain = 'gmail.com'
+  cleaned = email.strip().lower()
+  if any(ch.isspace() for ch in cleaned):
+    return None
 
-  # Remove dots if domain is gmail
-  if domain == 'gmail.com':
-    local = local.replace('.', '')
+  local, sep, domain = cleaned.partition('@')
+  if not sep or '@' in domain or not local or not domain:
+    return None
 
-  # Remove pluses alias/tags as it is not supported by cloud identity api.
-  local = local.split('+', 1)[0]
+  if '.' not in domain or not all(domain.split('.')):
+    return None
 
-  return f'{local}@{domain}'
+  return local, domain
+
+
+def normalize_email_for_group(email: str | None) -> str | None:
+  """Normalize an email address for Google Groups."""
+  parsed = _parse_email(email)
+  if parsed:
+    local, domain = parsed
+    # Strip '+' alias tags, which are unsupported by Cloud Identity API.
+    local = local.split('+', 1)[0]
+    if domain in _GMAIL_DOMAINS:
+      domain = 'gmail.com'
+      local = local.replace('.', '')
+    if local:
+      return f'{local}@{domain}'
+
+  logs.error(f'Email with unexpected format: {email}')
+  return None
 
 
 @retry.wrap(
@@ -70,7 +84,9 @@ def _delete_member_with_retry(group_id, member, membership_name):
                                                       membership_name)
 
 
-def sync_project_cc_group(project_name: str, ccs: list[str]):
+def sync_project_cc_group(project_name: str,
+                          ccs: list[str],
+                          creator_sa_email: str | None = None):
   """Sync the project's google group used for CCing in the issue tracker."""
   group_name = f'{project_name}{_CC_GROUP_SUFFIX}'
 
@@ -116,7 +132,12 @@ def sync_project_cc_group(project_name: str, ccs: list[str]):
 
   for member in to_delete:
     # Ignore the SA that created the group from members to delete.
-    if not member or utils.is_service_account(member):
+    if not member:
+      continue
+    if creator_sa_email:
+      if utils.emails_equal(member, creator_sa_email):
+        continue
+    elif utils.is_service_account(member):
       continue
     membership_name = group_memberships_norm[member]
     _delete_member_with_retry(group_id, member, membership_name)
@@ -125,11 +146,15 @@ def sync_project_cc_group(project_name: str, ccs: list[str]):
 def main():
   """Sync OSS-Fuzz projects groups used to CC owners in the issue tracker."""
   logs.info('OSS-Fuzz CC groups sync started.')
+  creator_sa_email = credentials.get_service_account_email()
+  if not creator_sa_email:
+    logs.warning('Could not determine service account email; falling back to '
+                 'pattern-based service account check.')
 
   for project in ndb_utils.get_all_from_model(data_types.OssFuzzProject):
     project_name = project.name
     ccs = project.ccs
-    sync_project_cc_group(project_name, ccs)
+    sync_project_cc_group(project_name, ccs, creator_sa_email=creator_sa_email)
 
   logs.info('OSS-Fuzz CC groups sync succeeded.')
   return True

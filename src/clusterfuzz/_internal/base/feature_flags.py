@@ -39,12 +39,21 @@ class FeatureFlags(Enum):
   # TODO(b/516630567): Set this value based off dev & stage metrics and tests.
   SWARMING_PREPROCESS_QUEUE_SIZE_LIMIT = 'swarming_preprocess_queue_size_limit'
   SWARMING_UTASK_MAIN_QUEUE_SIZE_LIMIT = 'swarming_utask_main_queue_size_limit'
+  # TODO(b/591905081): Derive per-platform queue-size feature flag IDs
+  # dynamically from the queue name instead of adding enum entries per platform.
+  SWARMING_PREPROCESS_QUEUE_SIZE_LIMIT_MAC_ARM64 = (
+      'swarming_preprocess_queue_size_limit_mac_arm64')
+  SWARMING_UTASK_MAIN_QUEUE_SIZE_LIMIT_MAC_ARM64 = (
+      'swarming_utask_main_queue_size_limit_mac_arm64')
   # TODO(b/516836939): Migrate feature flag to static config value.
   SWARMING_MAX_PENDING_TASKS = 'swarming_max_pending_tasks'
 
   ENABLE_FUZZ_FOR_BOTS = 'enable_fuzz_for_bots'
   STORAGE_THREADED_OPS_FUZZ_TARGETS = 'storage_threaded_ops_fuzz_targets'
   CALL_ANDROID_API = 'call_android_api'
+
+  # Authenticate requests to Git-on-Borg (*.googlesource.com) hosts.
+  GOB_AUTHENTICATED_REQUESTS = 'gob_authenticated_requests'
 
   @property
   def flag(self):

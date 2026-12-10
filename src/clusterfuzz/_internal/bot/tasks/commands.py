@@ -39,6 +39,7 @@ from clusterfuzz._internal.bot.tasks.utasks import variant_task
 from clusterfuzz._internal.bot.webserver import http_server
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
+from clusterfuzz._internal.fuzzing import leak_blacklist
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.metrics import monitoring_metrics
 from clusterfuzz._internal.system import environment
@@ -93,7 +94,8 @@ def cleanup_task_state():
   shell.clear_system_temp_directory()
   shell.clear_device_temp_directories()
 
-  # Reset memory tool environment variables.
+  # Reset local LSan blacklist and memory tool environment variables.
+  leak_blacklist.clear_local_blacklist_if_exists()
   environment.reset_current_memory_tool_options()
 
   # Call python's garbage collector.
@@ -208,7 +210,8 @@ def get_command_object(task_name):
     return task
 
   if isinstance(task, task_types.TrustedTask):
-    # We don't need to execute this remotely.
+    # TrustedTasks have no utask split and cannot run on tworkers; return
+    # as-is so run_command drops them.
     return task
 
   # Force remote execution.
@@ -220,6 +223,11 @@ def run_command(task_name, task_argument, job_name, uworker_env):
   task = get_command_object(task_name)
   if not task:
     logs.error(f'Unknown command "{task_name}"')
+    return None
+
+  if environment.is_tworker() and isinstance(task, task_types.TrustedTask):
+    # Returning (not raising) acks the message: dropped, not retried.
+    logs.error(f'Dropping TrustedTask "{task_name}" on tworker.')
     return None
 
   # If applicable, ensure this is the only instance of the task running.
@@ -249,23 +257,22 @@ def run_command(task_name, task_argument, job_name, uworker_env):
     return None
   try:
     result = task.execute(task_argument, job_name, uworker_env)
-  except errors.InvalidTestcaseError:
-    # It is difficult to try to handle the case where a test case is deleted
-    # during processing. Rather than trying to catch by checking every point
-    # where a test case is reloaded from the datastore, just abort the task.
-    logs.warning('Test case %s no longer exists.' % task_argument)
-    rate_limiter.record_task(success=False)
-  except BaseException:
-    # On any other exceptions, update state to reflect error and re-raise.
+  except BaseException as e:
     rate_limiter.record_task(success=False)
     if should_update_task_status(task_name):
       data_handler.update_task_status(task_state_name,
                                       data_types.TaskState.ERROR)
+    if isinstance(e, errors.NonRetryableError):
+      # Return normally so the task is acked rather than redelivered: retrying
+      # cannot succeed, e.g. once the test case or its fuzzer is deleted.
+      # TODO(b/582875759): Drop tasks in one place; Task.dont_retry() also drops
+      # fuzz tasks with no fuzzer and tasks with unparseable uworker output.
+      logs.warning(f'Aborting task "{task_state_name}": {e}')
+      return None
     raise
-  else:
-    rate_limiter.record_task(success=True)
 
   # Task completed successfully.
+  rate_limiter.record_task(success=True)
   if should_update_task_status(task_name):
     data_handler.update_task_status(task_state_name,
                                     data_types.TaskState.FINISHED)
@@ -284,8 +291,122 @@ def process_command(task):
                               task.queue)
 
 
-# pylint: disable=too-many-nested-blocks
-# TODO(mbarbella): Rewrite this function to avoid nesting issues.
+def _set_task_environment_vars(task_name: str, task_argument: str,
+                               job_name: str,
+                               task_id: uuid.UUID | None) -> dict:
+  """Sets task identity and logging vars in the process environment.
+
+  Skips keys already set to the same value to avoid redundant writes.
+
+  Args:
+    task_name: The task's command (e.g. fuzz).
+    task_argument: The task's raw argument.
+    job_name: The name of the job the task runs with.
+    task_id: The id to log the task's execution with.
+
+  Returns:
+    The mapping of task environment variable names to values.
+  """
+  task_env = {
+      'TASK_NAME': task_name,
+      'TASK_ARGUMENT': task_argument,
+      'JOB_NAME': job_name,
+      'CF_TASK_ID': task_id,
+      'CF_TASK_NAME': task_name,
+      'CF_TASK_ARGUMENT': task_argument,
+      'CF_TASK_JOB_NAME': job_name,
+  }
+  for key, value in task_env.items():
+    if os.environ.get(key) != str(value):
+      environment.set_value(key, value)
+  return task_env
+
+
+def update_environment_for_task(task_name: str, task_argument: str,
+                                job: data_types.Job,
+                                testcase: data_types.Testcase | None,
+                                task_id: uuid.UUID | None) -> tuple[dict, str]:
+  """Sets the task, job, and fuzzer environment a task runs with.
+
+  Args:
+    task_name: The task's command (e.g. fuzz).
+    task_argument: The task's raw argument: a fuzzer name, a fuzz target name
+      or a testcase id.
+    job: The job the task was scheduled for.
+    testcase: The testcase entity that task_argument identifies, None when the
+      argument is not a testcase id.
+    task_id: The id to log the task's execution with.
+
+  Returns:
+    A (uworker_env, job_name) tuple, where job_name is the effective job to
+    run the task with (only differs from job.name for minimize job overrides).
+  """
+  job_name = job.name
+  task_env = _set_task_environment_vars(task_name, task_argument, job_name,
+                                        task_id)
+
+  # Some fuzzers contain additional environment variables that should be
+  # set for them. Append these for tests generated by these fuzzers and for
+  # the fuzz command itself.
+  fuzzer_name = None
+  if task_name == 'fuzz':
+    fuzzer_name = task_argument
+  elif testcase:
+    fuzzer_name = testcase.fuzzer_name
+
+  # Get job's environment string.
+  environment_string = job.get_environment_string()
+
+  if task_name == 'minimize':
+    # Let jobs specify a different job and fuzzer to minimize with.
+    job_environment = job.get_environment()
+    minimize_job_override = job_environment.get('MINIMIZE_JOB_OVERRIDE')
+    if minimize_job_override:
+      minimize_job = data_types.Job.query(
+          data_types.Job.name == minimize_job_override).get()
+      if minimize_job:
+        environment.set_value('JOB_NAME', minimize_job_override)
+        environment_string = minimize_job.get_environment_string()
+        environment_string += '\nORIGINAL_JOB_NAME = %s\n' % job_name
+        job_name = minimize_job_override
+        task_env['JOB_NAME'] = job_name
+        task_env['CF_TASK_JOB_NAME'] = job_name
+      else:
+        logs.error(
+            'Job for minimization not found: %s.' % minimize_job_override)
+        # Fallback to using own job for minimization.
+
+    minimize_fuzzer_override = job_environment.get('MINIMIZE_FUZZER_OVERRIDE')
+    fuzzer_name = minimize_fuzzer_override or fuzzer_name
+
+  if fuzzer_name and not environment.is_engine_fuzzer_job(job_name):
+    fuzzer = data_types.Fuzzer.query(
+        data_types.Fuzzer.name == fuzzer_name).get()
+    additional_default_variables = ''
+    additional_variables_for_job = ''
+    if (fuzzer and hasattr(fuzzer, 'additional_environment_string') and
+        fuzzer.additional_environment_string):
+      for line in fuzzer.additional_environment_string.splitlines():
+        # Job specific values may be defined in fuzzer additional
+        # environment variable name strings in the form
+        # job_name:VAR_NAME = VALUE.
+        if '=' in line and ':' in line.split('=', 1)[0]:
+          fuzzer_job_name, environment_definition = line.split(':', 1)
+          if fuzzer_job_name == job_name:
+            additional_variables_for_job += '\n%s' % environment_definition
+          continue
+
+        additional_default_variables += '\n%s' % line
+
+    environment_string += additional_default_variables
+    environment_string += additional_variables_for_job
+
+  # Update environment for the job.
+  uworker_env = update_environment_for_job(environment_string)
+  uworker_env.update(task_env)
+  return uworker_env, job_name
+
+
 @set_task_payload
 def process_command_impl(task_name,
                          task_argument,
@@ -295,19 +416,20 @@ def process_command_impl(task_name,
                          queue=None):
   """Implementation of process_command."""
   uworker_env = {}
-  environment.set_value('TASK_NAME', task_name)
-  environment.set_value('TASK_ARGUMENT', task_argument)
-  environment.set_value('JOB_NAME', job_name)
   if task_name in {'uworker_main', 'postprocess'}:
     # We want the id of the task we are processing, not "uworker_main", or
     # "postprocess".
     task_id = None
   else:
     task_id = uuid.uuid4()
-  environment.set_value('CF_TASK_ID', task_id)
-  environment.set_value('CF_TASK_NAME', task_name)
-  environment.set_value('CF_TASK_ARGUMENT', task_argument)
-  environment.set_value('CF_TASK_JOB_NAME', job_name)
+  _set_task_environment_vars(task_name, task_argument, job_name, task_id)
+
+  # Tworkers never run tasks themselves: they only run utask preprocess and
+  # postprocess, and utask_main runs on Batch/Swarming. Checks that compare the
+  # task against this bot's platform or CPU arch only apply to bots that may run
+  # the task locally.
+  may_run_task_locally = not environment.is_tworker()
+
   if job_name != 'none':
     job = data_types.Job.query(data_types.Job.name == job_name).get()
     # Job might be removed. In that case, we don't want an exception
@@ -332,8 +454,7 @@ def process_command_impl(task_name,
     # old untrusted worker architecture.
     # If the job base quque is '-android', which is the default Android queue
     # ignore the mismatch since with subqueues, it is expected
-    if (not environment.get_value('DEBUG_TASK') and
-        not environment.is_tworker() and
+    if (not environment.get_value('DEBUG_TASK') and may_run_task_locally and
         not environment.is_trusted_host(ensure_connected=False) and
         job_base_queue_suffix != bot_base_queue_suffix and
         job_base_queue_suffix != '-android'):
@@ -341,10 +462,7 @@ def process_command_impl(task_name,
       logs.error('Wrong platform for job %s: job queue [%s], bot queue [%s].' %
                  (job_name, job_base_queue_suffix, bot_base_queue_suffix))
 
-      # Try to recreate the job in the correct task queue.
-      new_queue = (
-          tasks.high_end_queue() if high_end else tasks.regular_queue())
-      new_queue += job_base_queue_suffix
+      new_queue = tasks.queue_for_platform(job.platform, is_high_end=high_end)
 
       # Command override is continuously run by a bot. If we keep failing
       # and recreating the task, it will just DoS the entire task queue.
@@ -382,7 +500,8 @@ def process_command_impl(task_name,
       # This indicates we are trying to run this job on the wrong platform
       # and potentially blocks fuzzing. See the 'subqueues' feature for
       # more details: https://github.com/google/clusterfuzz/issues/3347
-      if (task_name != 'variant' and testcase_platform_id and
+      if (may_run_task_locally and task_name != 'variant' and
+          testcase_platform_id and
           not utils.fields_match(testcase_platform_id, current_platform_id)):
 
         logs.info(f'Testcase {testcase_id} platform {testcase_platform_id} '
@@ -408,73 +527,12 @@ def process_command_impl(task_name,
         logs.info(f'Testcase {testcase_id} platform {testcase_platform_id} '
                   f'can run on current platform {current_platform_id}.')
 
-    # Some fuzzers contain additional environment variables that should be
-    # set for them. Append these for tests generated by these fuzzers and for
-    # the fuzz command itself.
-    fuzzer_name = None
-    if task_name == 'fuzz':
-      fuzzer_name = task_argument
-    elif testcase:
-      fuzzer_name = testcase.fuzzer_name
-
-    # Get job's environment string.
-    environment_string = job.get_environment_string()
-
-    if task_name == 'minimize':
-      # Let jobs specify a different job and fuzzer to minimize with.
-      job_environment = job.get_environment()
-      minimize_job_override = job_environment.get('MINIMIZE_JOB_OVERRIDE')
-      if minimize_job_override:
-        minimize_job = data_types.Job.query(
-            data_types.Job.name == minimize_job_override).get()
-        if minimize_job:
-          environment.set_value('JOB_NAME', minimize_job_override)
-          environment_string = minimize_job.get_environment_string()
-          environment_string += '\nORIGINAL_JOB_NAME = %s\n' % job_name
-          job_name = minimize_job_override
-        else:
-          logs.error(
-              'Job for minimization not found: %s.' % minimize_job_override)
-          # Fallback to using own job for minimization.
-
-      minimize_fuzzer_override = job_environment.get('MINIMIZE_FUZZER_OVERRIDE')
-      fuzzer_name = minimize_fuzzer_override or fuzzer_name
-
-    if fuzzer_name and not environment.is_engine_fuzzer_job(job_name):
-      fuzzer = data_types.Fuzzer.query(
-          data_types.Fuzzer.name == fuzzer_name).get()
-      additional_default_variables = ''
-      additional_variables_for_job = ''
-      if (fuzzer and hasattr(fuzzer, 'additional_environment_string') and
-          fuzzer.additional_environment_string):
-        for line in fuzzer.additional_environment_string.splitlines():
-          # Job specific values may be defined in fuzzer additional
-          # environment variable name strings in the form
-          # job_name:VAR_NAME = VALUE.
-          if '=' in line and ':' in line.split('=', 1)[0]:
-            fuzzer_job_name, environment_definition = line.split(':', 1)
-            if fuzzer_job_name == job_name:
-              additional_variables_for_job += '\n%s' % environment_definition
-            continue
-
-          additional_default_variables += '\n%s' % line
-
-      environment_string += additional_default_variables
-      environment_string += additional_variables_for_job
-
-    # Update environment for the job.
-    uworker_env = update_environment_for_job(environment_string)
-    uworker_env['TASK_NAME'] = task_name
-    uworker_env['TASK_ARGUMENT'] = task_argument
-    uworker_env['JOB_NAME'] = job_name
-    uworker_env['CF_TASK_ID'] = task_id
-    uworker_env['CF_TASK_NAME'] = task_name
-    uworker_env['CF_TASK_ARGUMENT'] = task_argument
-    uworker_env['CF_TASK_JOB_NAME'] = job_name
+    uworker_env, job_name = update_environment_for_task(
+        task_name, task_argument, job, testcase, task_id)
 
   # Match the cpu architecture with the ones required in the job definition.
   # If they don't match, then bail out and recreate task.
-  if not is_supported_cpu_arch_for_job():
+  if may_run_task_locally and not is_supported_cpu_arch_for_job():
     logs.info(
         'Unsupported cpu architecture specified in job definition, exiting.')
     tasks.add_task(

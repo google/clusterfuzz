@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for process_handler."""
 
+import os
 import unittest
 from unittest import mock
 
@@ -25,15 +26,91 @@ from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 class MockProcess:
   """Mock process."""
 
-  def __init__(self, pid, name, cmdline):
+  def __init__(self, pid, name, cmdline, ppid=0):
     self._info = {
         'name': name,
         'pid': pid,
         'cmdline': cmdline,
+        'ppid': ppid,
     }
 
   def as_dict(self, attrs):  # pylint: disable=unused-argument
     return self._info
+
+
+class RedactCommandLineTest(unittest.TestCase):
+  """Tests redact_command_line."""
+
+  def test_no_password_flag(self):
+    """Test that command lines without a password flag are left untouched."""
+    command_line = [
+        'tool', '--token', 'value', '--password-file', 'x', 'mypassword', 'y'
+    ]
+    self.assertEqual(command_line,
+                     process_handler.redact_command_line(command_line))
+
+  def test_password_value(self):
+    """Test that the value of a password flag is redacted."""
+    self.assertEqual(
+        ['launcher', '-username', 'user', '-password', '<redacted>', 'job'],
+        process_handler.redact_command_line(
+            ['launcher', '-username', 'user', '-password', 'secret123', 'job']))
+
+  def test_password_value_with_spaces(self):
+    """Test that a password value containing spaces is fully redacted."""
+    self.assertEqual(['tool', '-password', '<redacted>', 'arg'],
+                     process_handler.redact_command_line(
+                         ['tool', '-password', 'secret with spaces', 'arg']))
+
+  def test_prefixes_and_case(self):
+    """Test the supported flag prefixes and casing."""
+    self.assertEqual(
+        [
+            'tool', '--Password', '<redacted>', '/PASSWORD', '<redacted>',
+            '-password', '<redacted>'
+        ],
+        process_handler.redact_command_line(
+            ['tool', '--Password', 'a', '/PASSWORD', 'b', '-password', 'c']))
+
+  def test_inline_password_value(self):
+    """Test that password values passed inline with `=` or `:` are redacted."""
+    self.assertEqual([
+        'tool', '--password=<redacted>', '/Password:<redacted>',
+        '-password=<redacted>', 'arg'
+    ],
+                     process_handler.redact_command_line([
+                         'tool', '--password=secret123', '/Password:secret:456',
+                         '-password=a b', 'arg'
+                     ]))
+
+  def test_password_flag_last(self):
+    """Test that a password flag without a value does not fail."""
+    self.assertEqual(['tool', '-password'],
+                     process_handler.redact_command_line(['tool', '-password']))
+
+
+class GetRuntimeSnapshotTest(unittest.TestCase):
+  """Tests get_runtime_snapshot."""
+
+  def setUp(self):
+    test_helpers.patch(self, ['psutil.process_iter'])
+
+  def test_redacts_passwords(self):
+    """Test that passwords in command lines do not end up in the snapshot."""
+    self.mock.process_iter.return_value = [
+        MockProcess(2, 'child', ['child', '--arg', 'value'], 1),
+        MockProcess(1, 'launcher',
+                    ['launcher', '-username', 'user', '-password', 'secret123'],
+                    0),
+        MockProcess(3, 'idle', [], 0),
+    ]
+    snapshot = process_handler.get_runtime_snapshot()
+    self.assertNotIn('secret123', snapshot)
+    self.assertEqual(
+        'child (2, 1): child --arg value\n'
+        'idle (3, 0)\n'
+        'launcher (1, 0): launcher -username user -password <redacted>',
+        snapshot)
 
 
 class TerminateProcessesMatchingNameTest(unittest.TestCase):
@@ -162,23 +239,32 @@ class RunProcessAndroidTest(unittest.TestCase):
         'clusterfuzz._internal.system.environment.platform',
         'clusterfuzz._internal.platforms.android.logger.clear_log',
         'clusterfuzz._internal.platforms.android.logger.log_output',
+        'clusterfuzz._internal.platforms.android.logger.log_output_before_last_reboot',
         'clusterfuzz._internal.platforms.android.adb.time_since_last_reboot',
         'clusterfuzz._internal.platforms.android.adb.run_command',
         'clusterfuzz._internal.platforms.android.adb.get_ps_output',
+        'clusterfuzz._internal.platforms.android.adb.get_kernel_log_content',
+        'clusterfuzz._internal.platforms.android.adb.run_as_root',
         'clusterfuzz._internal.platforms.android.app.get_package_name',
         'clusterfuzz._internal.platforms.android.app.stop',
+        'clusterfuzz._internal.platforms.android.settings.change_se_linux_to_permissive_mode',
         'clusterfuzz._internal.platforms.android.util.get_latest_pid_for_package',
         'clusterfuzz._internal.platforms.android.util.get_exit_info_for_pid',
-        'clusterfuzz._internal.platforms.android.util.activity_crashed',
         'time.sleep',
     ])
 
+    # Exit the run loop immediately after launch instead of waiting for timeout.
+    os.environ['WATCH_FOR_PROCESS_EXIT'] = 'True'
     self.mock.platform.return_value = 'ANDROID'
     self.mock.get_package_name.return_value = 'com.example.app'
     self.mock.time_since_last_reboot.return_value = 100.0
     self.mock.log_output.return_value = ''
+    self.mock.log_output_before_last_reboot.return_value = ''
+    self.mock.get_kernel_log_content.return_value = ''
     self.mock.run_command.return_value = ''
     self.mock.get_ps_output.return_value = ''
+    self.mock.get_latest_pid_for_package.return_value = None
+    self.mock.get_exit_info_for_pid.return_value = None
 
   def test_run_process_android_activity_crashed(self):
     """Checks that run_process sets return_code from exit_info.reason and logs warning when an Android activity crash is detected."""
@@ -190,45 +276,40 @@ class RunProcessAndroidTest(unittest.TestCase):
         status=constants.ExitStatus.SIGSEGV)
     self.mock.get_latest_pid_for_package.return_value = 1234
     self.mock.get_exit_info_for_pid.return_value = exit_info
-    self.mock.activity_crashed.return_value = True
 
     return_code, _, _ = process_handler.run_process(
         'am start -n com.example.app/.MainActivity')
-    self.mock.activity_crashed.assert_called_once_with(exit_info)
+    self.mock.get_exit_info_for_pid.assert_called_once_with(
+        'com.example.app', 1234)
     self.assertEqual(return_code, 5)
 
   def test_run_process_android_no_crash(self):
-    """Checks that run_process returns 0 return_code when Android activity has not crashed."""
+    """Verifies a live process with no exit info returns 0 and stops the app."""
     self.mock.get_latest_pid_for_package.return_value = 1234
     self.mock.get_exit_info_for_pid.return_value = None
-    self.mock.activity_crashed.return_value = False
 
     return_code, _, _ = process_handler.run_process(
         'am start -n com.example.app/.MainActivity')
+
     self.assertEqual(return_code, 0)
+    self.mock.stop.assert_called_once_with()
 
   def test_run_process_android_no_package_name_skips_exit_info(self):
-    """Checks that, when no APK package name is resolvable (non-APK fuzzing,
-    e.g. a native binary pushed to the device), run_process skips the
-    package-scoped exit info lookups entirely, treats exit_info as None and
-    still returns a 0 return_code instead of failing."""
+    """Verifies non-APK runs (no package name) skip exit-info lookups and
+    return 0."""
     self.mock.get_package_name.return_value = None
-    self.mock.activity_crashed.return_value = False
 
     return_code, _, _ = process_handler.run_process('/data/local/tmp/fuzzer')
 
     self.mock.get_latest_pid_for_package.assert_not_called()
     self.mock.get_exit_info_for_pid.assert_not_called()
-    self.mock.activity_crashed.assert_called_once_with(None)
     self.assertEqual(return_code, 0)
 
   def test_run_process_android_no_pid_for_package(self):
-    """Checks the edge case where the package exists but has no recorded pid
-    (the app never started). Expects exit info to still be queried with a None
-    pid, no crash to be reported and a 0 return_code."""
+    """Verifies runs with no logged package PID query exit-info with None and
+    return 0."""
     self.mock.get_latest_pid_for_package.return_value = None
     self.mock.get_exit_info_for_pid.return_value = None
-    self.mock.activity_crashed.return_value = False
 
     return_code, _, _ = process_handler.run_process(
         'am start -n com.example.app/.MainActivity')
@@ -236,3 +317,76 @@ class RunProcessAndroidTest(unittest.TestCase):
     self.mock.get_exit_info_for_pid.assert_called_once_with(
         'com.example.app', None)
     self.assertEqual(return_code, 0)
+
+  def test_run_process_android_device_reboot_skips_stale_exit_info(self):
+    """A mid-run device reboot skips the exit-info lookup, so a stale pre-reboot
+    crash record can't hide the reboot (return_code 1, pre-reboot logs)."""
+    self.mock.time_since_last_reboot.side_effect = [100.0, 5.0]
+    self.mock.get_latest_pid_for_package.return_value = 4321
+    self.mock.get_exit_info_for_pid.return_value = util.ProcessExitInfo(
+        reason=constants.ExitReason.CRASH_NATIVE,
+        reason_name='APP CRASH(NATIVE)',
+        subreason=0,
+        subreason_name='',
+        status=constants.ExitStatus.SIGSEGV)
+    self.mock.log_output_before_last_reboot.return_value = 'pre-reboot log'
+
+    return_code, _, output = process_handler.run_process(
+        'am start -n com.example.app/.MainActivity')
+
+    self.mock.get_exit_info_for_pid.assert_not_called()
+    self.assertIn('pre-reboot log', output)
+    self.assertEqual(return_code, 1)
+
+  def test_run_process_android_unreadable_uptime_is_not_a_reboot(self):
+    """A failed uptime read (infinity) on either side is not treated as a
+    reboot: exit-info is still queried and the run returns 0."""
+    infinity = float('inf')
+    for uptimes in ([infinity, 100.0], [100.0, infinity], [infinity, infinity]):
+      with self.subTest(uptimes=uptimes):
+        self.mock.time_since_last_reboot.side_effect = uptimes
+        self.mock.get_exit_info_for_pid.reset_mock()
+        self.mock.log_output_before_last_reboot.reset_mock()
+
+        return_code, _, _ = process_handler.run_process(
+            'am start -n com.example.app/.MainActivity')
+
+        self.mock.get_exit_info_for_pid.assert_called_once_with(
+            'com.example.app', None)
+        self.mock.log_output_before_last_reboot.assert_not_called()
+        self.assertEqual(return_code, 0)
+
+  def test_run_process_android_dont_terminate_android_app_true_keeps_app(self):
+    """dont_terminate_android_app=True leaves the Android app running after the
+    run, so the bad build check can inspect it, and still returns the result."""
+    return_code, _, _ = process_handler.run_process(
+        'am start -n com.example.app/.MainActivity',
+        dont_terminate_android_app=True)
+
+    self.mock.stop.assert_not_called()
+    self.assertEqual(return_code, 0)
+
+
+class RunProcessTrustedHostTest(unittest.TestCase):
+  """Tests run_process on a trusted host."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.bot.untrusted_runner.remote_process_host.run_process',
+    ])
+    os.environ['TRUSTED_HOST'] = 'True'
+    os.environ['WORKER_BOT_NAME'] = 'worker-bot'
+    self.mock.run_process.return_value = (0, 1.0, 'output')
+
+  def test_run_process_forwards_dont_terminate_android_app_true(self):
+    """On a trusted host, dont_terminate_android_app=True is forwarded to the
+    untrusted worker and the remote result is returned unchanged."""
+    result = process_handler.run_process(
+        'am start -n com.example.app/.MainActivity',
+        dont_terminate_android_app=True)
+
+    self.assertEqual((0, 1.0, 'output'), result)
+    self.mock.run_process.assert_called_once()
+    self.assertTrue(
+        self.mock.run_process.call_args.kwargs['dont_terminate_android_app'])

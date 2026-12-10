@@ -533,6 +533,21 @@ class TestcaseRunningTest(fake_filesystem_unittest.TestCase):
             mock.call("Didn't crash at all.")
         ])
 
+  def test_test_for_crash_with_retries_preserves_raw_return_code(self):
+    """Ensures fatal exit codes like 127 survive retry normalization."""
+    mock_engine = mock.Mock()
+    mock_engine.reproduce.return_value = engine.ReproduceResult(
+        ['cmd'], 127, 0.01,
+        '/build_dir/target: error while loading shared libraries: libfoo.so')
+    self.mock.get.return_value = mock_engine
+
+    crash_result = testcase_manager.test_for_crash_with_retries(
+        _get_fuzz_target_from_preprocess(self.greybox_testcase),
+        self.greybox_testcase, '/fuzz-testcase', 10)
+    self.assertEqual(0, crash_result.return_code)
+    self.assertEqual(127, crash_result.raw_return_code)
+    self.assertFalse(crash_result.is_crash())
+
   def test_test_for_crash_with_retries_blackbox_succeed(self):
     """Test test_for_crash_with_retries reproducing a crash (blackbox)."""
     self.mock.run_process.side_effect = [
@@ -1247,7 +1262,8 @@ class CheckForBadBuildTest(unittest.TestCase):
     test_helpers.patch(self, [
         'clusterfuzz._internal.bot.testcase_manager.get_command_line_for_application',
         'clusterfuzz._internal.platforms.android.app.get_package_name',
-        'clusterfuzz._internal.platforms.android.adb.get_process_and_child_pids',
+        'clusterfuzz._internal.platforms.android.util.is_package_running',
+        'clusterfuzz._internal.platforms.android.app.stop',
         'clusterfuzz._internal.system.process_handler.run_process',
         'clusterfuzz._internal.system.process_handler.terminate_stale_application_instances',
     ])
@@ -1262,7 +1278,7 @@ class CheckForBadBuildTest(unittest.TestCase):
     self.mock.run_process.return_value = (
         0, 1.0, 'Starting: Intent ...\nProcess org.chromium.chrome has died')
     self.mock.get_package_name.return_value = 'org.chromium.chrome'
-    self.mock.get_process_and_child_pids.return_value = []
+    self.mock.is_package_running.return_value = False
 
     build_data = testcase_manager.check_for_bad_build(
         job_type='aluminium_asan_chrome_public', crash_revision=123)
@@ -1271,23 +1287,32 @@ class CheckForBadBuildTest(unittest.TestCase):
     self.assertEqual(build_data.revision, 123)
 
   def test_android_valid_apk_running(self):
-    """Test that a working Android APK that is running is not marked as a bad build."""
+    """A running Android APK is not a bad build. run_process must leave the app
+    alive for the liveness check, and the app is stopped right after it."""
     environment.set_value('OS_OVERRIDE', 'ANDROID')
     self.mock.run_process.return_value = (0, 1.0, 'Starting: Intent ...')
     self.mock.get_package_name.return_value = 'org.chromium.chrome'
-    self.mock.get_process_and_child_pids.return_value = [2155]
+    self.mock.is_package_running.return_value = True
+    call_order = mock.Mock()
+    call_order.attach_mock(self.mock.run_process, 'run_process')
+    call_order.attach_mock(self.mock.is_package_running, 'is_package_running')
+    call_order.attach_mock(self.mock.stop, 'stop')
 
     build_data = testcase_manager.check_for_bad_build(
         job_type='aluminium_asan_chrome_public', crash_revision=123)
 
     self.assertFalse(build_data.is_bad_build)
     self.assertEqual(build_data.revision, 123)
+    self.assertTrue(
+        self.mock.run_process.call_args.kwargs['dont_terminate_android_app'])
+    self.assertEqual(['run_process', 'is_package_running', 'stop'],
+                     [name for name, _, _ in call_order.mock_calls])
 
   def test_android_no_package_name_skips_process_check(self):
     """Test that Android fuzzing without an APK package (e.g. a native binary
     target) does not run the package process-liveness check at all. Expects
-    get_process_and_child_pids to never be called and, with a clean run, the
-    build not to be flagged as bad."""
+    is_package_running to never be called and, with a clean run, the build not
+    to be flagged as bad."""
     environment.set_value('OS_OVERRIDE', 'ANDROID')
     self.mock.run_process.return_value = (0, 1.0, 'Running 1 inputs...')
     self.mock.get_package_name.return_value = None
@@ -1295,7 +1320,8 @@ class CheckForBadBuildTest(unittest.TestCase):
     build_data = testcase_manager.check_for_bad_build(
         job_type='android_libfuzzer_target', crash_revision=123)
 
-    self.mock.get_process_and_child_pids.assert_not_called()
+    self.mock.is_package_running.assert_not_called()
+    self.mock.stop.assert_not_called()
     self.assertFalse(build_data.is_bad_build)
     self.assertEqual(build_data.revision, 123)
 
@@ -1312,7 +1338,7 @@ class CheckForBadBuildTest(unittest.TestCase):
     build_data = testcase_manager.check_for_bad_build(
         job_type='android_libfuzzer_target', crash_revision=123)
 
-    self.mock.get_process_and_child_pids.assert_not_called()
+    self.mock.is_package_running.assert_not_called()
     self.assertTrue(build_data.is_bad_build)
     self.assertEqual(build_data.revision, 123)
 
@@ -1325,9 +1351,23 @@ class CheckForBadBuildTest(unittest.TestCase):
         1, 1.0,
         'ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000')
     self.mock.get_package_name.return_value = 'org.chromium.chrome'
-    self.mock.get_process_and_child_pids.return_value = [2155]
+    self.mock.is_package_running.return_value = True
 
     build_data = testcase_manager.check_for_bad_build(
         job_type='aluminium_asan_chrome_public', crash_revision=123)
 
     self.assertTrue(build_data.is_bad_build)
+
+  def test_android_app_stopped_when_liveness_check_raises(self):
+    """If the liveness check raises (e.g. adb failure), the error propagates
+    and the app left running by run_process is still stopped."""
+    environment.set_value('OS_OVERRIDE', 'ANDROID')
+    self.mock.run_process.return_value = (0, 1.0, 'Starting: Intent ...')
+    self.mock.get_package_name.return_value = 'org.chromium.chrome'
+    self.mock.is_package_running.side_effect = RuntimeError('adb error')
+
+    with self.assertRaises(RuntimeError):
+      testcase_manager.check_for_bad_build(
+          job_type='aluminium_asan_chrome_public', crash_revision=123)
+
+    self.mock.stop.assert_called_once_with()

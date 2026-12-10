@@ -79,21 +79,50 @@ def _truncate_stacktrace(stacktrace):
   return stacktrace
 
 
+def _http_url_or_empty(url):
+  """Return |url| if it is a valid http(s) URL, otherwise an empty string. Used
+  for URLs that are rendered as links, so that e.g. javascript: URLs are never
+  linked."""
+  sanitized = data_handler.sanitize_build_url(url)
+  if sanitized and sanitized.startswith(('http://', 'https://')):
+    return sanitized
+
+  return ''
+
+
 def _parse_suspected_cls(predator_result):
-  """Parse raw suspected_cls into dict."""
-  if not predator_result:
+  """Parse raw suspected_cls into dict. The result is not trusted, as it could
+  have been forged by an untrusted worker."""
+  if not isinstance(predator_result, dict):
     return None
 
   # The raw result contains some additional information that we don't need here.
   # Everything we're concerned with is a part of the "result" object included
   # with the response.
-  predator_result = predator_result['result']
+  predator_result = predator_result.get('result')
+  if not isinstance(predator_result, dict):
+    return None
+
+  changelists = predator_result.get('suspected_cls')
+  if isinstance(changelists, list):
+    changelists = [
+        dict(changelist, url=_http_url_or_empty(changelist.get('url')))
+        if isinstance(changelist, dict) else changelist
+        for changelist in changelists
+    ]
+  else:
+    changelists = None
+
+  suspected_components = predator_result.get('suspected_components')
+  if not isinstance(suspected_components, list):
+    suspected_components = None
+
   return {
       'found': predator_result.get('found'),
       'suspected_project': predator_result.get('suspected_project'),
-      'suspected_components': predator_result.get('suspected_components'),
-      'changelists': predator_result.get('suspected_cls'),
-      'feedback_url': predator_result.get('feedback_url'),
+      'suspected_components': suspected_components,
+      'changelists': changelists,
+      'feedback_url': _http_url_or_empty(predator_result.get('feedback_url')),
       'error_message': predator_result.get('error_message'),
   }
 
@@ -362,7 +391,7 @@ def get_testcase_detail(testcase):
   crash_type = data_handler.get_crash_type_string(testcase)
   external_user = not access.has_access(job_type=testcase.job_type)
   issue_url = issue_tracker_utils.get_issue_url(testcase)
-  metadata = testcase.get_metadata()
+  metadata = dict(testcase.get_metadata())
   original_testcase_size = _get_blob_size_string(testcase.fuzzed_keys)
   minimized_testcase_size = _get_blob_size_string(testcase.minimized_keys)
   has_issue_tracker = bool(data_handler.get_issue_tracker_name())
@@ -432,17 +461,20 @@ def get_testcase_detail(testcase):
 
   privileged_user = access.has_access(need_privileged_access=True)
 
-  # Fix build url link. |storage.cloud.google.com| takes care of using the
-  # right set of authentication credentials needed to access the link.
   if 'build_url' in metadata:
-    metadata['build_url'] = metadata['build_url'].replace(
-        'gs://', 'https://storage.cloud.google.com/')
+    display_build_url = data_handler.get_build_url_for_display(
+        metadata['build_url'])
+    if display_build_url:
+      metadata['build_url'] = display_build_url
+    else:
+      metadata.pop('build_url', None)
 
   pending_blame_task = (
       testcase.has_blame() and 'blame_pending' in metadata and
       metadata['blame_pending'])
   pending_impact_task = (
-      testcase.has_impacts() and not testcase.is_impact_set_flag)
+      testcase.has_impacts() and not testcase.is_impact_set_flag and
+      data_handler.is_impact_required(testcase))
   pending_minimize_task = not testcase.minimized_keys
   pending_progression_task = ('progression_pending' in metadata and
                               metadata['progression_pending'])

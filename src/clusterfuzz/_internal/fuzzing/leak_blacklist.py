@@ -37,6 +37,81 @@ LSAN_TOOL_NAME = 'lsan'
 LSAN_SUPPRESSION_LINE = 'leak:{function}\n'
 LSAN_HEADER_COMMENT = '# This is a LSAN suppressions file.\n'
 
+# Validation bounds for LSan suppression function names.
+MIN_FUNCTION_NAME_LENGTH = 4
+MAX_FUNCTION_NAME_LENGTH = 512
+MIN_ALPHA_CHARS = 3
+# Allow common C/C++/Rust/template symbol characters (including leading '<' for
+# Rust trait impls and single internal ASCII spaces produced by StackParser for
+# multi-argument templates and return types) while excluding LSan pattern
+# metacharacters (*, ^, $), path separators (/, \), and control/whitespace
+# characters (\n, \r, \t).
+VALID_FUNCTION_NAME_REGEX = re.compile(
+    r'^[A-Za-z_~<][A-Za-z0-9_:.<>~,+=-]*(?: [A-Za-z0-9_:.<>~,+=-]+)*\Z')
+# High-blast-radius generic/allocator/sentinel/runtime tokens that would
+# broadly suppress unrelated leaks via LSan's unanchored substring matching.
+INVALID_FUNCTION_NAMES = frozenset({
+    '<null>',
+    '__interceptor_malloc',
+    '__libc_start_main',
+    '_start',
+    '_znam',
+    '_znwm',
+    'asan',
+    'calloc',
+    'free',
+    'fuzz',
+    'fuzzer::',
+    'libc',
+    'libc.so',
+    'libc.so.6',
+    'linux-gnu',
+    'llvm',
+    'llvmfuzzertestoneinput',
+    'lsan',
+    'main',
+    'malloc',
+    'null',
+    'operator',
+    'operator new',
+    'realloc',
+    'std:',
+    'std::',
+    'strdup',
+})
+
+
+def is_valid_blacklisted_function(function_name):
+  """Returns True if |function_name| is safe to use as an LSan suppression."""
+  if not isinstance(function_name, str):
+    return False
+  if not (MIN_FUNCTION_NAME_LENGTH <= len(function_name) <=
+          MAX_FUNCTION_NAME_LENGTH):
+    return False
+  if function_name.lower() in INVALID_FUNCTION_NAMES:
+    return False
+  if not VALID_FUNCTION_NAME_REGEX.match(function_name):
+    return False
+  alpha_count = sum(1 for ch in function_name if ch.isascii() and ch.isalpha())
+  return alpha_count >= MIN_ALPHA_CHARS
+
+
+def _get_testcase_project_name(testcase):
+  """Returns the project name associated with |testcase|, or None."""
+  if testcase.project_name:
+    return testcase.project_name
+  if testcase.job_type:
+    return data_handler.get_project_name(testcase.job_type)
+  return None
+
+
+def _get_testcase_fuzzer_binary_name(testcase):
+  """Returns the fuzz target binary name associated with |testcase|, or None."""
+  fuzz_target = testcase.get_fuzz_target()
+  if fuzz_target and fuzz_target.binary:
+    return fuzz_target.binary
+  return testcase.get_metadata('fuzzer_binary_name')
+
 
 def create_empty_local_blacklist():
   """Creates an empty local blacklist."""
@@ -46,37 +121,90 @@ def create_empty_local_blacklist():
     local_blacklist.write(LSAN_HEADER_COMMENT)
 
 
+def clear_local_blacklist_if_exists():
+  """Clears an existing non-empty local LSan blacklist without failing."""
+  try:
+    local_blacklist_path = os.path.join(
+        environment.get_suppressions_directory(), 'lsan_suppressions.txt')
+  except TypeError:
+    return
+
+  try:
+    if (not os.path.isfile(local_blacklist_path) or
+        os.path.getsize(local_blacklist_path) == 0):
+      return
+    with open(local_blacklist_path, 'w') as local_blacklist:
+      local_blacklist.write(LSAN_HEADER_COMMENT)
+  except OSError as e:
+    logs.warning(
+        f'Failed to clear local LSan blacklist {local_blacklist_path}: {e}')
+
+
 def cleanup_global_blacklist():
-  """Cleans out closed and deleted testcases from the global blacklist."""
+  """Cleans stale/invalid entries and backfills project_name on legacy rows."""
   blacklists_to_delete = []
+  blacklists_to_update = []
   global_blacklists = data_types.Blacklist.query(
       data_types.Blacklist.tool_name == LSAN_TOOL_NAME)
   for blacklist in global_blacklists:
     testcase_id = blacklist.testcase_id
+    if (not testcase_id or
+        not is_valid_blacklisted_function(blacklist.function_name)):
+      blacklists_to_delete.append(blacklist.key)
+      continue
 
     try:
       testcase = data_handler.get_testcase_by_id(testcase_id)
     except errors.InvalidTestcaseError:
       testcase = None
 
-    # Delete entry if testcase is closed, deleted, or unreproducible.
-    if not testcase or not testcase.open or testcase.one_time_crasher_flag:
+    # Delete entry if testcase is closed, deleted, unreproducible, untrusted,
+    # or no longer a direct leak.
+    if not testcase or not should_be_blacklisted(testcase):
+      blacklists_to_delete.append(blacklist.key)
+      continue
+
+    fuzzer_binary_name = _get_testcase_fuzzer_binary_name(testcase)
+    if fuzzer_binary_name and blacklist.function_name == fuzzer_binary_name:
+      blacklists_to_delete.append(blacklist.key)
+      continue
+
+    project_name = _get_testcase_project_name(testcase)
+    if not project_name:
+      blacklists_to_delete.append(blacklist.key)
+      continue
+
+    if not blacklist.project_name:
+      blacklist.project_name = project_name
+      blacklists_to_update.append(blacklist)
+    elif blacklist.project_name != project_name:
       blacklists_to_delete.append(blacklist.key)
 
-  ndb_utils.delete_multi(blacklists_to_delete)
+  if blacklists_to_update:
+    ndb_utils.put_multi(blacklists_to_update)
+  if blacklists_to_delete:
+    ndb_utils.delete_multi(blacklists_to_delete)
 
 
 @memoize.wrap(memoize.Memcache(60 * 10))
-def get_global_blacklisted_functions():
-  """Gets global blacklisted functions."""
-  # Copy global blacklist into local blacklist.
+def get_global_blacklisted_functions(project_name):
+  """Gets global blacklisted functions scoped to |project_name|."""
+  if not project_name:
+    return []
+
+  # Copy project-scoped blacklist into local blacklist.
   global_blacklists = data_types.Blacklist.query(
-      data_types.Blacklist.tool_name == LSAN_TOOL_NAME)
+      data_types.Blacklist.tool_name == LSAN_TOOL_NAME,
+      data_types.Blacklist.project_name == project_name)
   blacklisted_functions = []
+  seen = set()
   for blacklist in global_blacklists:
-    if blacklist.function_name in blacklisted_functions:
+    function_name = blacklist.function_name
+    if (not is_valid_blacklisted_function(function_name) or
+        function_name in seen):
       continue
-    blacklisted_functions.append(blacklist.function_name)
+    seen.add(function_name)
+    blacklisted_functions.append(function_name)
   return blacklisted_functions
 
 
@@ -93,7 +221,8 @@ def copy_global_to_local_blacklist(blacklisted_functions,
     # Insert comment on top to avoid parsing errors on empty file.
     local_blacklist.write(LSAN_HEADER_COMMENT)
     for function_name in blacklisted_functions:
-      if function_name == excluded_function_name:
+      if (not is_valid_blacklisted_function(function_name) or
+          function_name == excluded_function_name):
         continue
 
       local_blacklist.write(
@@ -102,6 +231,9 @@ def copy_global_to_local_blacklist(blacklisted_functions,
 
 def get_leak_function_for_blacklist(testcase):
   """Return leak function to be used for blacklisting."""
+  if not testcase.crash_state:
+    return None
+
   crash_functions = testcase.crash_state.splitlines()
   if not crash_functions:
     return None
@@ -123,8 +255,9 @@ def get_local_blacklist_file_path():
 
 
 def should_be_blacklisted(testcase):
-  """Returns True if testcase is reproducible and not deleted."""
-  return (testcase.open and testcase.crash_type == DIRECT_LEAK_LABEL and
+  """Returns True if testcase is a trusted, reproducible, open direct leak."""
+  return (bool(testcase.trusted) and testcase.open and
+          testcase.crash_type == DIRECT_LEAK_LABEL and
           not testcase.one_time_crasher_flag)
 
 
@@ -132,13 +265,25 @@ def add_crash_to_global_blacklist_if_needed(testcase):
   """Adds relevant function from testcase crash state to global blacklist."""
   testcase_id = testcase.key.id()
   if not should_be_blacklisted(testcase):
-    logs.info('Testcase %s is not a reproducible leak, skipping leak blacklist.'
-              % testcase_id)
+    logs.info('Testcase %s is not a trusted reproducible leak, '
+              'skipping leak blacklist.' % testcase_id)
     return False
 
   function_name = get_leak_function_for_blacklist(testcase)
-  if not function_name:
-    logs.error('Testcase %s has invalid crash state, skipping leak blacklist.' %
+  if not is_valid_blacklisted_function(function_name):
+    logs.error('Testcase %s has invalid leak function %r, '
+               'skipping leak blacklist.' % (testcase_id, function_name))
+    return False
+
+  fuzzer_binary_name = _get_testcase_fuzzer_binary_name(testcase)
+  if fuzzer_binary_name and function_name == fuzzer_binary_name:
+    logs.error('Testcase %s leak function matches fuzzer binary %r, '
+               'skipping leak blacklist.' % (testcase_id, function_name))
+    return False
+
+  project_name = _get_testcase_project_name(testcase)
+  if not project_name:
+    logs.error('Testcase %s has no project name, skipping leak blacklist.' %
                testcase_id)
     return False
 
@@ -149,16 +294,23 @@ def add_crash_to_global_blacklist_if_needed(testcase):
   existing_query = existing_query.filter(
       data_types.Blacklist.tool_name == LSAN_TOOL_NAME)
 
-  if existing_query.get():
+  existing_item = existing_query.get()
+  if existing_item:
+    if existing_item.project_name != project_name:
+      existing_item.project_name = project_name
+      existing_item.put()
+      return existing_item
     logs.error('Item already in leak blacklist.')
     return False
 
   blacklist_item = data_types.Blacklist(
       function_name=function_name,
       testcase_id=testcase_id,
-      tool_name=LSAN_TOOL_NAME)
+      tool_name=LSAN_TOOL_NAME,
+      project_name=project_name)
   blacklist_item.put()
-  logs.info('Added %s to leak blacklist.' % function_name)
+  logs.info('Added %s to leak blacklist for project %s.' % (function_name,
+                                                            project_name))
 
   return blacklist_item
 

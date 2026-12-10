@@ -15,8 +15,10 @@
 
 import copy
 import datetime
+import math
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
@@ -63,6 +65,11 @@ LSAN_ANALYSIS_TIME = 1
 # Time to wait for thread cleanup (e.g. dumping coverage, etc).
 THREAD_FINISH_WAIT_TIME = 5
 
+# Matches a password flag whose value must be redacted before logging. The value
+# is either passed as the next argument (e.g. `-password value`) or inline after
+# `=` or `:` (e.g. `--password=value`, `/password:value`).
+PASSWORD_FLAG_REGEX = re.compile(r'((?:--?|/)password)([=:].*)?', re.IGNORECASE)
+
 
 class ProcessStatus:
   """Process exited notification."""
@@ -107,6 +114,7 @@ def cleanup_defunct_processes():
         break
 
 
+# TODO(crbug.com/589842315): Refactor to separate concerns/responsibilities.
 # Note: changes to this function may require changes to untrusted_runner.proto.
 # This should only be used for running target black box applications which
 # return text output.
@@ -117,13 +125,25 @@ def run_process(cmdline,
                 gestures=None,
                 env_copy=None,
                 testcase_run=True,
-                ignore_children=True):
-  """Executes a process with a given command line and other parameters."""
+                ignore_children=True,
+                dont_terminate_android_app=False):
+  """Executes a process with a given command line and other parameters.
+
+  On Android devices, stops the app after the run unless
+  |dont_terminate_android_app| is True (in which case the caller must stop it).
+  """
   if environment.is_trusted_host() and testcase_run:
     from clusterfuzz._internal.bot.untrusted_runner import remote_process_host
     return remote_process_host.run_process(
-        cmdline, current_working_directory, timeout, need_shell, gestures,
-        env_copy, testcase_run, ignore_children)
+        cmdline,
+        current_working_directory,
+        timeout,
+        need_shell,
+        gestures,
+        env_copy,
+        testcase_run,
+        ignore_children,
+        dont_terminate_android_app=dont_terminate_android_app)
 
   if gestures is None:
     gestures = []
@@ -145,12 +165,7 @@ def run_process(cmdline,
   is_android = environment.is_android(plt)
 
   # Lower down testcase timeout slightly to account for time for crash analysis.
-  timeout -= CRASH_ANALYSIS_TIME
-
-  # LeakSanitizer hack - give time for stdout/stderr processing.
-  lsan = environment.get_value('LSAN', False)
-  if lsan:
-    timeout -= LSAN_ANALYSIS_TIME
+  timeout -= get_crash_analysis_time()
 
   # Initialize variables.
   adb_output = None
@@ -256,7 +271,13 @@ def run_process(cmdline,
     output = android.logger.log_output()
     app_package = android.app.get_package_name()
     exit_info = None
-    if app_package:
+    current_uptime = android.adb.time_since_last_reboot()
+    # Exit info persists across reboots, so skip it if the device rebooted
+    # mid-run, as a stale record would otherwise hide the reboot below.
+    device_rebooted = (
+        math.isfinite(initial_uptime) and math.isfinite(current_uptime) and
+        current_uptime < initial_uptime)
+    if app_package and not device_rebooted:
       process_pid = android.util.get_latest_pid_for_package(app_package)
       exit_info = android.util.get_exit_info_for_pid(app_package, process_pid)
 
@@ -271,11 +292,11 @@ def run_process(cmdline,
       android.adb.hard_reset()
       android.adb.wait_for_device()
 
-    elif android.adb.time_since_last_reboot() < initial_uptime:
+    elif device_rebooted:
       logs.info(
           'Device rebooted mid-run',
           output=f'initial uptime: {initial_uptime}, '
-          f'current uptime: {android.adb.time_since_last_reboot()}')
+          f'current uptime: {current_uptime}')
       # Check if a reboot has happened, if yes, append log output before reboot
       # and kernel logs content to output.
       log_before_last_reboot = android.logger.log_output_before_last_reboot()
@@ -304,7 +325,7 @@ def run_process(cmdline,
       # matching a particular pattern for light cleanup in this case.
       android.adb.kill_processes_and_children_matching_name(
           child_process_termination_pattern)
-    else:
+    elif not dont_terminate_android_app:
       # There is no special termination behavior. Simply stop the application.
       android.app.stop()
 
@@ -332,7 +353,7 @@ def run_process(cmdline,
         except:
           pass
 
-    if lsan:
+    if environment.get_value('LSAN', False):
       time.sleep(LSAN_ANALYSIS_TIME)
 
     output = b'\n'.join(process_output.output)
@@ -402,6 +423,22 @@ def get_process():
   return multiprocessing.Process
 
 
+def redact_command_line(command_line: list[str]) -> list[str]:
+  """Return a copy of |command_line| (a list of arguments) with the values of
+  password flags redacted."""
+  redacted_command_line = list(command_line)
+  for i, arg in enumerate(command_line):
+    match = PASSWORD_FLAG_REGEX.fullmatch(arg)
+    if not match:
+      continue
+    flag, inline_value = match.groups()
+    if inline_value is not None:
+      redacted_command_line[i] = f'{flag}{inline_value[0]}<redacted>'
+    elif i + 1 < len(command_line):
+      redacted_command_line[i + 1] = '<redacted>'
+  return redacted_command_line
+
+
 def get_runtime_snapshot():
   """Return a list of current processes and their command lines as string."""
   process_strings = []
@@ -414,7 +451,8 @@ def get_runtime_snapshot():
           ppid=process_info['ppid'])
       process_cmd_line = process_info['cmdline']
       if process_cmd_line:
-        process_string += f': {" ".join(process_cmd_line)}'
+        # The snapshot is logged, so make sure no credentials end up in logs.
+        process_string += f': {" ".join(redact_command_line(process_cmd_line))}'
       process_strings.append(process_string)
     except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
       # Ignore the error, use whatever info is available for access.
@@ -667,10 +705,27 @@ def scripts_are_running(expected_scripts):
   """Check if all target scripts are running as expected."""
   scripts_left = expected_scripts.copy()
   for process in psutil.process_iter():
+    try:
+      process_cmd_line = process.cmdline()
+    except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+      # Some processes (e.g. protected system processes on Windows Server
+      # 2025) cannot be inspected; skip them instead of failing the check.
+      continue
+
     for expected_script in scripts_left:
       if any(expected_script == os.path.basename(cmdline)
-             for cmdline in process.cmdline()):
+             for cmdline in process_cmd_line):
         scripts_left.remove(expected_script)
         if not scripts_left:
           return True
   return False
+
+
+def get_crash_analysis_time() -> float:
+  """Returns the time given to wait for a crash analysis."""
+  analysis_time = CRASH_ANALYSIS_TIME
+
+  # LeakSanitizer hack - give time for stdout/stderr processing.
+  if environment.get_value('LSAN', False):
+    analysis_time += LSAN_ANALYSIS_TIME
+  return analysis_time

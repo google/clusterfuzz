@@ -791,11 +791,14 @@ class TestcaseRunner:
       logs.info('Crash stacktrace does not match original stacktrace.')
 
     logs.info('Didn\'t crash at all.')
+    last_return_code = crash_result.return_code if crash_result else 0
+    last_output = crash_result.output if crash_result else ''
     return CrashResult(
         return_code=0,
         crash_time=0,
-        output=crash_result.output,
-        unexpected_crash=unexpected_crash)
+        output=last_output,
+        unexpected_crash=unexpected_crash,
+        raw_return_code=last_return_code)
 
   def test_reproduce_reliability(self, retries, expected_state,
                                  expected_security_flag) -> bool:
@@ -1210,6 +1213,31 @@ def setup_user_profile_directory_if_needed(user_profile_directory):
                              extension_config_file_path)
 
 
+def _check_and_stop_android_app() -> bool:
+  """Checks whether an Android APK died during startup, then stops it.
+
+  Skips non-Android platforms and non-APK Android jobs (such as native
+  binaries), which have no package name to inspect.
+
+  Returns:
+    True if an Android APK package had no running process before stop() was
+    called, False otherwise.
+  """
+  if not environment.is_android():
+    return False
+
+  package_name = android.app.get_package_name()
+  if not package_name:
+    return False
+
+  try:
+    app_died = not android.util.is_package_running(package_name)
+  finally:
+    android.app.stop()
+
+  return app_died
+
+
 def check_for_bad_build(job_type: str,
                         crash_revision: int) -> uworker_msg_pb2.BuildData:  # pylint: disable=no-member
   """
@@ -1293,25 +1321,25 @@ def check_for_bad_build(job_type: str,
   return_code, crash_time, output = process_handler.run_process(
       command,
       timeout=fast_warmup_timeout,
-      current_working_directory=app_directory)
+      current_working_directory=app_directory,
+      # Keep the Android application running at the end of the run so that we
+      # can check below whether it is still alive. It is stopped right after the
+      # check.
+      dont_terminate_android_app=True)
+  android_app_died_during_test_execution = _check_and_stop_android_app()
   crash_result = CrashResult(return_code, crash_time, output)
   logs.info(
       f'Bad build check run_process completed: return_code={return_code}, '
       f'is_crash={crash_result.is_crash(ignore_state=True)}, '
       f'crash_type={crash_result.get_type()}')
 
-  # On Android, if we have an APK package and the application process is not
-  # running after startup, the build is bad.
-  if (environment.is_android() and
-      (package_name := android.app.get_package_name()) and
-      not android.adb.get_process_and_child_pids(package_name)):
+  if android_app_died_during_test_execution:
     is_bad_build = True
     build_run_console_output = utils.get_crash_stacktrace_output(
         command, output, output)
     logs.info(
         f'Bad build for {job_type} detected at r{crash_revision}: '
-        f'application process for {package_name} is not running after '
-        'startup.',
+        'Android application process is not running after startup.',
         raw_output=output,
         output=build_run_console_output)
   # 1. Need to account for startup crashes with no crash state. E.g. failed to

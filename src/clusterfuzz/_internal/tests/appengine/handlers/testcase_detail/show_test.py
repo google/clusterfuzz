@@ -61,6 +61,101 @@ class ParseSuspectedClsTest(unittest.TestCase):
     self.assertDictEqual(
         show._parse_suspected_cls(raw_predator_result), expected_parsed_result)
 
+  def test_non_http_urls_dropped(self):
+    """Ensure URLs that are not http(s) are never returned, as they are rendered
+    as links and the predator result can be forged by an untrusted worker."""
+    for url in [
+        'javascript:alert(1)',
+        'JavaScript:alert(1)',
+        ' javascript:alert(1)',
+        'java\tscript:alert(1)',
+        'data:text/html,<script>alert(1)</script>',
+        'vbscript:msgbox(1)',
+        '//evil.com',
+        'javascript://https://a/%0aalert(1)',
+        'http\u017f://a/',
+        'gs://bucket/build.zip',
+        'http://',
+        'http://[::1',
+        'https://a.com/\nfoo',
+        'https://a.com/\x01foo',
+        '',
+        None,
+        {
+            'a': 'https://a/'
+        },
+        ['https://a/'],
+        1,
+    ]:
+      with self.subTest(url=url):
+        parsed = show._parse_suspected_cls({
+            'result': {
+                'suspected_cls': [{
+                    'url': url,
+                    'description': 'description',
+                }, 'not a dict'],
+                'feedback_url':
+                    url,
+            }
+        })
+        self.assertEqual([{
+            'url': '',
+            'description': 'description'
+        }, 'not a dict'], parsed['changelists'], f'{url!r} was not dropped')
+        self.assertEqual('', parsed['feedback_url'], f'{url!r} was not dropped')
+
+  def test_http_urls_kept(self):
+    """Ensure valid http(s) URLs are kept, with the scheme in lower case."""
+    for url, expected_url in [
+        ('https://cl/1', 'https://cl/1'),
+        ('http://cl/1', 'http://cl/1'),
+        ('HTTPS://cl/1', 'https://cl/1'),
+    ]:
+      with self.subTest(url=url):
+        parsed = show._parse_suspected_cls({
+            'result': {
+                'suspected_cls': [{
+                    'url': url,
+                    'author': 'author',
+                }],
+                'feedback_url': url,
+            }
+        })
+        self.assertEqual([{
+            'url': expected_url,
+            'author': 'author'
+        }], parsed['changelists'])
+        self.assertEqual(expected_url, parsed['feedback_url'])
+
+  def test_non_list_changelists_dropped(self):
+    """Ensure suspected_cls that is not a list is dropped."""
+    for changelists in ['', 'javascript:alert(1)', {'url': 'javascript:a'}]:
+      with self.subTest(changelists=changelists):
+        parsed = show._parse_suspected_cls({
+            'result': {
+                'suspected_cls': changelists
+            }
+        })
+        self.assertIsNone(parsed['changelists'])
+
+  def test_non_list_components_dropped(self):
+    """Ensure suspected_components that is not a list is dropped, as the page
+    joins the components."""
+    for components in ['', 'Blink', 1, {'a': 'Blink'}]:
+      with self.subTest(components=components):
+        parsed = show._parse_suspected_cls({
+            'result': {
+                'suspected_components': components
+            }
+        })
+        self.assertIsNone(parsed['suspected_components'])
+
+  def test_malformed_result(self):
+    """Ensure a predator result without the expected structure is ignored."""
+    for predator_result in ['forged', ['forged'], 1, {}, {'result': 'forged'}]:
+      with self.subTest(predator_result=predator_result):
+        self.assertIsNone(show._parse_suspected_cls(predator_result))
+
   def test_all_missing(self):
     """Ensure that we work properly if no expected fields are present."""
     raw_predator_result = {'result': {}}
@@ -69,7 +164,7 @@ class ParseSuspectedClsTest(unittest.TestCase):
         'suspected_project': None,
         'suspected_components': None,
         'changelists': None,
-        'feedback_url': None,
+        'feedback_url': '',
         'error_message': None,
     }
 
@@ -632,6 +727,45 @@ class GetTestcaseTest(unittest.TestCase):
     self.assertDictContainsSubset({
         'lines': [show.Line(1, 'crash_stacktrace', False)]
     }, result['last_tested_crash_stacktrace'])
+
+  def test_build_url_rendering_and_sanitization(self):
+    """Ensure valid build URLs render safely and unsafe schemes are dropped."""
+    self.mock.can_user_access_testcase.return_value = True
+    self.mock.get_issue_url.return_value = 'issue_url'
+    self.mock.get_stacktrace.return_value = 'crash_stacktrace'
+    self.mock.filter_stacktrace.return_value = 'crash_stacktrace'
+    self.mock.generate_csrf_token.return_value = 'csrf'
+
+    job = data_types.Job()
+    job.name = 'linux_asan_chrome'
+    job.put()
+
+    cases = [
+        ('gs://bucket/build.zip',
+         'https://storage.cloud.google.com/bucket/build.zip'),
+        ('https://storage.googleapis.com/bucket/build.zip',
+         'https://storage.googleapis.com/bucket/build.zip'),
+        ('javascript:alert(1)', None),
+        ('javascript:alert("gs://")', None),
+        ('data:text/html,<script>alert(1)</script>', None),
+        (12345, None),
+    ]
+    for raw_build_url, expected_url in cases:
+      testcase = data_types.Testcase()
+      testcase.job_type = 'linux_asan_chrome'
+      testcase.crash_type = 'Heap-use-after-free'
+      testcase.crash_address = '0x0'
+      testcase.crash_state = 'crash_state'
+      testcase.crash_revision = 123
+      testcase.timestamp = datetime.datetime(1970, 1, 1)
+      testcase.project_name = 'chromium'
+      testcase.one_time_crasher_flag = False
+      testcase.fuzzer_name = 'fuzzer1'
+      testcase.set_metadata('build_url', raw_build_url, update_testcase=False)
+      testcase.put()
+
+      result = show.get_testcase_detail_by_id(testcase.key.id())
+      self.assertEqual(expected_url, result['metadata'].get('build_url'))
 
 
 @test_utils.with_cloud_emulators('datastore')

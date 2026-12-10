@@ -34,6 +34,33 @@ GIT_HASH_ARG=""
 PUSH="true"
 NEEDS_ROOT_PIPFILE=false
 
+INSTALL_BUILD_DEPS_GOB_URL='https://chromium.googlesource.com/a/chromium/src/+/main/build/install-build-deps.py?format=TEXT'
+INSTALL_BUILD_DEPS_GITHUB_URL='https://raw.githubusercontent.com/chromium/chromium/main/build/install-build-deps.py'
+MIN_EXPECTED_NOFILE_SOFT_LIMIT=65535
+NOFILE_HARD_LIMIT=524288
+INITIAL_LOW_NOFILE_SOFT_LIMIT=1024
+
+# Verifies start_clusterfuzz.sh raises soft nofile to >= 65535 on Ubuntu 24.04
+# even when starting from the default 1024 soft limit.
+function verify_ubuntu24_open_file_limit {
+  local image_ref="$1"
+  docker run --rm \
+    --ulimit "nofile=${MIN_EXPECTED_NOFILE_SOFT_LIMIT}:${NOFILE_HARD_LIMIT}" \
+    --entrypoint bash "$image_ref" -c '
+      set -euo pipefail
+      min_limit="$1"
+      low_limit="$2"
+      test -f /data/start_clusterfuzz.sh
+      id -u clusterfuzz >/dev/null 2>&1 || useradd -mU -G nopwsudo clusterfuzz
+      ulimit -Sn "$low_limit"
+      startup_limit=$(USER=clusterfuzz RUN_CMD="ulimit -Sn" bash -e /data/start_clusterfuzz.sh)
+      if [[ ! "$startup_limit" =~ ^[0-9]+$ ]] || (( startup_limit < min_limit )); then
+        echo "Expected Ubuntu 24.04 soft nofile >= ${min_limit}, got ${startup_limit}" >&2
+        exit 1
+      fi
+    ' _ "$MIN_EXPECTED_NOFILE_SOFT_LIMIT" "$INITIAL_LOW_NOFILE_SOFT_LIMIT"
+}
+
 # Set up a trap to clean up Pipfiles on exit.
 function cleanup() {
   if [[ "$NEEDS_ROOT_PIPFILE" == "true" ]]; then
@@ -41,6 +68,32 @@ function cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# Prints an access token from the metadata server (available on Cloud Build).
+# The token only goes through pipes, so `bash -x` never prints it.
+function print_metadata_access_token {
+  curl -fsS -H 'Metadata-Flavor: Google' \
+    'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token' |
+    sed -nE 's/.*"access_token" *: *"([^"]+)".*/\1/p'
+}
+
+# Fetches install-build-deps.py to $1. This is done here rather than in the
+# Dockerfiles because docker build steps can't reach the metadata server, and
+# requests to googlesource.com should be authenticated: anonymous ones are not
+# covered by its SLO. Falls back to the GitHub mirror (e.g. for local builds).
+function fetch_install_build_deps {
+  local output="$1"
+  if (set -o pipefail
+      print_metadata_access_token | sed 's/^/Authorization: Bearer /' |
+        curl -fsSL -H @- "$INSTALL_BUILD_DEPS_GOB_URL" | base64 -d > "$output") &&
+      [[ -s "$output" ]]; then
+    echo "Fetched install-build-deps.py from googlesource.com with authentication."
+    return
+  fi
+
+  echo "Failed to fetch install-build-deps.py from googlesource.com, using GitHub."
+  curl -fsSL "$INSTALL_BUILD_DEPS_GITHUB_URL" -o "$output"
+}
 
 # Parse command-line arguments
 # The first two arguments are positional for backwards compatibility.
@@ -85,6 +138,13 @@ else
   stamp="$VERSION_TAG-$GIT_HASH-$DATE_STAMP"
 fi
 
+# Needed by the chromium/base and chromium/builder images. Not deleted on exit
+# (it's gitignored) because cloudbuild.yaml runs this script in parallel from
+# the same directory. For the same reason it's copied with cat: cp fails with
+# "File exists" when the parallel runs create the file at the same time.
+fetch_install_build_deps chromium/base/install-build-deps.py
+cat chromium/base/install-build-deps.py > chromium/builder/install-build-deps.py
+
 for image_name in "${IMAGES[@]}"; do
   image_dir=${image_name#gcr.io/clusterfuzz-images/}
   
@@ -110,6 +170,10 @@ for image_name in "${IMAGES[@]}"; do
   fi
 
   docker build -t "$image_with_version_tag" -f "$dockerfile" "$image_dir"
+
+  if [[ "$VERSION_TAG" == "ubuntu-24-04" && "$image_dir" == "base" ]]; then
+    verify_ubuntu24_open_file_limit "$image_with_version_tag"
+  fi
 
   # Clean up the copied files.
   if [[ "$NEEDS_ROOT_PIPFILE" == "true" ]]; then

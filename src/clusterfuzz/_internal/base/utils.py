@@ -727,12 +727,21 @@ def remove_sub_strings(string, substrings):
 
 
 def restart_machine():
-  """Restart machine."""
+  """Restart machine. Blocks until shutdown; only returns if restart fails."""
   if environment.platform() == 'WINDOWS':
-    os.system('shutdown /f /r /t 0')
+    cmd = 'shutdown /f /r /t 0'
   else:
     # POSIX platforms.
-    os.system('sudo shutdown -r now')
+    cmd = 'sudo shutdown -r now'
+
+  return_code = os.system(cmd)
+  if return_code:
+    logs.error(f'Failed to restart machine (exit={return_code}).')
+    return
+
+  # OS shutdown is asynchronous; wait for it to terminate this process.
+  time.sleep(60)
+  logs.error('Machine did not restart within 60 seconds.')
 
 
 def search_bytes_in_file(search_bytes, file_handle) -> bool:
@@ -1012,6 +1021,9 @@ def parse_manifest_data(file_data: str | None) -> dict[str, str] | None:
 
 def get_instance_name() -> str:
   """Return the instance name based on the running environment."""
+  if environment.is_running_on_swarming():
+    return (environment.get_value('BOT_NAME') or
+            environment.get_value('HOSTNAME', ''))
   if environment.is_running_on_k8s():
     return environment.get_value('HOSTNAME', '')
   if environment.is_running_on_app_engine():
@@ -1058,10 +1070,15 @@ def emails_equal(first, second):
 
 def is_service_account(email: str) -> bool:
   """Check if an email is a SA based on email address pattern."""
-  sa_email = normalize_email(email)
-  if '@' not in sa_email:
+  sa_email = normalize_email(email).strip()
+  parts = sa_email.split('@')
+  if len(parts) != 2 or not parts[0]:
     return False
-  return sa_email.endswith('gserviceaccount.com')
+  domain = parts[1]
+  if not domain or not all(domain.split('.')):
+    return False
+  return domain == 'gserviceaccount.com' or domain.endswith(
+      '.gserviceaccount.com')
 
 
 def parse_delimited(value_or_handle, delimiter, strip=False,

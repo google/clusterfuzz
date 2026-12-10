@@ -55,3 +55,10 @@ class SwarmingConfigErrorTest(unittest.TestCase):
       spec = swarming.create_new_task_request('fuzz', job.name,
                                               'https://download_url')
       self.assertIsNone(spec)
+
+  def test_get_supported_platforms_bad_config(self):
+    """Tests that get_supported_platforms returns [] on BadConfigError."""
+    with mock.patch('clusterfuzz._internal.config.local_config.SwarmingConfig'
+                   ) as mock_config:
+      mock_config.side_effect = BadConfigError('test')
+      self.assertEqual(swarming.get_supported_platforms(), [])

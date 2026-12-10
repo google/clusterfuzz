@@ -33,6 +33,7 @@ from clusterfuzz._internal.crash_analysis import severity_analyzer
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.fuzzing import leak_blacklist
+from clusterfuzz._internal.google_cloud_utils import blobs
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.metrics import monitoring_metrics
@@ -43,21 +44,19 @@ from clusterfuzz._internal.system import environment
 def _add_default_issue_metadata(testcase: data_types.Testcase,
                                 fuzz_target_metadata: Dict):
   """Adds the default issue metadata (e.g. components, labels) to testcase."""
-  if fuzz_target_metadata is None:
+  if not isinstance(fuzz_target_metadata, dict):
     return
 
+  sanitized_metadata = data_handler.sanitize_issue_metadata(
+      fuzz_target_metadata)
   testcase_metadata = testcase.get_metadata()
-  for key, default_value in fuzz_target_metadata.items():
-    # Only string metadata are supported.
+  for key, default_value in sanitized_metadata.items():
     if not isinstance(default_value, str):
       continue
 
-    # Add the default issue metadata first. This gives preference to uploader
-    # specified issue metadata.
     new_value_list = utils.parse_delimited(
         default_value, delimiter=',', strip=True, remove_empty=True)
 
-    # Append uploader specified testcase metadata value to end (for preference).
     uploader_value = testcase_metadata.get(key, '')
     uploader_value_list = utils.parse_delimited(
         uploader_value, delimiter=',', strip=True, remove_empty=True)
@@ -353,8 +352,12 @@ def utask_preprocess(testcase_id, job_type, uworker_env):
 
 
 def get_analyze_task_input():
+  stacktrace_blob_name = blobs.generate_new_blob_name()
+  stacktrace_upload_url = blobs.get_signed_upload_url(stacktrace_blob_name)
   return uworker_msg_pb2.AnalyzeTaskInput(  # pylint: disable=no-member
-      bad_revisions=build_manager.get_job_bad_revisions())
+      bad_revisions=build_manager.get_job_bad_revisions(),
+      stacktrace_blob_name=stacktrace_blob_name,
+      stacktrace_upload_url=stacktrace_upload_url)
 
 
 def _build_task_output(
@@ -429,7 +432,9 @@ def _utask_main(uworker_input):
       application_command_line, state.crash_stacktrace,
       unsymbolized_crash_stacktrace)
   testcase.crash_stacktrace = data_handler.filter_stacktrace(
-      crash_stacktrace_output)
+      crash_stacktrace_output,
+      uworker_input.analyze_task_input.stacktrace_blob_name,
+      uworker_input.analyze_task_input.stacktrace_upload_url)
 
   analyze_task_output.crash_stacktrace = testcase.crash_stacktrace
 
@@ -568,8 +573,8 @@ def _update_testcase(output):
     testcase.set_metadata(
         'build_key', analyze_task_output.build_key, update_testcase=False)
   if analyze_task_output.build_url:
-    testcase.set_metadata(
-        'build_url', analyze_task_output.build_url, update_testcase=False)
+    data_handler.set_testcase_build_url(
+        testcase, analyze_task_output.build_url, update_testcase=False)
   if analyze_task_output.gn_args:
     testcase.set_metadata(
         'gn_args', analyze_task_output.gn_args, update_testcase=False)
@@ -632,8 +637,8 @@ def _utask_postprocess(output):
     testcase.timestamp = utils.utcnow()
 
     # Add new leaks to global blacklist to avoid detecting duplicates.
-    # Only add if testcase has a direct leak crash and if it's reproducible.
-    is_lsan_enabled = output.uworker_input.uworker_env.get('LSAN')
+    # Only add if testcase is a trusted, reproducible direct leak.
+    is_lsan_enabled = environment.get_value('LSAN')
     if is_lsan_enabled:
       leak_blacklist.add_crash_to_global_blacklist_if_needed(testcase)
 

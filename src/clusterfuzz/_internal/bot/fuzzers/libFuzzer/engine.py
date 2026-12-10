@@ -15,7 +15,6 @@
 
 import os
 import re
-import tempfile
 
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.bot.fuzzers import dictionary_manager
@@ -129,6 +128,7 @@ class Engine(engine.Engine):
       A FuzzOptions object.
     """
     del build_dir
+    libfuzzer.get_reproduction_timeout()
     arguments = fuzzer.get_arguments(target_path)
     extra_env = fuzzer.get_extra_env(target_path)
 
@@ -202,8 +202,7 @@ class Engine(engine.Engine):
 
   def _create_empty_testcase_file(self, reproducers_dir):
     """Create an empty testcase file in temporary directory."""
-    _, path = tempfile.mkstemp(dir=reproducers_dir)
-    return path
+    return utils.create_temp_file(reproducers_dir, prefix='tmp', suffix='')
 
   def _create_temp_dir(self, name):
     """Create a temporary directory suitable for putting into the TMPDIR
@@ -291,6 +290,7 @@ class Engine(engine.Engine):
     Returns:
       A FuzzResult object.
     """
+    libfuzzer.get_reproduction_timeout()
     libfuzzer.set_sanitizer_options(target_path)
     runner = libfuzzer.get_runner(target_path)
 

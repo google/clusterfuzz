@@ -85,8 +85,8 @@ def _filter_stack_frame(stack_frame):
   for ns in anonymous_namespaces:
     stack_frame = stack_frame.replace(ns, '')
 
-  # Rsplit around '!'.
-  stack_frame = stack_frame.split('!')[-1]
+  # Rsplit around '!', without splitting C++ operator!=.
+  stack_frame = re.split(r'!(?!=)', stack_frame)[-1]
 
   # Lsplit around '(', '['.
   m = re.match(r'(.*?)[\(\[].*', stack_frame)
@@ -802,13 +802,12 @@ class StackParser:
       if (state.crash_type not in
           IGNORE_CRASH_TYPES_FOR_ABRT_BREAKPOINT_AND_ILLS):
         # Android SIGTRAP handling
-        mte_match = ANDROID_SIGTRAP_REGEX.search(line)
         self.update_state_on_match(
             ANDROID_SIGTRAP_REGEX,
             line,
             state,
             new_type='Trap',
-            new_address=(mte_match.group(1) if mte_match else ''))
+            address_from_group=1)
 
         # Android SIGABRT handling.
         self.update_state_on_match(
@@ -1306,8 +1305,9 @@ class StackParser:
           CHROME_WIN_STACK_FRAME_REGEX,
           line,
           state,
-          group=1,
-          frame_spec=CHROME_WIN_STACK_FRAME_SPEC):
+          group='function',
+          frame_spec=CHROME_WIN_STACK_FRAME_SPEC,
+          frame_override_func=llvm_test_one_input_override):
         continue
 
       if state.found_java_exception:

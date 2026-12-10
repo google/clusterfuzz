@@ -206,6 +206,19 @@ def validate_token(authorization):
       'is neither a valid id or access token.')
 
 
+def _is_email_verified(value):
+  """Return True only when an OAuth tokeninfo email_verified claim is true.
+
+  Google's oauth2/v3/tokeninfo endpoint serializes boolean claims as JSON
+  strings ('true' / 'false'), so Python truthiness treats 'false' as verified.
+  """
+  if isinstance(value, bool):
+    return value
+  if isinstance(value, str):
+    return value.lower() == 'true'
+  return False
+
+
 def get_email_and_access_token(authorization):
   """Get user email from the request.
 
@@ -220,29 +233,48 @@ def get_email_and_access_token(authorization):
 
   try:
     data = json.loads(response.text)
+    if not isinstance(data, dict):
+      raise ValueError('Tokeninfo response is not a JSON object.')
+
+    email = data.get('email')
+    has_valid_email = isinstance(email, str) and bool(email.strip())
+    email_verified = _is_email_verified(data.get('email_verified'))
 
     # Whitelist service accounts. They have different client IDs (or aud).
     # Therefore, we check against their email directly.
-    if data.get('email_verified') and data.get('email') in _auth_config().get(
-        'whitelisted_oauth_emails', default=[]):
-      return data['email'], authorization
+    whitelisted_emails = (
+        _auth_config().get('whitelisted_oauth_emails', default=[]) or [])
+    if has_valid_email and email_verified and email in whitelisted_emails:
+      return email, authorization
 
     # Validate that this is an explicitly whitelisted client ID.
-    whitelisted_client_ids = _auth_config().get(
-        'whitelisted_oauth_client_ids', default=[])
+    whitelisted_client_ids = (
+        _auth_config().get('whitelisted_oauth_client_ids', default=[]) or [])
     if data.get('aud') not in whitelisted_client_ids:
       raise helpers.UnauthorizedError(
           "The access token doesn't belong to one of the allowed OAuth clients"
           ': %s.' % response.text)
 
-    if not data.get('email_verified'):
-      raise helpers.UnauthorizedError('The email (%s) is not verified: %s.' %
-                                      (data.get('email'), response.text))
+    if not email_verified:
+      raise helpers.UnauthorizedError(
+          'The email (%s) is not verified: %s.' % (email, response.text))
 
-    return data['email'], authorization
+    if not has_valid_email:
+      raise helpers.UnauthorizedError(
+          'The access token does not contain an email: %s.' % response.text)
+
+    return email, authorization
   except (KeyError, ValueError) as e:
     raise helpers.EarlyExitError(
         'Parsing the JSON response body failed: %s' % response.text, 500) from e
+
+
+_BROWSER_REQUEST_HEADERS = ('Sec-Fetch-Site', 'Origin', 'Referer')
+
+
+def _has_browser_request_headers():
+  """Return True if the request carries browser-originated headers."""
+  return any(header in request.headers for header in _BROWSER_REQUEST_HEADERS)
 
 
 def oauth(func):
@@ -263,6 +295,47 @@ def oauth(func):
           returned_auth_header)
       response.headers[CLUSTERFUZZ_AUTHORIZATION_IDENTITY] = str(email)
       return response
+
+    return func(self, *args, **kwargs)
+
+  return wrapper
+
+
+def oauth_required(func):
+  """Wrap a handler to require non-cookie programmatic authentication.
+
+  Accepts:
+  - An Authorization header (validated via OAuth tokeninfo),
+  - Local development mode, or
+  - Enabled LOAS / verified IAP proxy authentication, provided the request does
+    not carry browser fetch/origin headers or a Firebase session cookie.
+
+  Never falls back to Firebase session-cookie authentication, preventing CSRF
+  on state-changing programmatic endpoints.
+  """
+  oauth_wrapped = oauth(func)
+
+  @functools.wraps(func)
+  def wrapper(self, *args, **kwargs):
+    """Wrapper."""
+    if request.headers.get('Authorization'):
+      return oauth_wrapped(self, *args, **kwargs)
+
+    if environment.is_local_development():
+      return func(self, *args, **kwargs)
+
+    try:
+      proxy_user = auth.get_proxy_user(request)
+    except auth.AuthError as e:
+      raise helpers.UnauthorizedError('Invalid IAP JWT assertion.') from e
+
+    if not proxy_user:
+      raise helpers.UnauthorizedError(
+          'Programmatic authentication (Authorization header) is required.')
+
+    if _has_browser_request_headers() or auth.get_session_cookie():
+      raise helpers.AccessDeniedError(
+          'Browser or cookie-authenticated requests are not allowed.')
 
     return func(self, *args, **kwargs)
 

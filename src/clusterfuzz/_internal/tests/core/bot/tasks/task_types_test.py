@@ -399,13 +399,13 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
         'clusterfuzz._internal.batch.service.is_remote_task',
         'clusterfuzz._internal.bot.tasks.task_types.BaseUTask.execute_locally',
         'clusterfuzz._internal.bot.tasks.task_types.UTask.preprocess',
-        'clusterfuzz._internal.swarming.is_swarming_job',
+        'clusterfuzz._internal.swarming.get_swarming_job_platform',
     ])
 
     # Defaults: nothing is remote and the utask_main queue is empty.
     self.mock.is_remotely_executing_utasks.return_value = False
     self.mock.is_remote_task.return_value = False
-    self.mock.is_swarming_job.return_value = False
+    self.mock.get_swarming_job_platform.return_value = None
     self.mock.get_utask_main_queue_size.return_value = 0
     self.mock.get_max_target_size.return_value = 1000
     self.mock.preprocess.return_value = 'https://download-url'
@@ -415,6 +415,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     decides the task class to use (e.g. tworkers force utasks into UTask)."""
     self.mock.execute_locally.reset_mock()
     self.mock.add_utask_main.reset_mock()
+    self.mock.get_utask_main_queue_size.reset_mock()
     commands.get_command_object(command).execute('1', 'job', {})
 
   def _assert_executed_locally(self):
@@ -427,6 +428,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     """Asserts the utask was queued on `queue_name`, and not executed
     locally."""
     self.mock.execute_locally.assert_not_called()
+    self.mock.get_utask_main_queue_size.assert_called_once_with(queue_name)
     self.mock.add_utask_main.assert_called_once()
     # Bind the recorded call to add_utask_main()'s signature, so that the queue
     # is looked up by name instead of by position.
@@ -449,7 +451,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     swarming job."""
     self.mock.is_remotely_executing_utasks.return_value = True
     self.mock.is_remote_task.return_value = False
-    self.mock.is_swarming_job.return_value = False
+    self.mock.get_swarming_job_platform.return_value = None
 
     for command in self.UTASK_COMMANDS:
       with self.subTest(command=command):
@@ -460,7 +462,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     """Tests that a utask on a batch job is queued on the utask_main queue."""
     self.mock.is_remotely_executing_utasks.return_value = True
     self.mock.is_remote_task.return_value = True
-    self.mock.is_swarming_job.return_value = False
+    self.mock.get_swarming_job_platform.return_value = None
 
     for command in self.UTASK_COMMANDS:
       with self.subTest(command=command):
@@ -475,7 +477,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     utask_main queue, including the ones that run locally elsewhere."""
     os.environ['TWORKER'] = 'True'
     self.mock.is_remote_task.return_value = True
-    self.mock.is_swarming_job.return_value = False
+    self.mock.get_swarming_job_platform.return_value = None
 
     for command in self.UTASK_COMMANDS:
       with self.subTest(command=command):
@@ -488,13 +490,13 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     elsewhere."""
     os.environ['TWORKER'] = 'True'
     self.mock.is_remote_task.return_value = False
-    self.mock.is_swarming_job.return_value = True
+    self.mock.get_swarming_job_platform.return_value = 'LINUX'
 
     for command in self.UTASK_COMMANDS:
       with self.subTest(command=command):
         self._execute(command)
         self._assert_queued_on(
-            pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE.name)
+            pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name)
 
   def test_routes_swarming_jobs_to_the_swarming_queue_when_disabled(self):
     """Tests that utasks on a swarming job are queued on the swarming
@@ -502,7 +504,7 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
     until swarming is enabled instead of being executed somewhere else."""
     os.environ['TWORKER'] = 'True'
     self.mock.is_remote_task.return_value = False
-    self.mock.is_swarming_job.return_value = True
+    self.mock.get_swarming_job_platform.return_value = 'LINUX'
 
     with mock.patch(
         'clusterfuzz._internal.base.feature_flags.FeatureFlags.enabled',
@@ -512,14 +514,27 @@ class TaskExecuteLocalOrRemoteTest(unittest.TestCase):
         with self.subTest(command=command):
           self._execute(command)
           self._assert_queued_on(
-              pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE.name)
+              pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT.name)
+
+  def test_tworker_routes_mac_arm64_swarming_jobs_to_mac_arm64_queue(self):
+    """Tests that on a tworker every utask on a MAC_ARM64 swarming job is
+    queued on utask_main-swarming-mac-arm64."""
+    os.environ['TWORKER'] = 'True'
+    self.mock.is_remote_task.return_value = False
+    self.mock.get_swarming_job_platform.return_value = 'MAC_ARM64'
+
+    for command in self.UTASK_COMMANDS:
+      with self.subTest(command=command):
+        self._execute(command)
+        self._assert_queued_on(
+            pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_MAC_ARM64.name)
 
   def test_trusted_tasks_are_not_queued_for_remote_execution(self):
     """Tests that trusted tasks run in this process and are never queued, even
     on a job that is remote for utasks."""
     self.mock.is_remotely_executing_utasks.return_value = True
     self.mock.is_remote_task.return_value = True
-    self.mock.is_swarming_job.return_value = True
+    self.mock.get_swarming_job_platform.return_value = 'LINUX'
 
     for command in self.TRUSTED_COMMANDS:
       with self.subTest(command=command):

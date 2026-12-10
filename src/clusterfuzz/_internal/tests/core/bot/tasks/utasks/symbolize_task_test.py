@@ -101,7 +101,7 @@ class UTaskPostprocessTest(unittest.TestCase):
         crash_stacktrace='sym_crash_stacktrace',
         symbolized=False,
         crash_revision=123,
-        build_url='url')
+        build_url='gs://bucket/symbolized-build.zip')
     testcase = test_utils.create_generic_testcase()
     uworker_input = uworker_msg_pb2.Input(
         testcase_id=str(testcase.key.id()), job_type='job_type')
@@ -135,7 +135,7 @@ class UTaskPostprocessTest(unittest.TestCase):
         crash_stacktrace='sym_crash_stacktrace',
         symbolized=True,
         crash_revision=123,
-        build_url='url')
+        build_url='gs://bucket/symbolized-build.zip')
     testcase = test_utils.create_generic_testcase()
     uworker_input = uworker_msg_pb2.Input(
         testcase_id=str(testcase.key.id()), job_type='job_type')
@@ -155,10 +155,35 @@ class UTaskPostprocessTest(unittest.TestCase):
     self.assertEqual(testcase.crash_stacktrace,
                      symbolize_task_output.crash_stacktrace)
 
-    self.assertEqual(testcase.get_metadata('build_url'), 'url')
+    self.assertEqual(
+        testcase.get_metadata('build_url'), 'gs://bucket/symbolized-build.zip')
 
     self.assertTrue(self.mock.handle_duplicate_entry.called)
     self.assertTrue(self.mock.create_blame_task_if_needed.called)
+
+  def test_postprocess_drops_malicious_build_url(self):
+    """Tests that postprocess rejects non-http/gs build URLs from uworkers."""
+    symbolize_task_output = uworker_msg_pb2.SymbolizeTaskOutput(
+        crash_type='sym_crash_type',
+        crash_address='sym_crash_address',
+        crash_state='sym_crash_state',
+        crash_stacktrace='sym_crash_stacktrace',
+        symbolized=True,
+        crash_revision=123,
+        build_url='javascript:alert(1)')
+    testcase = test_utils.create_generic_testcase()
+    testcase.set_metadata('build_url', 'gs://bucket/original-build.zip')
+    uworker_input = uworker_msg_pb2.Input(
+        testcase_id=str(testcase.key.id()), job_type='job_type')
+    uworker_output = uworker_msg_pb2.Output(
+        uworker_input=uworker_input,
+        symbolize_task_output=symbolize_task_output)
+    symbolize_task.utask_postprocess(uworker_output)
+
+    testcase = data_handler.get_testcase_by_id(
+        uworker_output.uworker_input.testcase_id)
+    self.assertEqual(
+        testcase.get_metadata('build_url'), 'gs://bucket/original-build.zip')
 
 
 @test_utils.with_cloud_emulators('datastore')

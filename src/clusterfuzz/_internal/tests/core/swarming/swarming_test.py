@@ -126,6 +126,7 @@ class SwarmingTest(unittest.TestCase):
         priority=1,
         realm='realm-name',
         service_account='test-clusterfuzz-service-account-email',
+        tags=['spec_name:clusterfuzz.linux:corpus_pruning'],
         task_slices=[
             swarming_pb2.TaskSlice(
                 expiration_secs=86400,
@@ -193,6 +194,7 @@ class SwarmingTest(unittest.TestCase):
         priority=1,
         realm='realm-name',
         service_account='test-clusterfuzz-service-account-email',
+        tags=['spec_name:clusterfuzz.mac:corpus_pruning'],
         task_slices=[
             swarming_pb2.TaskSlice(
                 expiration_secs=86400,
@@ -226,8 +228,6 @@ class SwarmingTest(unittest.TestCase):
                     execution_timeout_secs=86400,
                     env=[
                         swarming_pb2.StringPair(key='DOCKER_IMAGE', value=''),
-                        swarming_pb2.StringPair(key='ENV_VAR1', value='VALUE1'),
-                        swarming_pb2.StringPair(key='ENV_VAR2', value='VALUE2'),
                         swarming_pb2.StringPair(key='UWORKER', value='True'),
                         swarming_pb2.StringPair(
                             key='SWARMING_BOT', value='True'),
@@ -237,14 +237,16 @@ class SwarmingTest(unittest.TestCase):
                             key='DISABLE_MOUNTS', value='True'),
                         swarming_pb2.StringPair(
                             key='LOGGING_CLOUD_PROJECT_ID', value='project_id'),
+                        swarming_pb2.StringPair(key='ENV_VAR1', value='VALUE1'),
+                        swarming_pb2.StringPair(key='ENV_VAR2', value='VALUE2'),
                         swarming_pb2.StringPair(
                             key='DOCKER_ENV_VARS',
                             value=(
-                                '{"DOCKER_IMAGE": "", "ENV_VAR1": "VALUE1", '
-                                '"ENV_VAR2": "VALUE2", "UWORKER": "True", '
+                                '{"DOCKER_IMAGE": "", "UWORKER": "True", '
                                 '"SWARMING_BOT": "True", "LOG_TO_GCP": "True", '
                                 '"IS_K8S_ENV": "True", "DISABLE_MOUNTS": "True", '
-                                '"LOGGING_CLOUD_PROJECT_ID": "project_id"}')),
+                                '"LOGGING_CLOUD_PROJECT_ID": "project_id", '
+                                '"ENV_VAR1": "VALUE1", "ENV_VAR2": "VALUE2"}')),
                     ],
                     env_prefixes=[
                         swarming_pb2.StringListPair(
@@ -266,9 +268,10 @@ class SwarmingTest(unittest.TestCase):
                                             'https://download_url')
     expected_spec = swarming_pb2.NewTaskRequest(
         name='task_name',
-        priority=1,
+        priority=11,
         realm='realm-name',
         service_account='test-clusterfuzz-service-account-email',
+        tags=['spec_name:clusterfuzz.linux:fuzz'],
         task_slices=[
             swarming_pb2.TaskSlice(
                 expiration_secs=86400,
@@ -317,6 +320,26 @@ class SwarmingTest(unittest.TestCase):
         ])
     self.assertEqual(spec, expected_spec)
 
+  def test_fuzz_priority_capped_at_max(self):
+    """Tests that fuzz task priority is capped at MAX_SWARMING_PRIORITY."""
+    job = data_types.Job(name='libfuzzer_chrome_asan', platform='LINUX')
+    job.put()
+
+    config = swarming.get_swarming_config()
+    instance_spec = dict(swarming._get_instance_spec(config, job))  # pylint: disable=protected-access
+    instance_spec['priority'] = swarming.MAX_SWARMING_PRIORITY - 5
+
+    with mock.patch(
+        'clusterfuzz._internal.swarming._get_instance_spec',
+        return_value=instance_spec):
+      fuzz_spec = swarming.create_new_task_request('fuzz', job.name,
+                                                   'https://download_url')
+      non_fuzz_spec = swarming.create_new_task_request('analyze', job.name,
+                                                       'https://download_url')
+
+    self.assertEqual(fuzz_spec.priority, swarming.MAX_SWARMING_PRIORITY)
+    self.assertEqual(non_fuzz_spec.priority, swarming.MAX_SWARMING_PRIORITY - 5)
+
   def test_get_spec_from_config_for_android_emulator(self):
     """Tests that create_new_task_request overrides dimensions with (os=Linux)
     and environment with (OS_OVERRIDE=ANDROID_EMULATOR)
@@ -331,6 +354,7 @@ class SwarmingTest(unittest.TestCase):
         priority=1,
         realm='realm-name',
         service_account='test-clusterfuzz-service-account-email',
+        tags=['spec_name:clusterfuzz.android_emulator:corpus_pruning'],
         task_slices=[
             swarming_pb2.TaskSlice(
                 expiration_secs=86400,
@@ -356,8 +380,6 @@ class SwarmingTest(unittest.TestCase):
                             value=
                             'gcr.io/clusterfuzz-images/base:a2f4dd6-202202070654'
                         ),
-                        swarming_pb2.StringPair(
-                            key='OS_OVERRIDE', value='ANDROID_EMULATOR'),
                         swarming_pb2.StringPair(key='UWORKER', value='True'),
                         swarming_pb2.StringPair(
                             key='SWARMING_BOT', value='True'),
@@ -368,14 +390,16 @@ class SwarmingTest(unittest.TestCase):
                         swarming_pb2.StringPair(
                             key='LOGGING_CLOUD_PROJECT_ID', value='project_id'),
                         swarming_pb2.StringPair(
+                            key='OS_OVERRIDE', value='ANDROID_EMULATOR'),
+                        swarming_pb2.StringPair(
                             key='DOCKER_ENV_VARS',
-                            value=(
-                                '{"DOCKER_IMAGE": "gcr.io/clusterfuzz-images/'
-                                'base:a2f4dd6-202202070654", "OS_OVERRIDE": '
-                                '"ANDROID_EMULATOR", "UWORKER": "True", '
-                                '"SWARMING_BOT": "True", "LOG_TO_GCP": "True", '
-                                '"IS_K8S_ENV": "True", "DISABLE_MOUNTS": "True", '
-                                '"LOGGING_CLOUD_PROJECT_ID": "project_id"}')),
+                            value=
+                            ('{"DOCKER_IMAGE": "gcr.io/clusterfuzz-images/'
+                             'base:a2f4dd6-202202070654", "UWORKER": "True", '
+                             '"SWARMING_BOT": "True", "LOG_TO_GCP": "True", '
+                             '"IS_K8S_ENV": "True", "DISABLE_MOUNTS": "True", '
+                             '"LOGGING_CLOUD_PROJECT_ID": "project_id", '
+                             '"OS_OVERRIDE": "ANDROID_EMULATOR"}')),
                     ],
                     secret_bytes='https://download_url'.encode('utf-8')))
         ])
@@ -455,6 +479,59 @@ class SwarmingTest(unittest.TestCase):
     """Tests that is_swarming_job returns False when the job doesn't exist."""
     self.assertFalse(swarming.is_swarming_job('non_existent_job'))
 
+  def test_get_swarming_job_platform(self):
+    """Tests that get_swarming_job_platform returns the platform for swarming
+    jobs and None otherwise."""
+    mac_job = data_types.Job(
+        name='mac_arm64_swarming',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = True')
+    mac_job.put()
+    self.assertEqual(
+        swarming.get_swarming_job_platform(mac_job.name), 'MAC_ARM64')
+
+    non_swarming_job = data_types.Job(
+        name='mac_arm64_local',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = False')
+    non_swarming_job.put()
+    self.assertIsNone(swarming.get_swarming_job_platform(non_swarming_job.name))
+
+    unmapped_job = data_types.Job(
+        name='unmapped_swarming',
+        platform='UNKNOWN-PLATFORM',
+        environment_string='IS_SWARMING_JOB = True')
+    unmapped_job.put()
+    self.assertIsNone(swarming.get_swarming_job_platform(unmapped_job.name))
+
+    self.assertIsNone(swarming.get_swarming_job_platform('non_existent_job'))
+
+  def test_get_swarming_job_platform_with_job_instance(self):
+    """Tests that get_swarming_job_platform avoids DB query when job is
+    provided."""
+    helpers.patch(self,
+                  ['clusterfuzz._internal.datastore.data_types.Job.query'])
+    job = data_types.Job(
+        name='mac_arm64_swarming',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = True')
+    self.assertEqual(
+        swarming.get_swarming_job_platform(job.name, job=job), 'MAC_ARM64')
+    self.mock.query.assert_not_called()
+
+  def test_get_supported_platforms(self):
+    """Tests that get_supported_platforms returns configured platforms."""
+    self.assertCountEqual(swarming.get_supported_platforms(),
+                          ['LINUX', 'ANDROID_EMULATOR', 'MAC', 'MAC_ARM64'])
+
+    with mock.patch(
+        'clusterfuzz._internal.swarming.get_swarming_config') as mock_cfg:
+      mock_cfg.return_value.get.return_value = {'LINUX': {}, 'MAC': None}
+      self.assertEqual(swarming.get_supported_platforms(), ['LINUX'])
+
+      mock_cfg.return_value.get.return_value = None
+      self.assertEqual(swarming.get_supported_platforms(), [])
+
   def test_get_task_dimensions_with_env_var(self):
     """Tests that _get_task_dimensions handles SWARMING_DIMENSIONS env var."""
     environment.set_value('SWARMING_DIMENSIONS', {
@@ -530,3 +607,75 @@ class SwarmingTest(unittest.TestCase):
                 '"DEPLOYMENT_BUCKET": "test-bucket-from-metadata"}')),
     ]
     self.assertEqual(env, expected_env)
+
+  def test_get_env_vars_platform_precedence_and_deduplication(self):
+    """Tests that platform-specific env vars override scheduler host/metadata
+    defaults without producing duplicate keys."""
+    os.environ['DEPLOYMENT_ZIP'] = 'linux-3.zip'
+
+    def metadata_get(path):
+      if path == 'project/attributes/deployment-bucket':
+        return 'default-linux-bucket'
+      return None
+
+    self.mock.get.side_effect = metadata_get
+    instance_spec = {
+        'env': [
+            {
+                'key': 'DEPLOYMENT_BUCKET',
+                'value': 'mac-arm64-bucket'
+            },
+            {
+                'key': 'DEPLOYMENT_ZIP',
+                'value': 'macos_arm64-3.zip'
+            },
+            {
+                'key': 'UWORKER',
+                'value': 'True'
+            },
+        ],
+    }
+
+    env = swarming._get_env_vars('project_id', instance_spec)  # pylint: disable=protected-access
+    keys = [pair.key for pair in env]
+    self.assertEqual(len(keys), len(set(keys)))
+
+    env_by_key = {pair.key: pair.value for pair in env}
+    self.assertEqual(env_by_key['DEPLOYMENT_BUCKET'], 'mac-arm64-bucket')
+    self.assertEqual(env_by_key['DEPLOYMENT_ZIP'], 'macos_arm64-3.zip')
+    self.assertEqual(env_by_key['UWORKER'], 'True')
+    self.assertIn('"DEPLOYMENT_ZIP": "macos_arm64-3.zip"',
+                  env_by_key['DOCKER_ENV_VARS'])
+    self.assertIn('"DEPLOYMENT_BUCKET": "mac-arm64-bucket"',
+                  env_by_key['DOCKER_ENV_VARS'])
+
+  def test_get_spec_from_config_for_mac_arm64(self):
+    """Tests that create_new_task_request maps MAC_ARM64 to os:Mac, cpu:arm,
+    and preserves macos_arm64-3.zip over Linux scheduler defaults."""
+    os.environ['DEPLOYMENT_ZIP'] = 'linux-3.zip'
+    job = data_types.Job(
+        name='libfuzzer_chrome_asan_mac_arm64',
+        platform='MAC_ARM64',
+        environment_string='IS_SWARMING_JOB = True')
+    job.put()
+
+    spec = swarming.create_new_task_request('fuzz', job.name,
+                                            'https://download_url')
+    self.assertIsNotNone(spec)
+    self.assertEqual(spec.priority, 1 + swarming.FUZZ_PRIORITY_PENALTY)
+    self.assertEqual(spec.tags, ['spec_name:clusterfuzz.mac_arm64:fuzz'])
+
+    props = spec.task_slices[0].properties
+    self.assertCountEqual(
+        props.dimensions,
+        [
+            swarming_pb2.StringPair(key='os', value='Mac'),
+            swarming_pb2.StringPair(key='pool', value='pool-name'),
+            swarming_pb2.StringPair(key='gce', value='0'),
+            swarming_pb2.StringPair(key='cpu', value='arm'),
+        ],
+    )
+    env_by_key = {pair.key: pair.value for pair in props.env}
+    self.assertEqual(env_by_key['DEPLOYMENT_ZIP'], 'macos_arm64-3.zip')
+    self.assertEqual(env_by_key['DEPLOYMENT_BUCKET'],
+                     'mac-arm64-deployment-bucket')

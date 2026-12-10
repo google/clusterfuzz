@@ -74,6 +74,10 @@
         overflow-wrap: break-word;
       }
 
+      :host table.revision tr.body td.event-cell .bold {
+        font-weight: bold;
+      }
+
       :host table.revision tr.expand-control td {
         border-top: 1px dotted #777;
         text-align: center;
@@ -104,7 +108,7 @@
           <template is="dom-if" if="[[!shouldPreview]]">
             <template is="dom-repeat" items="[[_reversedHistory]]" as="event">
               <tr class="body">
-                <td class="event-cell" inner-h-t-m-l="[[_formatEvent(event)]]"></td>
+                <td class="event-cell">{<template is="dom-repeat" items="[[_eventFields(event)]]" as="field"><span class$="[[field.className]]">[[field.key]]</span>: <span class$="[[field.className]]">[[field.value]]</span>[[field.separator]]</template>}</td>
                   <td>
                   <template is="dom-if" if="[[event.gcp_log_url]]">
                   <a href$="/testcase-detail/task-log?testcase_id=[[info.testcase.id]]&amp;task_id=[[event.task_id]]&amp;task_name=[[event.task_name]]" title="Download task logs">
@@ -125,7 +129,7 @@
           <template is="dom-if" if="[[shouldPreview]]">
             <template is="dom-repeat" items="[[previewItems]]" as="event">
               <tr class="body">
-                <td class="event-cell" inner-h-t-m-l="[[_formatEvent(event)]]"></td>
+                <td class="event-cell">{<template is="dom-repeat" items="[[_eventFields(event)]]" as="field"><span class$="[[field.className]]">[[field.key]]</span>: <span class$="[[field.className]]">[[field.value]]</span>[[field.separator]]</template>}</td>
                   <td>
                   <template is="dom-if" if="[[event.gcp_log_url]]">
                   <a href$="/testcase-detail/task-log?testcase_id=[[info.testcase.id]]&amp;task_id=[[event.task_id]]&amp;task_name=[[event.task_name]]" title="Download task logs">
@@ -193,24 +197,17 @@
       toggle() {
         this.shouldPreview = !this.shouldPreview;
       },
-      _formatEvent(event) {
-        if (!event) {
-          return '';
-        }
-        const eventCopy = Object.assign({}, event); 
-        delete eventCopy.gcp_log_url; 
-        const boldKeys = ['event_type', 'task_name', 'timestamp', 'task_id']; 
-        const keys = Object.keys(eventCopy).sort();
-        let result = '{';
-        result += keys.map(key => {
-          const value = JSON.stringify(eventCopy[key]);
-          if (boldKeys.includes(key)) {
-            return `<b>"${key}"</b>: <b>${value}</b>`;
-          }
-          return `"${key}": ${value}`;
-        }).join(', ');
-        result += '}';
-        return result;
+      _eventFields(event) {
+        const boldKeys = ['event_type', 'task_name', 'timestamp', 'task_id'];
+        const keys = Object.keys(event || {})
+            .filter(key => key !== 'gcp_log_url')
+            .sort();
+        return keys.map((key, index) => ({
+          key: `"${key}"`,
+          value: JSON.stringify(event[key]),
+          className: boldKeys.includes(key) ? 'bold' : '',
+          separator: index < keys.length - 1 ? ', ' : '',
+        }));
       },
     });
   </script>
