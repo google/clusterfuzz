@@ -828,14 +828,46 @@ class UtaskMainTest(unittest.TestCase):
     self.assertEqual(output.regression_task_output.regression_range_end, 52)
 
   def test_timeout_immediate(self):
-    """Verifies that regression task can time out before even starting the
-    search for a min revision. This is just a special case of the search being
-    interrupted midway.
+    """Verifies that regression task returns timeout immediately when deadline
+    is already expired at entry without running setup or revisions lookup.
     """
     # Deadline is already in the past.
     self.deadline = 0.
     self.mock_time = 1.
 
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 100
+
+    uworker_input = uworker_msg_pb2.Input(
+        testcase_id=str(testcase.key.id()),
+        testcase=uworker_io.entity_to_protobuf(testcase),
+        job_type='foo-job',
+        setup_input=uworker_msg_pb2.SetupInput(),
+        regression_task_input=uworker_msg_pb2.RegressionTaskInput(),
+    )
+
+    output = regression_task.utask_main(uworker_input)
+
+    self.assertEqual(output.error_type,
+                     uworker_msg_pb2.REGRESSION_TIMEOUT_ERROR)
+    self.assertEqual(self.reproduces_calls, [])
+    self.assertFalse(output.HasField('regression_task_output'))
+    self.mock.setup_testcase.assert_not_called()
+    self.mock.get_revisions_list.assert_not_called()
+
+  def test_timeout_before_min_search(self):
+    """Verifies that regression task can time out right after testing
+    max_revision before starting the min revision search.
+    """
+    self.deadline = 1.
+    self.mock_time = 0.
+
+    def repros(revision):
+      if revision == 100:
+        self.mock_time = 2.
+      return True, None
+
+    self.reproduces_in_revision = repros
     self.mock.get_revisions_list.return_value = list(range(0, 102, 2))
 
     testcase = test_utils.create_generic_testcase()
@@ -853,10 +885,7 @@ class UtaskMainTest(unittest.TestCase):
 
     self.assertEqual(output.error_type,
                      uworker_msg_pb2.REGRESSION_TIMEOUT_ERROR)
-    self.assertEqual(
-        output.error_message, 'Timed out searching for min revision. ' +
-        'Current max: r100, next revision: r98')
-
+    self.assertEqual(self.reproduces_calls, [100])
     self.assertEqual(output.regression_task_output.last_regression_max, 100)
     self.assertFalse(
         output.regression_task_output.HasField('last_regression_min'))
@@ -1117,10 +1146,17 @@ class UtaskMainTest(unittest.TestCase):
     self.assertEqual(output.regression_task_output.last_regression_min, 36)
 
   def test_resumed_bisect_expired_deadline_returns_timeout(self):
-    """Returns REGRESSION_TIMEOUT_ERROR when resumed bisection starts past deadline."""
+    """Returns REGRESSION_TIMEOUT_ERROR when deadline expires on max_revision."""
     self.mock.get_revisions_list.return_value = list(range(0, 102, 2))
-    self.deadline = 0.
-    self.mock_time = 1.
+    self.deadline = 1.
+    self.mock_time = 0.
+
+    def repros(revision):
+      if revision == 68:
+        self.mock_time = 2.
+      return True, None
+
+    self.reproduces_in_revision = repros
 
     testcase = test_utils.create_generic_testcase()
     testcase.crash_revision = 100
@@ -1142,6 +1178,33 @@ class UtaskMainTest(unittest.TestCase):
     self.assertEqual(output.regression_task_output.last_regression_max, 68)
     self.assertEqual(output.regression_task_output.last_regression_min, 36)
     self.assertEqual(self.reproduces_calls, [68])
+
+  def test_resumed_bisect_expired_deadline_at_entry_returns_timeout(self):
+    """Returns REGRESSION_TIMEOUT_ERROR without setup when deadline expired at entry."""
+    self.deadline = 0.
+    self.mock_time = 1.
+
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 100
+    testcase.set_metadata('last_regression_max', 68)
+    testcase.set_metadata('last_regression_min', 36)
+
+    uworker_input = uworker_msg_pb2.Input(
+        testcase_id=str(testcase.key.id()),
+        testcase=uworker_io.entity_to_protobuf(testcase),
+        job_type='foo-job',
+        setup_input=uworker_msg_pb2.SetupInput(),
+        regression_task_input=uworker_msg_pb2.RegressionTaskInput(),
+    )
+
+    output = regression_task.utask_main(uworker_input)
+
+    self.assertEqual(output.error_type,
+                     uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR)
+    self.assertEqual(self.reproduces_calls, [])
+    self.mock.setup_testcase.assert_not_called()
+    self.mock.get_revisions_list.assert_not_called()
+    self.assertFalse(output.HasField('regression_task_output'))
 
   def test_resumed_bisect_few_bad_builds_returns_timeout(self):
     """Returns REGRESSION_TIMEOUT_ERROR when fewer than the minimum bisect
@@ -1189,10 +1252,17 @@ class UtaskMainTest(unittest.TestCase):
     # `last_regression_max` is missing, but min is not, unexpectedly.
     testcase.set_metadata('last_regression_min', 50)
 
-    # Time out immediately so that we can observe that `last_regression_min`
-    # was ignored.
-    self.deadline = 0.
-    self.mock_time = 1.
+    # Time out after checking max_revision so that we can observe that
+    # `last_regression_min` was ignored.
+    self.deadline = 1.
+    self.mock_time = 0.
+
+    def repros(revision):
+      if revision == 100:
+        self.mock_time = 2.
+      return True, None
+
+    self.reproduces_in_revision = repros
 
     uworker_input = uworker_msg_pb2.Input(
         testcase_id=str(testcase.key.id()),
