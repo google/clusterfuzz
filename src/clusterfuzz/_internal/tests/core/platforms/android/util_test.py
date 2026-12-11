@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests process exit info parsing and activity crash utilities."""
 
+import os
 import unittest
 
 from clusterfuzz._internal.platforms.android import constants
@@ -331,3 +332,43 @@ class IsPackageRunningTest(unittest.TestCase):
     self.mock.get_ps_output.return_value = None
     with self.assertRaises(RuntimeError):
       util.is_package_running('com.example.app')
+
+
+class GetLocalPathTest(unittest.TestCase):
+  """Tests for get_local_path."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    os.environ['ROOT_DIR'] = '/home/clusterfuzz/clusterfuzz'
+
+  def test_valid_paths(self):
+    """Maps valid device paths inside /data/fuzz/ to ROOT_DIR."""
+    self.assertEqual(
+        util.get_local_path(
+            '/data/fuzz/bot/inputs/fuzzer-testcases/crash-1234'),
+        '/home/clusterfuzz/clusterfuzz/bot/inputs/fuzzer-testcases/crash-1234')
+    self.assertEqual(
+        util.get_local_path('/data/fuzz/a/../bot/inputs/crash-1234'),
+        '/home/clusterfuzz/clusterfuzz/bot/inputs/crash-1234')
+
+  def test_invalid_and_traversal_paths_rejected(self):
+    """Rejects path traversal and malformed device paths."""
+    invalid_paths = [
+        '',
+        None,
+        '/data/fuzz',
+        '/data/fuzz/',
+        '/data/fuzz/.',
+        '/data/fuzz/a/..',
+        '/data/fuzz/../.config/gcloud/access_tokens.db',
+        '/data/fuzz/crash-/../../.config/gcloud/access_tokens.db',
+        '/data/fuzz/../../../etc/passwd',
+        '/data/fuzz2/crash-1234',
+        '//data/fuzz/crash-1234',
+        'data/fuzz/crash-1234',
+        '/data/fuzz/crash-\x00evil',
+        r'/data/fuzz/..\..\secret',
+    ]
+    for path in invalid_paths:
+      self.assertIsNone(
+          util.get_local_path(path), msg=f'Expected None for {path!r}')

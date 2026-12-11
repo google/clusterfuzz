@@ -157,8 +157,27 @@ def get_access(need_privileged_access=False, job_type=None, fuzzer_name=None):
   return UserAccess.Denied
 
 
-def can_user_access_testcase(testcase):
-  """Checks if the current user can access the testcase."""
+def _user_has_issue_access(issue, user_email, relaxed_restrictions):
+  """Returns whether |user_email| has access to |issue|."""
+  if relaxed_restrictions:
+    return (any(utils.emails_equal(user_email, cc) for cc in issue.ccs) or any(
+        utils.emails_equal(user_email, collab)
+        for collab in issue.collaborators) or
+            utils.emails_equal(user_email, issue.assignee) or
+            utils.emails_equal(user_email, issue.reporter))
+
+  return utils.emails_equal(user_email, issue.assignee)
+
+
+def can_user_access_testcase(testcase, issue_cache=None):
+  """Checks if the current user can access the testcase.
+
+  Args:
+    testcase: The Testcase entity to check access for.
+    issue_cache: Optional dict mapping issue ID (str) to the fetched Issue (or
+      None), populated when this function fetches an issue so callers can reuse
+      it within the same request without duplicate Issue Tracker reads.
+  """
   config = db_config.get()
   need_privileged_access = (
       testcase.security_flag and not config.relax_security_bug_restrictions)
@@ -170,6 +189,9 @@ def can_user_access_testcase(testcase):
     return True
 
   user_email = helpers.get_user_email()
+  if not user_email:
+    return False
+
   if testcase.uploader_email and testcase.uploader_email == user_email:
     return True
 
@@ -179,31 +201,28 @@ def can_user_access_testcase(testcase):
     return False
 
   issue_tracker = issue_tracker_utils.get_issue_tracker_for_testcase(testcase)
+  if not issue_tracker:
+    return False
+
   associated_issue = issue_tracker.get_issue(issue_id)
+  if issue_cache is not None:
+    issue_cache[str(issue_id)] = associated_issue
   if not associated_issue:
     return False
 
-  # Look at both associated issue and original issue (if the associated one
-  # is a duplicate of the original issue).
-  issues_to_check = [associated_issue]
-  if associated_issue.merged_into:
-    original_issue = issue_tracker.get_original_issue(issue_id)
-    if original_issue:
-      issues_to_check.append(original_issue)
-
+  # Check the associated issue first so we only fetch the original issue if the
+  # duplicate doesn't already grant access.
   relaxed_restrictions = (
       config.relax_testcase_restrictions or
       _is_trusted_domain_user(auth.get_current_user()))
-  for issue in issues_to_check:
-    if relaxed_restrictions:
-      if (any(utils.emails_equal(user_email, cc) for cc in issue.ccs) or any(
-          utils.emails_equal(user_email, collab)
-          for collab in issue.collaborators) or
-          utils.emails_equal(user_email, issue.assignee) or
-          utils.emails_equal(user_email, issue.reporter)):
-        return True
+  if _user_has_issue_access(associated_issue, user_email, relaxed_restrictions):
+    return True
 
-    elif utils.emails_equal(user_email, issue.assignee):
+  if associated_issue.merged_into:
+    original_issue = issue_tracker.get_original_issue(
+        associated_issue.merged_into, seen_issue_ids=[str(issue_id)])
+    if original_issue and _user_has_issue_access(original_issue, user_email,
+                                                 relaxed_restrictions):
       return True
 
   return False

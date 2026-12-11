@@ -144,7 +144,8 @@ class ExecuteTaskTest(UnpackTaskTestBase):
     """Tests that absolute and '..' members of a zip archive are not read from
     the bot's filesystem."""
     relative_outside_path = os.path.relpath(
-        self.outside_path, start=self.testcases_directory)
+        self.outside_path,
+        start=os.path.join(self.testcases_directory, 'tmp', 'extracted'))
     self.assertTrue(relative_outside_path.startswith('..'))
 
     with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
@@ -188,6 +189,8 @@ class ExecuteTaskTest(UnpackTaskTestBase):
 
     self.mock.add_task.assert_called_once_with('unpack', metadata_id, JOB_NAME)
     self.mock.create_user_uploaded_testcase.assert_not_called()
+    self.mock.clear_testcase_directories.assert_called_once_with()
+    self.assertEqual([], os.listdir(self.testcases_directory))
 
   def test_retries_when_archive_cannot_be_unpacked(self):
     """Tests that the task is retried when the archive is invalid."""
@@ -198,6 +201,54 @@ class ExecuteTaskTest(UnpackTaskTestBase):
 
     self.mock.add_task.assert_called_once_with('unpack', mock.ANY, JOB_NAME)
     self.mock.create_user_uploaded_testcase.assert_not_called()
+    self.mock.clear_testcase_directories.assert_called_once_with()
+    self.assertEqual([], os.listdir(self.testcases_directory))
+
+  def test_cleans_up_on_upload_exception(self):
+    """Tests that extracted files are cleaned up if testcase creation fails."""
+    with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
+      zip_file.writestr('testcase1', b'testcase 1')
+
+    self.mock.create_user_uploaded_testcase.side_effect = RuntimeError('boom')
+
+    with self.assertRaises(RuntimeError):
+      self._execute('bundle.zip')
+
+    self.mock.clear_testcase_directories.assert_called_once_with()
+    self.assertEqual([], os.listdir(self.testcases_directory))
+
+  def test_stale_file_in_testcases_directory_not_uploaded(self):
+    """Tests that a pre-existing file in FUZZ_INPUTS_DISK or the outer archive
+    is not uploaded if a later bundle member fails extraction."""
+    with open(os.path.join(self.testcases_directory, 'testcase1'), 'wb') as f:
+      f.write(b'stale contents')
+
+    with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
+      zip_file.writestr('testcase1', b'new contents')
+      zip_file.writestr('bundle.zip', b'inner contents')
+
+    with mock.patch(
+        'clusterfuzz._internal.system.archive.ArchiveReader.extract_all',
+        return_value=False):
+      self._execute('bundle.zip')
+
+    self.assertEqual({}, self._uploaded_testcases())
+    self.assertEqual(2, self.mock.clear_testcase_directories.call_count)
+
+  def test_member_matching_archive_filename_does_not_collide(self):
+    """Tests that an archive member with the same filename as the outer archive
+    extracts cleanly without colliding with the downloaded archive."""
+    with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
+      zip_file.writestr('bundle.zip', b'inner bundle')
+      zip_file.writestr('testcase1', b'testcase 1')
+
+    self._execute('bundle.zip')
+
+    self.assertEqual({
+        'bundle.zip': b'inner bundle',
+        'testcase1': b'testcase 1',
+    }, self._uploaded_testcases())
+    self.mock.clear_testcase_directories.assert_called_once_with()
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -298,7 +349,8 @@ class ExecuteTaskIntegrationTest(UnpackTaskTestBase):
     """Tests that only the regular testcases of a zip archive with absolute and
     '..' members are created."""
     relative_outside_path = os.path.relpath(
-        self.outside_path, start=self.testcases_directory)
+        self.outside_path,
+        start=os.path.join(self.testcases_directory, 'tmp', 'extracted'))
 
     with zipfile.ZipFile(self._archive_path('bundle.zip'), 'w') as zip_file:
       zip_file.writestr('testcase1', b'testcase 1')

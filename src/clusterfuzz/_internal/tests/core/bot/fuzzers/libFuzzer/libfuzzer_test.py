@@ -27,6 +27,7 @@ from clusterfuzz._internal.bot.fuzzers.libFuzzer import constants
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import fuzzer
 from clusterfuzz._internal.fuzzing import strategy
 from clusterfuzz._internal.system import environment
+from clusterfuzz._internal.system import minijail
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 
 TESTDATA_PATH = os.path.join(os.path.dirname(__file__), 'libfuzzer_test_data')
@@ -324,6 +325,133 @@ class FixTimeoutArgumentForReproductionTest(unittest.TestCase):
         os.environ.update(env_case)
         with self.assertRaises(ValueError):
           libfuzzer.fix_timeout_argument_for_reproduction(['-arg=1'])
+
+
+class AndroidLibFuzzerRunnerPathTest(unittest.TestCase):
+  """Tests for AndroidLibFuzzerRunner path translation."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    os.environ['ROOT_DIR'] = '/home/clusterfuzz/clusterfuzz'
+    self.runner = object.__new__(libfuzzer.AndroidLibFuzzerRunner)
+
+  def test_valid_testcase_path(self):
+    """Maps a normal Android crash line inside /data/fuzz/."""
+    log_lines = [
+        'Test unit written to '
+        '/data/fuzz/bot/inputs/fuzzer-testcases/crash-abcd1234'
+    ]
+    self.assertEqual(
+        self.runner.get_testcase_path(log_lines),
+        '/home/clusterfuzz/clusterfuzz/bot/inputs/fuzzer-testcases/'
+        'crash-abcd1234')
+
+  def test_traversal_testcase_path_rejected(self):
+    """Rejects crafted traversal paths in fuzzer output."""
+    traversal_lines = [
+        'Test unit written to '
+        '/data/fuzz/../crash-x/../.config/gcloud/access_tokens.db',
+        'Test unit written to '
+        '/data/fuzz/crash-/../../.config/gcloud/access_tokens.db',
+        'Test unit written to /data/fuzz2/crash-1234',
+        'Test unit written to /data/fuzz/crash-\x00evil',
+    ]
+    for line in traversal_lines:
+      self.assertIsNone(
+          self.runner.get_testcase_path([line]),
+          msg=f'Expected None for {line!r}')
+
+
+class MinijailLibFuzzerRunnerPathTest(unittest.TestCase):
+  """Tests for MinijailLibFuzzerRunner.get_testcase_path."""
+
+  def _make_runner(self, bindings):
+    runner = object.__new__(libfuzzer.MinijailLibFuzzerRunner)
+    runner._chroot = mock.MagicMock(bindings=bindings)  # pylint: disable=protected-access
+    return runner
+
+  def test_valid_writeable_binding(self):
+    """Maps a path inside a writeable binding."""
+    runner = self._make_runner([
+        minijail.ChrootBinding('/host/build', '/build', writeable=False),
+        minijail.ChrootBinding(
+            '/host/repro', '/fuzzer-testcases', writeable=True),
+    ])
+    self.assertEqual(
+        runner.get_testcase_path(
+            ['Test unit written to /fuzzer-testcases/crash-1234']),
+        '/host/repro/crash-1234')
+
+  def test_nested_binding_precedence(self):
+    """Most specific mount wins, including read-only mounts inside writable."""
+    runner = self._make_runner([
+        minijail.ChrootBinding('/host/root', '/', writeable=True),
+        minijail.ChrootBinding(
+            '/host/repro', '/fuzzer-testcases', writeable=True),
+        minijail.ChrootBinding(
+            '/host/repro_ro', '/fuzzer-testcases/ro', writeable=False),
+        minijail.ChrootBinding('/host/ro', '/ro', writeable=False),
+    ])
+    self.assertEqual(
+        runner.get_testcase_path(
+            ['Test unit written to /fuzzer-testcases/crash-1234']),
+        '/host/repro/crash-1234')
+    self.assertIsNone(
+        runner.get_testcase_path(['Test unit written to /ro/crash-1234']))
+    self.assertIsNone(
+        runner.get_testcase_path(
+            ['Test unit written to /fuzzer-testcases/ro/crash-1234']))
+
+  def test_duplicate_dest_path_later_mount_wins(self):
+    """Later mounts shadow earlier mounts at the same dest_path."""
+    rw_over_ro = self._make_runner([
+        minijail.ChrootBinding('/host/ro_out', '/out', writeable=False),
+        minijail.ChrootBinding('/host/rw_out', '/out', writeable=True),
+    ])
+    self.assertEqual(
+        rw_over_ro.get_testcase_path(['Test unit written to /out/crash-1234']),
+        '/host/rw_out/crash-1234')
+
+    ro_over_rw = self._make_runner([
+        minijail.ChrootBinding(
+            '/host/rw_repro', '/fuzzer-testcases', writeable=True),
+        minijail.ChrootBinding(
+            '/host/ro_repro', '/fuzzer-testcases', writeable=False),
+    ])
+    self.assertIsNone(
+        ro_over_rw.get_testcase_path(
+            ['Test unit written to /fuzzer-testcases/crash-1234']))
+
+    parent_ro_over_child_rw = self._make_runner([
+        minijail.ChrootBinding(
+            '/host/child_rw', '/fuzzer-testcases/sub', writeable=True),
+        minijail.ChrootBinding(
+            '/host/parent_ro', '/fuzzer-testcases', writeable=False),
+    ])
+    self.assertIsNone(
+        parent_ro_over_child_rw.get_testcase_path(
+            ['Test unit written to /fuzzer-testcases/sub/crash-1234']))
+
+  def test_invalid_and_traversal_paths_return_none(self):
+    """Returns None instead of raising on traversal, ro, or boundary paths."""
+    runner = self._make_runner([
+        minijail.ChrootBinding('/host/build', '/build', writeable=False),
+        minijail.ChrootBinding(
+            '/host/repro', '/fuzzer-testcases', writeable=True),
+    ])
+    invalid_lines = [
+        'Test unit written to /fuzzer-testcases/../../etc/crash-passwd',
+        'Test unit written to /fuzzer-testcases/crash-1/..',
+        'Test unit written to /fuzzer-testcases-evil/crash-1234',
+        'Test unit written to /build/crash-1234',
+        'Test unit written to //fuzzer-testcases/crash-1234',
+        'Test unit written to fuzzer-testcases/crash-1234',
+        'Test unit written to /fuzzer-testcases/crash-\x00evil',
+        r'Test unit written to /fuzzer-testcases\..\crash-1',
+    ]
+    for line in invalid_lines:
+      self.assertIsNone(
+          runner.get_testcase_path([line]), msg=f'Expected None for {line!r}')
 
 
 if __name__ == '__main__':

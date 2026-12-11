@@ -300,12 +300,14 @@ class IssueTracker:
     """Get the issue with the given ID."""
     raise NotImplementedError
 
-  def get_original_issue(self, issue_id):
+  def get_original_issue(self, issue_id, seen_issue_ids=None):
     """Retrieve the original issue object traversing the list of duplicates."""
     # Caller might pass |issue_id| as int, so change it to str so that
     # circular chain checks in loop actually work.
     original_issue_id = str(issue_id)
-    seen_issue_ids = []
+    seen_issue_ids = [str(i) for i in seen_issue_ids] if seen_issue_ids else []
+    if original_issue_id in seen_issue_ids:
+      return None
     while True:
       original_issue = self.get_issue(original_issue_id)
       if not original_issue:

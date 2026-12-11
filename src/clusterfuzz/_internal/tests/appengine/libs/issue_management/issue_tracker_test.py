@@ -153,6 +153,23 @@ class GetOriginalIssueTest(unittest.TestCase):
     self.assertEqual(6, self.issue_tracker.get_original_issue(5).id)
     self.assertEqual(5, self.issue_tracker.get_original_issue(6).id)
 
+  def test_circular_merge_with_seen_issue_ids(self):
+    """Test pre-seeded seen_issue_ids stops before re-fetching the start issue."""
+    with mock.patch.object(
+        self.issue_tracker, 'get_issue',
+        wraps=self.issue_tracker.get_issue) as mock_get_issue:
+      self.assertEqual(
+          6,
+          self.issue_tracker.get_original_issue(6, seen_issue_ids=['5']).id)
+      mock_get_issue.assert_called_once_with('6')
+
+    with mock.patch.object(
+        self.issue_tracker, 'get_issue',
+        wraps=self.issue_tracker.get_issue) as mock_get_issue:
+      self.assertIsNone(
+          self.issue_tracker.get_original_issue(4, seen_issue_ids=['4']))
+      mock_get_issue.assert_not_called()
+
 
 class IssueTrackerPolicyTest(unittest.TestCase):
   """Tests for IssueTrackerPolicy non_accountable_ccs parsing and validation."""

@@ -15,6 +15,7 @@
 
 from dataclasses import dataclass
 import os
+import posixpath
 import re
 
 from clusterfuzz._internal.metrics import logs
@@ -125,14 +126,20 @@ def get_device_path(local_path):
 
 def get_local_path(device_path):
   """Returns local path for the given device path."""
-  if not device_path.startswith(android.constants.DEVICE_FUZZING_DIR + '/'):
+  if (not isinstance(device_path, str) or not device_path or
+      '\x00' in device_path or '\\' in device_path):
+    logs.error('Bad device path: ' + repr(device_path))
+    return None
+
+  device_root = posixpath.normpath(android.constants.DEVICE_FUZZING_DIR)
+  normalized = posixpath.normpath(device_path)
+  if not normalized.startswith(device_root + '/'):
     logs.error('Bad device path: ' + device_path)
     return None
 
+  rel_path = normalized[len(device_root) + 1:]
   root_directory = environment.get_root_directory()
-  return os.path.join(
-      root_directory,
-      os.path.relpath(device_path, android.constants.DEVICE_FUZZING_DIR))
+  return os.path.join(root_directory, *rel_path.split('/'))
 
 
 def is_testcase_deprecated(platform_id=None):

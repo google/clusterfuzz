@@ -15,6 +15,7 @@
 
 import datetime
 import unittest
+from unittest import mock
 import urllib.parse
 
 import flask
@@ -29,6 +30,7 @@ from clusterfuzz._internal.issue_management.monorail import \
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
 from handlers import download
+from libs import auth
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -632,3 +634,123 @@ class DownloadTest(unittest.TestCase):
         self.fuzzed_key,
         testcase_id=self.testcase.key.id(),
         expect_filename=expect_filename)
+
+  def test_unauthorized_user_download_reuses_cached_issue(self):
+    """Ensure download reuses issue fetched by can_user_access_testcase."""
+    self.mock.is_oss_fuzz.return_value = True
+    cached_issue = mock.MagicMock()
+    cached_issue.is_unrestricted = True
+    cached_issue.labels = issue_tracker.LabelStore([])
+    cached_issue.closed_time = None
+
+    def populate_cache(unused_testcase, issue_cache=None):
+      if issue_cache is not None:
+        issue_cache['1337'] = cached_issue
+      return False
+
+    self.mock.can_user_access_testcase.side_effect = populate_cache
+    self._test_download(
+        testcase_id=self.testcase.key.id(),
+        expect_filename='clusterfuzz-testcase-minimized-1.ext')
+    self.mock.get_issue_tracker_for_testcase.assert_not_called()
+
+  def test_non_public_and_non_minimized_skip_issue_tracker_read(self):
+    """Ensure non-minimized blobs and internal deployments skip issue reads."""
+    self.mock.get_user_email.return_value = ''
+    self.mock.is_oss_fuzz.return_value = False
+    self.mock.is_chromium.return_value = False
+    self._test_download(
+        testcase_id=self.testcase.key.id(),
+        expect_status=302,
+        expect_blob=False)
+    self.mock.get_issue_tracker_for_testcase.assert_not_called()
+
+    self.mock.is_oss_fuzz.return_value = True
+    self._test_download(
+        self.fuzzed_key,
+        testcase_id=self.testcase.key.id(),
+        expect_status=302,
+        expect_blob=False)
+    self.mock.get_issue_tracker_for_testcase.assert_not_called()
+
+
+@test_utils.with_cloud_emulators('datastore')
+class DownloadIssueTrackerReadCountTest(unittest.TestCase):
+  """End-to-end tests verifying /download makes at most one issue read."""
+
+  def setUp(self):
+    self.minimized_key = 'minimized'
+    self.fuzzed_key = 'fuzzed'
+    self.testcase = data_types.Testcase(
+        minimized_keys=self.minimized_key,
+        fuzzed_keys=self.fuzzed_key,
+        bug_information='1337')
+    self.testcase.put()
+
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.is_chromium',
+        'clusterfuzz._internal.base.utils.is_oss_fuzz',
+        'clusterfuzz._internal.config.db_config.get',
+        'clusterfuzz._internal.google_cloud_utils.blobs.get_blob_info',
+        'libs.access.has_access',
+        'libs.auth.get_current_user',
+        'libs.gcs.get_signed_url',
+        'clusterfuzz._internal.issue_management.issue_tracker_utils.'
+        'get_issue_tracker_for_testcase',
+    ])
+    self.mock.is_chromium.return_value = False
+    self.mock.is_oss_fuzz.return_value = True
+    self.mock.get.return_value = data_types.Config(
+        relax_testcase_restrictions=True)
+    self.mock.has_access.return_value = False
+    self.mock.get_current_user.return_value = None
+    self.mock.get_signed_url.side_effect = (
+        lambda b, p: 'https://SIGNED_URL?path=' + p)
+    self.mock.get_blob_info.side_effect = (
+        lambda key: storage.GcsBlobInfo('blobs-bucket', key, 'file.ext', 1337))
+
+    self.mock_issue = mock.MagicMock()
+    self.mock_issue.is_unrestricted = True
+    self.mock_issue.labels = issue_tracker.LabelStore([])
+    self.mock_issue.closed_time = None
+    self.mock_issue.merged_into = None
+    self.mock_issue.ccs = []
+    self.mock_issue.collaborators = []
+    self.mock_issue.assignee = ''
+    self.mock_issue.reporter = ''
+
+    self.mock_tracker = mock.MagicMock()
+    self.mock_tracker.get_issue.return_value = self.mock_issue
+    self.mock.get_issue_tracker_for_testcase.return_value = self.mock_tracker
+
+    flaskapp = flask.Flask('testflask')
+    flaskapp.add_url_rule('/download', view_func=download.Handler.as_view(''))
+    self.app = webtest.TestApp(flaskapp)
+
+  def test_anonymous_download_fetches_issue_once(self):
+    """Anonymous /download makes no issue read before the public check."""
+    resp = self.app.get(
+        '/download?testcase_id=%s' % self.testcase.key.id(), expect_errors=True)
+    self.assertEqual(302, resp.status_int)
+    self.assertIn('SIGNED_URL', resp.location)
+    self.mock_tracker.get_issue.assert_called_once_with('1337')
+
+  def test_signed_in_unauthorized_download_fetches_issue_once(self):
+    """Signed-in unauthorized /download reuses the access-check issue read."""
+    self.mock.get_current_user.return_value = auth.User(
+        'other@example.com', email_verified=True)
+    resp = self.app.get(
+        '/download?testcase_id=%s' % self.testcase.key.id(), expect_errors=True)
+    self.assertEqual(302, resp.status_int)
+    self.assertIn('SIGNED_URL', resp.location)
+    self.mock_tracker.get_issue.assert_called_once_with('1337')
+
+  def test_signed_in_unauthorized_download_does_not_refetch_none_issue(self):
+    """Signed-in unauthorized /download does not re-fetch on None (404/429)."""
+    self.mock.get_current_user.return_value = auth.User(
+        'other@example.com', email_verified=True)
+    self.mock_tracker.get_issue.return_value = None
+    resp = self.app.get(
+        '/download?testcase_id=%s' % self.testcase.key.id(), expect_errors=True)
+    self.assertEqual(403, resp.status_int)
+    self.mock_tracker.get_issue.assert_called_once_with('1337')
