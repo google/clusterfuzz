@@ -58,6 +58,14 @@ PROGRESSION_RETRY_METADATA_KEYS = (
     f'{PROGRESSION_RETRY_TASK_NAME}_retry',
     f'{PROGRESSION_BAD_MIN_BUILD_RETRY_TASK_NAME}_retry',
 )
+STUCK_RETRY_STAGE_KEY = 'retry_stuck_task_stage'
+STUCK_RETRY_ATTEMPT_COUNT_KEY = 'retry_stuck_task_attempt_count'
+STUCK_RETRY_LAST_ATTEMPT_TIME_KEY = 'retry_stuck_task_last_attempt_time'
+STUCK_RETRY_METADATA_KEYS = (
+    STUCK_RETRY_STAGE_KEY,
+    STUCK_RETRY_ATTEMPT_COUNT_KEY,
+    STUCK_RETRY_LAST_ATTEMPT_TIME_KEY,
+)
 
 # Default task queue names for various job types. These will be different for
 # different platforms with the platform name added as suffix later.
@@ -1266,7 +1274,10 @@ def redo_testcase(testcase, tasks, user_email):
     testcase.minimized_keys = ''
     testcase.set_metadata('redo_minimize', True, update_testcase=False)
     metadata_keys_to_clear += [
-        'env', 'current_minimization_phase_attempts', 'minimization_phase'
+        'env',
+        'current_minimization_phase_attempts',
+        'minimization_phase',
+        *STUCK_RETRY_METADATA_KEYS,
     ]
 
     # If this testcase was archived during minimization, update the state.
@@ -1275,7 +1286,11 @@ def redo_testcase(testcase, tasks, user_email):
   if regression:
     task_list.append('regression')
     testcase.regression = ''
-    metadata_keys_to_clear += ['last_regression_min', 'last_regression_max']
+    metadata_keys_to_clear += [
+        'last_regression_min',
+        'last_regression_max',
+        *STUCK_RETRY_METADATA_KEYS,
+    ]
 
   if progression:
     task_list.append('progression')
@@ -1289,6 +1304,7 @@ def redo_testcase(testcase, tasks, user_email):
         'last_progression_max',
         'last_tested_revision',
         *PROGRESSION_RETRY_METADATA_KEYS,
+        *STUCK_RETRY_METADATA_KEYS,
     ]
 
   if impact:

@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for tasks."""
+import datetime
 import os
 import tempfile
 import unittest
@@ -1237,3 +1238,25 @@ class RedoTestcaseProgressionRetryResetTest(unittest.TestCase):
     self.assertIsNone(updated.get_metadata('progression_retry'))
     self.assertIsNone(updated.get_metadata('progression_bad_min_build_retry'))
     self.assertIsNone(updated.get_metadata('potentially_flaky'))
+
+  def test_redo_clears_stuck_retry_metadata(self):
+    """Tests redoing minimize, regression, or progression clears retry state."""
+    for task_name in ('minimize', 'regression', 'progression'):
+      with self.subTest(task=task_name):
+        testcase = test_utils.create_generic_testcase()
+        testcase.job_type = 'linux_asan_app'
+        testcase.set_metadata(
+            tasks.STUCK_RETRY_STAGE_KEY, task_name, update_testcase=False)
+        testcase.set_metadata(
+            tasks.STUCK_RETRY_ATTEMPT_COUNT_KEY, 3, update_testcase=False)
+        testcase.set_metadata(
+            tasks.STUCK_RETRY_LAST_ATTEMPT_TIME_KEY,
+            datetime.datetime(2026, 12, 3, 10, 0, 0),
+            update_testcase=False)
+        testcase.put()
+
+        tasks.redo_testcase(testcase, [task_name], 'sheriff@example.com')
+
+        updated = testcase.key.get()
+        for key in tasks.STUCK_RETRY_METADATA_KEYS:
+          self.assertIsNone(updated.get_metadata(key))

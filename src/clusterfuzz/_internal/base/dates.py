@@ -13,10 +13,21 @@
 # limitations under the License.
 """Date or time helper functions."""
 
+import datetime
 import time
+from typing import Any
 
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.system import environment
+
+
+def normalize_utc_naive(value: Any) -> datetime.datetime | None:
+  """Normalizes a datetime value to naive UTC if valid."""
+  if not isinstance(value, datetime.datetime):
+    return None
+  if value.tzinfo is None or value.tzinfo.utcoffset(value) is None:
+    return value.replace(tzinfo=None)
+  return value.astimezone(datetime.timezone.utc).replace(tzinfo=None)
 
 
 def initialize_timezone_from_environment():
