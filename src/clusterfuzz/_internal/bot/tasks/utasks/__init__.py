@@ -479,6 +479,13 @@ def uworker_main(input_download_url) -> None:
     set_uworker_env(uworker_input.uworker_env)
     uworker_input.uworker_env.clear()
     task_utils.reset_task_stage_env()
+    if (uworker_input.HasField('preprocess_start_time') and
+        uworker_input.preprocess_start_time.seconds > 0):
+      upload_expiration = (
+          uworker_input.preprocess_start_time.ToSeconds() +
+          storage.SIGNED_URL_EXPIRATION_MINUTES * 60)
+      environment.set_value('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP',
+                            upload_expiration)
 
     logs.info('Starting HTTP server.')
     _start_web_server_if_needed(uworker_input.job_type)

@@ -27,10 +27,12 @@ from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot.tasks import utasks
 from clusterfuzz._internal.bot.tasks.utasks import analyze_task
+from clusterfuzz._internal.google_cloud_utils import storage
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import monitor
 from clusterfuzz._internal.metrics import monitoring_metrics
 from clusterfuzz._internal.protos import uworker_msg_pb2
+from clusterfuzz._internal.system import environment
 from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
 
@@ -415,6 +417,62 @@ class UworkerMainTest(unittest.TestCase):
     self.assertEqual(
         monitoring_metrics.UTASK_SUBTASK_WAIT_DURATION_SECS.get(metric_labels)
         .count, 0)
+
+  def _run_uworker_main_and_capture_upload_expiration(
+      self, preprocess_start_secs=None):
+    """Runs uworker_main and returns upload expiration timestamps seen in main."""
+    self.mock.is_running_on_swarming.return_value = True
+    uworker_input_kwargs = {
+        'job_type': 'job_type-value',
+        'uworker_env': self.UWORKER_ENV,
+        'uworker_output_upload_url': self.UWORKER_OUTPUT_UPLOAD_URL,
+    }
+    if preprocess_start_secs is not None:
+      uworker_input_kwargs['preprocess_start_time'] = timestamp_pb2.Timestamp(
+          seconds=preprocess_start_secs)
+    self.mock.download_and_deserialize_uworker_input.return_value = (
+        uworker_msg_pb2.Input(**uworker_input_kwargs))
+
+    observed_expirations = []
+
+    def fake_utask_main(unused_uworker_input):
+      observed_expirations.append(
+          environment.get_value('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'))
+      return uworker_msg_pb2.Output(crash_time=70.1)
+
+    self.module.utask_main.side_effect = fake_utask_main
+    utasks.uworker_main('http://input')
+    return observed_expirations
+
+  def test_uworker_main_sets_upload_expiration_and_reset_clears_it(self):
+    """Sets UWORKER_UPLOAD_EXPIRATION_TIMESTAMP before utask_main and clears on reset."""
+    preprocess_start_secs = 1700000000
+
+    observed_expirations = self._run_uworker_main_and_capture_upload_expiration(
+        preprocess_start_secs=preprocess_start_secs)
+
+    expected_expiration = (
+        preprocess_start_secs + storage.SIGNED_URL_EXPIRATION_MINUTES * 60)
+    self.assertEqual([expected_expiration], observed_expirations)
+    self.assertEqual(
+        expected_expiration,
+        environment.get_value('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'))
+
+    task_utils.reset_task_stage_env()
+    self.assertIsNone(
+        environment.get_value('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'))
+
+  def test_uworker_main_clears_stale_upload_expiration_without_preprocess_start(
+      self):
+    """Clears stale UWORKER_UPLOAD_EXPIRATION_TIMESTAMP when preprocess_start_time is unset."""
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = '999999'
+
+    observed_expirations = self._run_uworker_main_and_capture_upload_expiration(
+    )
+
+    self.assertEqual([None], observed_expirations)
+    self.assertIsNone(
+        environment.get_value('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'))
 
 
 class GetUtaskModuleTest(unittest.TestCase):

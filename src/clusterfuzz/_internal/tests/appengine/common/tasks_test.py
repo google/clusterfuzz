@@ -550,6 +550,7 @@ class GetTaskTimeoutAndDeadlineTest(unittest.TestCase):
     self.mock.time.return_value = 100000.0
     os.environ.pop('TASK_LEASE_SECONDS', None)
     os.environ.pop('TASK_NAME', None)
+    os.environ.pop('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP', None)
 
   def test_get_task_lease_timeout_falls_back_to_command_duration(self):
     """Falls back to command duration when TASK_LEASE_SECONDS is unset."""
@@ -602,3 +603,55 @@ class GetTaskTimeoutAndDeadlineTest(unittest.TestCase):
     os.environ['TASK_LEASE_SECONDS'] = '43200'
     self.assertEqual(start + 43200 - buffer_secs,
                      tasks.get_task_completion_deadline())
+
+  def test_get_task_completion_deadline_caps_at_upload_expiration_on_uworker(
+      self):
+    """Caps completion deadline at UWORKER_UPLOAD_EXPIRATION_TIMESTAMP minus buffer."""
+    start = 100000.0
+    self.mock.time.return_value = start
+    buffer_secs = 90 * 60
+    one_hour = 60 * 60
+
+    # Regression (24h) with 0h queue wait uses start + 24h - 90m.
+    os.environ['TASK_LEASE_SECONDS'] = str(24 * one_hour)
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(start +
+                                                            24 * one_hour)
+    self.assertEqual(start + 24 * one_hour - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    # Regression (24h) with 3h queue wait caps at upload_expiration - 90m.
+    upload_expiration = start - 3 * one_hour + 24 * one_hour
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(upload_expiration)
+    self.assertEqual(upload_expiration - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    # Minimize (6h) with 3h queue wait still uses start + 6h - 90m.
+    os.environ['TASK_LEASE_SECONDS'] = str(6 * one_hour)
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(upload_expiration)
+    self.assertEqual(start + 6 * one_hour - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+  def test_get_task_completion_deadline_without_upload_expiration(self):
+    """Uses start + lease_timeout - buffer when UWORKER_UPLOAD_EXPIRATION_TIMESTAMP is unset."""
+    start = 100000.0
+    self.mock.time.return_value = start
+    buffer_secs = 90 * 60
+    one_hour = 60 * 60
+
+    os.environ['TASK_LEASE_SECONDS'] = str(24 * one_hour)
+    os.environ.pop('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP', None)
+    self.assertEqual(start + 24 * one_hour - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+  def test_get_task_completion_deadline_already_expired_after_long_wait(self):
+    """Returns past deadline when upload_expiration minus buffer is earlier than start."""
+    start = 100000.0
+    self.mock.time.return_value = start
+    buffer_secs = 90 * 60
+    upload_expiration = start + 30 * 60
+
+    os.environ['TASK_LEASE_SECONDS'] = str(24 * 60 * 60)
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(upload_expiration)
+    deadline = tasks.get_task_completion_deadline()
+    self.assertEqual(upload_expiration - buffer_secs, deadline)
+    self.assertLess(deadline, start)

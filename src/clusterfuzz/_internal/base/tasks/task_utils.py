@@ -110,6 +110,6 @@ def get_task_execution_event_data(
 
 def reset_task_stage_env() -> None:
   """Helper to unset env vars before a task stage."""
-  unset_vars = ['TASK_COMMENTS']
+  unset_vars = ['TASK_COMMENTS', 'UWORKER_UPLOAD_EXPIRATION_TIMESTAMP']
   for var in unset_vars:
     os.environ.pop(var, None)
