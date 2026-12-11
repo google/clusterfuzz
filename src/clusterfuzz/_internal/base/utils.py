@@ -260,11 +260,22 @@ def filter_file_list(file_list):
   return filtered_file_list
 
 
-def find_binary_path(app_directory, binary_file_subpath):
-  """Find the path to a binary given the app directory and the file name.
+def find_binary_by_relative_path(app_directory: str,
+                                 binary_file_subpath: str) -> str | None:
+  """Finds a binary matching ``binary_file_subpath`` under ``app_directory``.
 
-  This is necessary as cov files are created in the root app directory, and we
-  need a way to find the corresponding binary to symbolize addresses."""
+  Checks ``<app_directory>/<binary_file_subpath>`` first, then walks
+  ``app_directory`` for a path ending with ``/<binary_file_subpath>``. Unlike
+  ``find_binary_path``, does not fall back to matching by filename alone.
+
+  Args:
+    app_directory: Root directory to search.
+    binary_file_subpath: Relative path to match (e.g.
+      ``lib.unstripped/foo.so``).
+
+  Returns:
+    Path to the matching binary if found, otherwise ``None``.
+  """
   binary_path = os.path.join(app_directory, binary_file_subpath)
   if os.path.exists(binary_path):
     # Common case: the binary exists in the root directory.
@@ -279,6 +290,18 @@ def find_binary_path(app_directory, binary_file_subpath):
       file_path = os.path.join(root, filename)
       if file_path.endswith(binary_file_subpath_with_sep):
         return file_path
+
+  return None
+
+
+def find_binary_path(app_directory, binary_file_subpath):
+  """Find the path to a binary given the app directory and the file name.
+
+  This is necessary as cov files are created in the root app directory, and we
+  need a way to find the corresponding binary to symbolize addresses."""
+  binary_path = find_binary_by_relative_path(app_directory, binary_file_subpath)
+  if binary_path:
+    return binary_path
 
   # Otherwise, do a search for the filename.
   binary_filename = os.path.basename(binary_file_subpath)
