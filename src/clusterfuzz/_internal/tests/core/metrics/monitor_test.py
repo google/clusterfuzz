@@ -366,7 +366,7 @@ class FlushMetricsTest(unittest.TestCase):
     return [ts.metric.type.removeprefix(prefix) for ts in batch]
 
   def test_flush_clears_cumulative_metrics_and_keeps_gauges(self):
-    """Test that cumulative metrics are cleared on flush while gauges remain."""
+    """Test that idle cumulative metrics are evicted on the next flush while gauges remain."""
     counter = monitor.CounterMetric('c', 'desc', field_spec=None)
     dist = monitor.CumulativeDistributionMetric(
         'd',
@@ -388,16 +388,24 @@ class FlushMetricsTest(unittest.TestCase):
     first_counter_ts = next(
         ts for ts in self.uploaded_batches[0] if ts.metric.type.endswith('/c'))
     self.assertEqual(1, first_counter_ts.points[0].value.int64_value)
+    # Cumulative metrics remain in the store until the next idle flush.
+    self.assertEqual(1, monitor.metrics_store().get(counter, None).value)
+    self.assertEqual(1, monitor.metrics_store().get(dist, None).value.count)
 
-    # Second flush with no updates should only emit the gauge.
+    # Second flush with no updates evicts idle cumulative metrics and only
+    # emits the gauge.
     self.uploaded_batches.clear()
     self.mock_time.advance(10.0)
     monitor._flush_metrics()
 
     self.assertEqual(1, len(self.uploaded_batches))
     self.assertEqual(['g'], self._uploaded_types(self.uploaded_batches[0]))
+    with self.assertRaises(KeyError):
+      monitor.metrics_store().get(counter, None)
+    with self.assertRaises(KeyError):
+      monitor.metrics_store().get(dist, None)
 
-    # Updating the counter after clearing starts a fresh cumulative interval.
+    # Updating the counter after eviction starts a fresh cumulative interval.
     counter.increment_by(3)
     self.uploaded_batches.clear()
     self.mock_time.advance(10.0)
@@ -411,6 +419,40 @@ class FlushMetricsTest(unittest.TestCase):
     self.assertEqual(3, updated_counter_ts.points[0].value.int64_value)
     self.assertGreater(updated_counter_ts.points[0].interval.start_time,
                        first_counter_ts.points[0].interval.end_time)
+
+  def test_active_metric_not_evicted_across_flushes(self):
+    """Test that a metric updated between flushes keeps its cumulative series."""
+    counter = monitor.CounterMetric('c', 'desc', field_spec=None)
+    counter.increment()
+    initial_start_time = monitor.metrics_store().get(counter, None).start_time
+
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    first_point = self.uploaded_batches[0][0].points[0]
+    self.assertEqual(1, first_point.value.int64_value)
+
+    # Update before the next flush: metric should not be evicted or reset.
+    counter.increment_by(3)
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    second_point = self.uploaded_batches[0][0].points[0]
+    self.assertEqual(4, second_point.value.int64_value)
+    self.assertEqual(
+        int(initial_start_time),
+        int(second_point.interval.start_time.timestamp()))
+
+    # Next flush with no updates evicts the counter and uploads nothing.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual([], self.uploaded_batches)
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
 
   def test_flush_retains_metrics_on_upload_failure(self):
     """Test that failed uploads keep metrics in the store for the next flush."""
@@ -435,7 +477,8 @@ class FlushMetricsTest(unittest.TestCase):
     self.assertEqual(initial_start_time, stored_counter.start_time)
     self.assertEqual(1, monitor.metrics_store().get(dist, None).value.count)
 
-    # Next flush succeeds and clears the cumulative metrics.
+    # Next flush succeeds; metrics stay in the store until the following idle
+    # flush.
     self.mock_client.create_time_series.side_effect = (
         lambda name, time_series: self.uploaded_batches.append(
             list(time_series)))
@@ -445,10 +488,54 @@ class FlushMetricsTest(unittest.TestCase):
     self.assertEqual(1, len(self.uploaded_batches))
     self.assertEqual({'c', 'd'},
                      set(self._uploaded_types(self.uploaded_batches[0])))
+    self.assertEqual(2, monitor.metrics_store().get(counter, None).value)
+    self.assertEqual(1, monitor.metrics_store().get(dist, None).value.count)
+
+    # Following idle flush evicts both metrics and uploads nothing.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual([], self.uploaded_batches)
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
+
+  def test_flush_failure_after_prior_flush_does_not_evict_updated_metric(self):
+    """Test that a failed flush does not leave stale flushed keys that evict updates."""
+    counter = monitor.CounterMetric('c', 'desc', field_spec=None)
+    counter.increment()
+
+    # Flush 1 succeeds.
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual(1, self.uploaded_batches[0][0].points[0].value.int64_value)
+
+    # Update counter, then Flush 2 fails.
+    counter.increment()
+    self.uploaded_batches.clear()
+    self.mock_client.create_time_series.side_effect = RuntimeError('rpc error')
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+    self.assertEqual([], self.uploaded_batches)
+
+    # Flush 3 succeeds and must still upload the updated value (not evict it).
+    self.mock_client.create_time_series.side_effect = (
+        lambda name, time_series: self.uploaded_batches.append(
+            list(time_series)))
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual(2, self.uploaded_batches[0][0].points[0].value.int64_value)
+
+    # Flush 4 (idle) evicts the counter.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+    self.assertEqual([], self.uploaded_batches)
     self.assertEqual([], list(monitor.metrics_store().iter_store()))
 
   def test_flush_partial_batch_failure(self):
-    """Test that succeeded batches are cleared while failed batches remain."""
+    """Test that succeeded batches are evicted on the next idle flush while failed batches retry."""
     counter = monitor.CounterMetric(
         'c', 'desc', field_spec=[monitor.StringField('k')])
     counter.increment({'k': '1'})
@@ -470,15 +557,34 @@ class FlushMetricsTest(unittest.TestCase):
     with patch.object(monitor, 'MAX_TIME_SERIES_PER_CALL', 2):
       monitor._flush_metrics()
 
-    # Batch 1 (2 items) cleared; batch 2 (1 item) retained.
+    # Batch 1 (2 items) uploaded; batch 2 (1 item) failed. All remain in store
+    # until the next flush.
     self.assertEqual(1, len(self.uploaded_batches))
     self.assertEqual(2, len(self.uploaded_batches[0]))
-    remaining = list(monitor.metrics_store().iter_store())
-    self.assertEqual(1, len(remaining))
-    self.assertEqual({'k': '3'}, remaining[0][1].labels)
+    self.assertEqual(1, monitor.metrics_store().get(counter, {'k': '3'}).value)
+
+    # Next flush evicts batch 1 items and retries only batch 2 ('k': '3').
+    self.uploaded_batches.clear()
+    self.mock_client.create_time_series.side_effect = (
+        lambda name, time_series: self.uploaded_batches.append(
+            list(time_series)))
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual(1, len(self.uploaded_batches))
+    self.assertEqual(1, len(self.uploaded_batches[0]))
+    self.assertEqual('3', self.uploaded_batches[0][0].metric.labels['k'])
+
+    # Following idle flush evicts 'k': '3' and uploads nothing.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual([], self.uploaded_batches)
+    self.assertEqual([], list(monitor.metrics_store().iter_store()))
 
   def test_flush_preserves_metrics_modified_during_upload(self):
-    """Test that a metric updated during upload is not cleared."""
+    """Test that a metric updated during upload is not evicted on the next flush."""
     counter = monitor.CounterMetric('c', 'desc', field_spec=None)
     counter.increment()
     initial_start_time = monitor.metrics_store().get(counter, None).start_time
@@ -500,8 +606,7 @@ class FlushMetricsTest(unittest.TestCase):
     self.assertEqual(4, stored.value)
     self.assertEqual(initial_start_time, stored.start_time)
 
-    # Next flush (without concurrent update) uploads 4 with same start_time
-    # and clears it.
+    # Next flush (without concurrent update) uploads 4 with same start_time.
     self.uploaded_batches.clear()
     self.mock_client.create_time_series.side_effect = (
         lambda name, time_series: self.uploaded_batches.append(
@@ -514,6 +619,13 @@ class FlushMetricsTest(unittest.TestCase):
     self.assertEqual(4, point.value.int64_value)
     self.assertEqual(
         int(initial_start_time), int(point.interval.start_time.timestamp()))
+
+    # Following idle flush evicts the counter and uploads nothing.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(10.0)
+    monitor._flush_metrics()
+
+    self.assertEqual([], self.uploaded_batches)
     self.assertEqual([], list(monitor.metrics_store().iter_store()))
 
   def test_flush_skips_metrics_with_start_time_gte_end_time(self):
@@ -527,12 +639,20 @@ class FlushMetricsTest(unittest.TestCase):
     self.assertEqual([], self.uploaded_batches)
     self.assertEqual(1, monitor.metrics_store().get(counter, None).value)
 
-    # Advancing time allows the metric to flush and be cleared.
+    # Advancing time allows the metric to flush.
     self.mock_time.advance(1.0)
     monitor._flush_metrics()
 
     self.assertEqual(1, len(self.uploaded_batches))
     self.assertEqual(1, self.uploaded_batches[0][0].points[0].value.int64_value)
+    self.assertEqual(1, monitor.metrics_store().get(counter, None).value)
+
+    # Following idle flush evicts the counter and uploads nothing.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(1.0)
+    monitor._flush_metrics()
+
+    self.assertEqual([], self.uploaded_batches)
     self.assertEqual([], list(monitor.metrics_store().iter_store()))
 
   def test_reset_start_time_respects_min_reset_gap(self):
@@ -542,6 +662,12 @@ class FlushMetricsTest(unittest.TestCase):
 
     self.mock_time.advance(10.0)  # t = 110.0
     monitor._flush_metrics()
+    self.assertEqual(1, len(self.uploaded_batches))
+
+    # Idle flush evicts the counter while preserving last_flush_end_time=110.0.
+    self.uploaded_batches.clear()
+    monitor._flush_metrics()
+    self.assertEqual([], self.uploaded_batches)
     self.assertEqual([], list(monitor.metrics_store().iter_store()))
 
     # Simulate coarse clock or NTP step-back (t = 109.0 < last_flush_end 110.0).
@@ -562,6 +688,12 @@ class FlushMetricsTest(unittest.TestCase):
     self.mock_time.advance(2.0)  # t = 111.0
     monitor._flush_metrics()
     self.assertEqual(1, len(self.uploaded_batches))
+
+    # Following idle flush evicts the counter.
+    self.uploaded_batches.clear()
+    self.mock_time.advance(1.0)
+    monitor._flush_metrics()
+    self.assertEqual([], self.uploaded_batches)
     self.assertEqual([], list(monitor.metrics_store().iter_store()))
 
 

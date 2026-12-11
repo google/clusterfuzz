@@ -125,6 +125,7 @@ def _flush_metrics():
   flushed_non_gauge_keys = []
   end_time = time.time()
   try:
+    _metrics_store.clear_flushed_keys()
     time_series = []
     keys = []
     for key, (metric, labels, start_time, value) in _metrics_store.iter_store():
@@ -157,7 +158,7 @@ def _flush_metrics():
       logs.error(f'Failed to flush metrics: {e}')
   finally:
     if flushed_non_gauge_keys:
-      _metrics_store.clear_flushed_keys(flushed_non_gauge_keys, end_time)
+      _metrics_store.mark_flushed_keys(flushed_non_gauge_keys, end_time)
 
 
 _on_sigterm_callbacks = []
@@ -285,6 +286,7 @@ class _MetricsStore:
   def __init__(self):
     self._store = {}
     self._dirty = set()
+    self._flushed_keys = set()
     self._last_flush_end_time = 0.0
     self._lock = threading.RLock()
 
@@ -306,12 +308,17 @@ class _MetricsStore:
       self._dirty.clear()
       yield from self._store.items()
 
-  def clear_flushed_keys(self, key_list: Iterable, end_time: float):
+  def mark_flushed_keys(self, key_list: Iterable, end_time: float):
     with self._lock:
       self._last_flush_end_time = max(self._last_flush_end_time, end_time)
-      for key in key_list:
+      self._flushed_keys = set(key_list)
+
+  def clear_flushed_keys(self):
+    with self._lock:
+      for key in self._flushed_keys:
         if key not in self._dirty and key in self._store:
           del self._store[key]
+      self._flushed_keys.clear()
 
   def get(self, metric, labels):
     """Get the stored value for the metric."""
@@ -351,6 +358,7 @@ class _MetricsStore:
     with self._lock:
       self._store.clear()
       self._dirty.clear()
+      self._flushed_keys.clear()
       self._last_flush_end_time = 0.0
 
 
