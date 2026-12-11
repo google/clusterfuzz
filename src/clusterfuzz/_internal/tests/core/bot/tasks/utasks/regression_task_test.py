@@ -1490,3 +1490,164 @@ class UtaskPostprocessTest(unittest.TestCase):
 
     self.mock.create_blame_task_if_needed.assert_called()
     self.mock.create_impact_task_if_needed.assert_called()
+
+  def test_zero_progress_timeout_retries_with_exponential_backoff(self):
+    """Verifies zero-progress timeouts retry with exponential backoff."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.set_metadata('last_regression_min', 36, update_testcase=False)
+    testcase.set_metadata('last_regression_max', 68, update_testcase=False)
+    testcase.put()
+    testcase_id = str(testcase.key.id())
+
+    output = uworker_msg_pb2.Output(
+        uworker_input=uworker_msg_pb2.Input(
+            testcase_id=testcase_id,
+            module_name=regression_task.__name__,
+            job_type='foo_job',
+        ),
+        error_type=uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR,
+        error_message='Timed out.',
+        regression_task_output=uworker_msg_pb2.RegressionTaskOutput(
+            last_regression_min=36,
+            last_regression_max=68,
+        ),
+    )
+
+    regression_task.utask_postprocess(output)
+    updated = testcase.key.get()
+    self.assertEqual(1, updated.get_metadata('regression_timeout_attempts'))
+    self.assertEqual('', updated.regression)
+    self.mock.add_task.assert_called_once_with(
+        'regression', testcase_id, 'foo_job', wait_time=1800)
+
+    self.mock.add_task.reset_mock()
+    regression_task.utask_postprocess(output)
+    updated = testcase.key.get()
+    self.assertEqual(2, updated.get_metadata('regression_timeout_attempts'))
+    self.assertEqual('', updated.regression)
+    self.mock.add_task.assert_called_once_with(
+        'regression', testcase_id, 'foo_job', wait_time=3600)
+
+    self.mock.add_task.reset_mock()
+    regression_task.utask_postprocess(output)
+    updated = testcase.key.get()
+    self.assertEqual(3, updated.get_metadata('regression_timeout_attempts'))
+    self.assertEqual('', updated.regression)
+    self.mock.add_task.assert_called_once_with(
+        'regression', testcase_id, 'foo_job', wait_time=7200)
+
+  def test_zero_progress_timeout_without_output_first_attempt_retries_with_backoff(
+      self):
+    """Verifies entry-level timeout without output retries with 30m backoff."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.set_metadata('last_regression_min', 36, update_testcase=False)
+    testcase.set_metadata('last_regression_max', 68, update_testcase=False)
+    testcase.put()
+    testcase_id = str(testcase.key.id())
+
+    output = uworker_msg_pb2.Output(
+        uworker_input=uworker_msg_pb2.Input(
+            testcase_id=testcase_id,
+            module_name=regression_task.__name__,
+            job_type='foo_job',
+        ),
+        error_type=uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR,
+        error_message='Timed out before starting regression search.',
+    )
+
+    regression_task.utask_postprocess(output)
+
+    updated = testcase.key.get()
+    self.assertEqual(1, updated.get_metadata('regression_timeout_attempts'))
+    self.assertEqual(36, updated.get_metadata('last_regression_min'))
+    self.assertEqual(68, updated.get_metadata('last_regression_max'))
+    self.assertEqual('', updated.regression)
+    self.mock.add_task.assert_called_once_with(
+        'regression', testcase_id, 'foo_job', wait_time=1800)
+
+  def test_zero_progress_timeout_without_output_caps_and_marks_na(self):
+    """Verifies zero-progress timeout after max attempts marks regression NA."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.set_metadata('last_regression_min', 36, update_testcase=False)
+    testcase.set_metadata('last_regression_max', 68, update_testcase=False)
+    testcase.set_metadata(
+        'regression_timeout_attempts', 3, update_testcase=False)
+    testcase.put()
+    testcase_id = str(testcase.key.id())
+
+    output = uworker_msg_pb2.Output(
+        uworker_input=uworker_msg_pb2.Input(
+            testcase_id=testcase_id,
+            module_name=regression_task.__name__,
+            job_type='foo_job',
+        ),
+        error_type=uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR,
+        error_message='Timed out before starting regression search.',
+    )
+
+    regression_task.utask_postprocess(output)
+
+    updated = testcase.key.get()
+    self.assertEqual('NA', updated.regression)
+    self.assertIsNone(updated.get_metadata('regression_timeout_attempts'))
+    self.assertEqual(36, updated.get_metadata('last_regression_min'))
+    self.assertEqual(68, updated.get_metadata('last_regression_max'))
+    self.mock.add_task.assert_not_called()
+
+  def test_progress_timeout_resets_timeout_attempts_counter(self):
+    """Verifies timeout making bisect progress clears timeout attempts counter."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.set_metadata('last_regression_min', 36, update_testcase=False)
+    testcase.set_metadata('last_regression_max', 68, update_testcase=False)
+    testcase.set_metadata(
+        'regression_timeout_attempts', 2, update_testcase=False)
+    testcase.put()
+    testcase_id = str(testcase.key.id())
+
+    output = uworker_msg_pb2.Output(
+        uworker_input=uworker_msg_pb2.Input(
+            testcase_id=testcase_id,
+            module_name=regression_task.__name__,
+            job_type='foo_job',
+        ),
+        error_type=uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR,
+        error_message='Timed out.',
+        regression_task_output=uworker_msg_pb2.RegressionTaskOutput(
+            last_regression_min=44,
+            last_regression_max=68,
+        ),
+    )
+
+    regression_task.utask_postprocess(output)
+
+    updated = testcase.key.get()
+    self.assertIsNone(updated.get_metadata('regression_timeout_attempts'))
+    self.assertEqual(44, updated.get_metadata('last_regression_min'))
+    self.assertEqual(68, updated.get_metadata('last_regression_max'))
+    self.mock.add_task.assert_called_once_with('regression', testcase_id,
+                                               'foo_job')
+
+  def test_success_clears_timeout_attempts_counter(self):
+    """Verifies completing regression clears regression_timeout_attempts."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.set_metadata(
+        'regression_timeout_attempts', 2, update_testcase=False)
+    testcase.put()
+
+    output = uworker_msg_pb2.Output(
+        uworker_input=uworker_msg_pb2.Input(
+            testcase_id=str(testcase.key.id()),
+            module_name=regression_task.__name__,
+        ),
+        error_type=uworker_msg_pb2.ErrorType.NO_ERROR,
+        regression_task_output=uworker_msg_pb2.RegressionTaskOutput(
+            regression_range_start=13,
+            regression_range_end=37,
+        ),
+    )
+
+    regression_task.utask_postprocess(output)
+
+    updated = testcase.key.get()
+    self.assertEqual('13:37', updated.regression)
+    self.assertIsNone(updated.get_metadata('regression_timeout_attempts'))

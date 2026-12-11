@@ -1237,3 +1237,33 @@ class RedoTestcaseProgressionRetryResetTest(unittest.TestCase):
     self.assertIsNone(updated.get_metadata('progression_retry'))
     self.assertIsNone(updated.get_metadata('progression_bad_min_build_retry'))
     self.assertIsNone(updated.get_metadata('potentially_flaky'))
+
+
+@test_utils.with_cloud_emulators('datastore')
+class RedoTestcaseRegressionRetryResetTest(unittest.TestCase):
+  """Tests redo_testcase resets regression timeout retry metadata."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.base.tasks.add_task',
+    ])
+    data_types.Job(name='linux_asan_app', platform='LINUX').put()
+
+  def test_redo_regression_clears_timeout_attempts(self):
+    """Tests redoing regression clears bounds and timeout attempts counter."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.job_type = 'linux_asan_app'
+    testcase.regression = 'NA'
+    testcase.set_metadata('last_regression_min', 36, update_testcase=False)
+    testcase.set_metadata('last_regression_max', 68, update_testcase=False)
+    testcase.set_metadata(
+        'regression_timeout_attempts', 3, update_testcase=False)
+    testcase.put()
+
+    tasks.redo_testcase(testcase, ['regression'], 'sheriff@example.com')
+
+    updated = testcase.key.get()
+    self.assertEqual('', updated.regression)
+    self.assertIsNone(updated.get_metadata('last_regression_min'))
+    self.assertIsNone(updated.get_metadata('last_regression_max'))
+    self.assertIsNone(updated.get_metadata('regression_timeout_attempts'))
