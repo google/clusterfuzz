@@ -4263,8 +4263,13 @@ class StackAnalyzerTestcase(unittest.TestCase):
     )
 
   def test_check_failure_chrome_win_module_prefix_and_hex_offset(self):
-    """Tests Windows CHECK stacktraces with module! prefixes and hex offsets."""
-    data = self._read_test_data('check_failure_chrome_win_module_prefix.txt')
+    """Tests Windows CHECK stacktraces with module! prefixes and hex offsets
+    when no ASan report follows."""
+    full_data = self._read_test_data(
+        'check_failure_chrome_win_module_prefix.txt')
+    data = full_data.split(
+        '\n=================================================================\n',
+        1)[0]
     expected_type = 'CHECK failure'
     expected_address = ''
     expected_state = ('spec == recanonicalized.spec() in gurl_fuzzer.cc\n'
@@ -4434,3 +4439,79 @@ class StackAnalyzerTestcase(unittest.TestCase):
     self.assertEqual(
         [(f.module_name, f.function_name) for f in parsed.frames[0]],
         [('my_fuzzer', 'Foo::operator!='), (None, 'operator!=')])
+
+  def test_check_failure_chrome_win_prefers_asan_report(self):
+    """Tests that a following ASan report overrides Chromium's Windows stack."""
+    data = self._read_test_data('check_failure_chrome_win_module_prefix.txt')
+    expected_type = 'CHECK failure'
+    expected_address = ''
+    expected_state = ('spec == recanonicalized.spec() in gurl_fuzzer.cc\n'
+                      'absl::cleanup_internal::Storage<`lambda\n'
+                      'absl::Cleanup<absl::cleanup_internal::Tag,`lambda\n')
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, data, False)
+
+    parsed = StackParser().parse(data)
+    self.assertEqual(len(parsed.frames), 1)
+    self.assertEqual(
+        parsed.frames[0][0].function_name,
+        'logging::LogMessage::HandleFatal(unsigned __int64, class '
+        'std::__Cr::basic_string<char, struct std::__Cr::char_traits<char>, '
+        'class std::__Cr::allocator<char>> const &) const')
+
+  def test_check_failure_chrome_win_fallback_when_asan_report_incomplete(self):
+    """Tests fallback to Chromium's Windows stack when ASan has no usable
+    frames, is parsed unsymbolized, or precedes a later crash."""
+    chrome_win_stack = (
+        '[1124/191655.767:FATAL:url\\gurl_fuzzer.cc:32] '
+        'Check failed: spec == recanonicalized.spec();\n'
+        '\tgurl_fuzzer!CheckIdempotency [0x7ff7c1a81530+530] '
+        '(url\\gurl_fuzzer.cc:32)\n'
+        '\tgurl_fuzzer!LLVMFuzzerTestOneInput [0x7ff7c1a8223e+42e] '
+        '(url\\gurl_fuzzer.cc:48)\n')
+    expected_fallback_state = (
+        'spec == recanonicalized.spec() in gurl_fuzzer.cc\n'
+        'CheckIdempotency\ngurl_fuzzer.cc\n')
+    truncated_asan = (
+        chrome_win_stack +
+        '==3396==ERROR: AddressSanitizer: breakpoint on unknown address '
+        '0x7ff7c1c55582\n'
+        '==3396==ABORTING\n')
+    parsed = StackParser().parse(truncated_asan)
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
+
+    unsymbolized_asan = (
+        chrome_win_stack +
+        '==3396==ERROR: AddressSanitizer: breakpoint on unknown address '
+        '0x7ff7c1c55582\n'
+        '    #0 0x7ff7c1c55581  '
+        '(c:\\clusterfuzz\\bot\\builds\\foo\\gurl_fuzzer.exe+0x1401d5581)\n'
+        '    #1 0x7ffa9ee3dd36  '
+        '(C:\\Windows\\System32\\KERNEL32.DLL+0x18000dd36)\n'
+        '==3396==ABORTING\n')
+    parsed = StackParser(symbolized=False).parse(unsymbolized_asan)
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
+    parsed = StackParser(symbolized=True).parse(unsymbolized_asan)
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
+
+    all_ignored_asan = (
+        chrome_win_stack +
+        '==3396==ERROR: AddressSanitizer: breakpoint on unknown address '
+        '0x7ff7c1c55582\n'
+        '    #0 0x7ff7c1c53a68 in logging::LogMessage::Flush(void) '
+        'C:\\src\\base\\logging.cc:897:1\n'
+        '    #1 0x7ffa9ee3dd36 in BaseThreadInitThunk+0x13 '
+        '(C:\\Windows\\System32\\KERNEL32.DLL+0x18000dd36)\n'
+        '==3396==ABORTING\n')
+    parsed = StackParser().parse(all_ignored_asan)
+    self.assertEqual(parsed.crash_state, expected_fallback_state)
+
+    earlier_asan_then_security_check = (
+        '==100==ERROR: AddressSanitizer: breakpoint on unknown address 0x1\n'
+        '    #0 0x1234 in EarlierFrame earlier.cc:1\n'
+        '==100==ABORTING\n'
+        '[1124/191655.767:FATAL:foo.cc(10)] Security CHECK failed: ok.\n'
+        '\tmy_fuzzer!CheckCaller [0x7ff7c1a81530+530] (foo.cc:10)\n')
+    parsed = StackParser().parse(earlier_asan_then_security_check)
+    self.assertEqual(parsed.crash_type, 'Security CHECK failure')
+    self.assertEqual(parsed.crash_state, 'ok in foo.cc\nCheckCaller\n')
