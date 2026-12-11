@@ -16,6 +16,7 @@
 
 from clusterfuzz._internal.issue_management import issue_tracker_utils
 from handlers import base_handler
+from libs import access
 from libs import helpers
 
 
@@ -24,7 +25,13 @@ class Handler(base_handler.Handler):
 
   def get(self, testcase_id=None):
     """Redirect user to the correct URL."""
-    testcase = helpers.get_testcase(testcase_id)
+    # The redirect target embeds the bug identifier, which is confidential for
+    # an embargoed security testcase (see the explicit suppression in
+    # crash_query.py).  `helpers.get_testcase` only checks that the testcase
+    # exists; it performs no access check, so resolving through it disclosed
+    # the identifier of any testcase to an unauthenticated caller.
+    testcase = access.check_access_and_get_testcase(testcase_id)
+
     issue_url = helpers.get_or_exit(
         lambda: issue_tracker_utils.get_issue_url(testcase),
         'Issue tracker for testcase (id=%s) is not found.' % testcase_id,
