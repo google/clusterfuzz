@@ -131,6 +131,7 @@ def _reschedule_progression_task(testcase: data_types.Testcase,
 def handle_progression_timeout(uworker_output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Job has exceeded the deadline. Recreate the task to pick up where we left
   off."""
+  # TODO(ibarba): Add retry cap and backoff for zero-work timeouts.
   testcase_id = uworker_output.uworker_input.testcase_id
   job_type = uworker_output.uworker_input.job_type
   testcase = data_handler.get_testcase_by_id(testcase_id)
@@ -709,6 +710,12 @@ def utask_preprocess(testcase_id, job_type, uworker_env):
 def find_fixed_range(uworker_input):
   """Attempt to find the revision range where a testcase was fixed."""
   deadline = tasks.get_task_completion_deadline()
+  if time.time() >= deadline:
+    logs.info('Timed out before starting progression search.')
+    return uworker_msg_pb2.Output(  # pylint: disable=no-member
+        error_type=uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,  # pylint: disable=no-member
+        error_message='Timed out before starting progression search.')
+
   testcase = uworker_io.entity_from_protobuf(uworker_input.testcase,
                                              data_types.Testcase)
   job_type = uworker_input.job_type
