@@ -82,6 +82,9 @@ def _save_current_fixed_range_indices(testcase, uworker_output):
   if task_output.HasField('last_progression_max'):
     last_progression_max = task_output.last_progression_max
 
+  if last_progression_min is None and last_progression_max is None:
+    return
+
   testcase.set_metadata(
       'last_progression_min', last_progression_min, update_testcase=False)
   testcase.set_metadata(
@@ -739,6 +742,9 @@ def find_fixed_range(uworker_input):
   raw_max_revision = testcase.get_metadata('last_progression_max')
   min_revision = build_manager.parse_revision_metadata(raw_min_revision)
   max_revision = build_manager.parse_revision_metadata(raw_max_revision)
+  has_invalid_saved_bounds = (
+      (raw_min_revision is not None and min_revision is None) or
+      (raw_max_revision is not None and max_revision is None))
   testing_latest_revision = max_revision is None
   progression_task_output = uworker_msg_pb2.ProgressionTaskOutput(  # pylint: disable=no-member
       clear_min_max_metadata=False,
@@ -841,6 +847,10 @@ def find_fixed_range(uworker_input):
       issue_metadata=issue_metadata,
       progression_task_output=progression_task_output)
   if min_error is not None:
+    is_timeout = (
+        min_error.error_type == uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT)  # pylint: disable=no-member
+    if is_timeout and not has_invalid_saved_bounds:
+      min_error.progression_task_output.clear_min_max_metadata = False
     return min_error
 
   last_progression_min = None
@@ -917,6 +927,9 @@ def find_fixed_range(uworker_input):
     progression_task_output.last_progression_min = last_progression_min
   if last_progression_max is not None:
     progression_task_output.last_progression_max = last_progression_max
+  if (last_progression_min is None and last_progression_max is None and
+      not has_invalid_saved_bounds):
+    progression_task_output.clear_min_max_metadata = False
   return uworker_msg_pb2.Output(  # pylint: disable=no-member
       error_message=error_message,
       issue_metadata=json.dumps(issue_metadata),

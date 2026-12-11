@@ -1365,6 +1365,70 @@ class ProgressionRescheduleGuardTest(unittest.TestCase):
     self.assertFalse(bool(updated.get_metadata('progression_pending')))
     self.assertIsNone(updated.get_metadata('progression_retry'))
 
+  def test_timeout_with_zero_progress_preserves_last_progression_min_max(self):
+    """Tests zero-progress timeout preserves last_progression_min and max."""
+    data_types.Job(name='active_job_type', platform='LINUX').put()
+    self.testcase.set_metadata(
+        'last_progression_min', 120, update_testcase=False)
+    self.testcase.set_metadata(
+        'last_progression_max', 180, update_testcase=False)
+    self.testcase.put()
+    uworker_input = uworker_msg_pb2.Input(
+        module_name=progression_task.__name__,
+        testcase_id=str(self.testcase.key.id()),
+        job_type='active_job_type',
+        progression_task_input=self.progression_task_input)
+    output = uworker_msg_pb2.Output(
+        uworker_input=uworker_input,
+        progression_task_output=uworker_msg_pb2.ProgressionTaskOutput(
+            clear_min_max_metadata=False),
+        error_type=uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,
+        error_message='Timed out, current range r120:r180')
+
+    with mock.patch('clusterfuzz._internal.base.tasks.add_task') as mock_add:
+      progression_task.utask_postprocess(output)
+      mock_add.assert_called_once_with(
+          'progression',
+          str(self.testcase.key.id()),
+          'active_job_type',
+          wait_time=None)
+
+    updated = data_handler.get_testcase_by_id(self.testcase.key.id())
+    self.assertEqual(120, updated.get_metadata('last_progression_min'))
+    self.assertEqual(180, updated.get_metadata('last_progression_max'))
+
+  def test_timeout_without_progression_task_output_preserves_saved_metadata(
+      self):
+    """Tests PROGRESSION_TIMEOUT without task output preserves saved metadata."""
+    data_types.Job(name='active_job_type', platform='LINUX').put()
+    self.testcase.set_metadata(
+        'last_progression_min', 120, update_testcase=False)
+    self.testcase.set_metadata(
+        'last_progression_max', 180, update_testcase=False)
+    self.testcase.put()
+    uworker_input = uworker_msg_pb2.Input(
+        module_name=progression_task.__name__,
+        testcase_id=str(self.testcase.key.id()),
+        job_type='active_job_type',
+        progression_task_input=self.progression_task_input)
+    output = uworker_msg_pb2.Output(
+        uworker_input=uworker_input,
+        error_type=uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,
+        error_message='Timed out before starting progression search.')
+
+    with mock.patch('clusterfuzz._internal.base.tasks.add_task') as mock_add:
+      progression_task.utask_postprocess(output)
+      mock_add.assert_called_once_with(
+          'progression',
+          str(self.testcase.key.id()),
+          'active_job_type',
+          wait_time=None)
+
+    self.mock.delete_blob.assert_called_once_with('blob_name')
+    updated = data_handler.get_testcase_by_id(self.testcase.key.id())
+    self.assertEqual(120, updated.get_metadata('last_progression_min'))
+    self.assertEqual(180, updated.get_metadata('last_progression_max'))
+
 
 @test_utils.with_cloud_emulators('datastore')
 class FindFixedRangeBadMinRevisionAndErrorTest(unittest.TestCase):
@@ -2153,3 +2217,107 @@ class FindFixedRangeBadMinRevisionAndErrorTest(unittest.TestCase):
     self.assertEqual([200, 100, 102, 103], tested_revisions)
     self.assertEqual(uworker_msg_pb2.ErrorType.PROGRESSION_BAD_BUILD,
                      output.error_type)
+
+  def test_resumed_timeout_with_zero_bisect_progress_preserves_saved_metadata(
+      self):
+    """Tests zero-iteration resumed timeout leaves clear_min_max_metadata False."""
+    self.testcase.set_metadata(
+        'last_progression_min', 120, update_testcase=False)
+    self.testcase.set_metadata(
+        'last_progression_max', 180, update_testcase=False)
+    self.testcase.put()
+    self.mock.get_task_completion_deadline.return_value = 100.0
+    self.mock.get_revisions_list.return_value = [100, 120, 150, 180, 200]
+    tested_revisions = []
+
+    def fake_setup(revision, fuzz_target=None):  # pylint: disable=unused-argument
+      tested_revisions.append(revision)
+      return True
+
+    self.mock.setup_build.side_effect = fake_setup
+    self.mock.check_for_bad_build.side_effect = (
+        lambda job_type, rev: uworker_msg_pb2.BuildData(
+            revision=rev, is_bad_build=False))
+    self.mock.test_for_crash_with_retries.side_effect = (
+        lambda *args, **kwargs: self._crashing_result()
+        if tested_revisions[-1] == 120 else self._clean_result())
+
+    with mock.patch(
+        'time.time',
+        side_effect=lambda: 200.0 if 120 in tested_revisions else 50.0):
+      output = progression_task.find_fixed_range(self._make_input())
+
+    self.assertEqual([180, 120], tested_revisions)
+    self.assertEqual(uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,
+                     output.error_type)
+    self.assertFalse(output.progression_task_output.clear_min_max_metadata)
+    self.assertFalse(
+        output.progression_task_output.HasField('last_progression_min'))
+    self.assertFalse(
+        output.progression_task_output.HasField('last_progression_max'))
+
+  def test_resumed_timeout_during_min_skip_forward_preserves_saved_metadata(
+      self):
+    """Tests timeout during min skip-forward preserves valid saved metadata."""
+    self.testcase.set_metadata(
+        'last_progression_min', 120, update_testcase=False)
+    self.testcase.set_metadata(
+        'last_progression_max', 180, update_testcase=False)
+    self.testcase.put()
+    self.mock.get_task_completion_deadline.return_value = 100.0
+    self.mock.get_revisions_list.return_value = [100, 120, 130, 180, 200]
+    tested_revisions = []
+
+    def fake_setup(revision, fuzz_target=None):  # pylint: disable=unused-argument
+      tested_revisions.append(revision)
+      return True
+
+    self.mock.setup_build.side_effect = fake_setup
+    self.mock.check_for_bad_build.side_effect = (
+        lambda job_type, rev: uworker_msg_pb2.BuildData(
+            revision=rev, is_bad_build=rev == 120))
+    self.mock.test_for_crash_with_retries.return_value = self._clean_result()
+
+    with mock.patch(
+        'time.time',
+        side_effect=lambda: 200.0 if 120 in tested_revisions else 50.0):
+      output = progression_task.find_fixed_range(self._make_input())
+
+    self.assertEqual([180, 120], tested_revisions)
+    self.assertEqual(uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,
+                     output.error_type)
+    self.assertFalse(output.progression_task_output.clear_min_max_metadata)
+
+  def test_resumed_timeout_with_corrupt_saved_bounds_clears_metadata(self):
+    """Tests timeout with corrupt saved bounds keeps clear_min_max_metadata True."""
+    self.testcase.crash_revision = 100
+    self.testcase.set_metadata(
+        'last_progression_min', 'invalid', update_testcase=False)
+    self.testcase.set_metadata(
+        'last_progression_max', 180, update_testcase=False)
+    self.testcase.put()
+    self.mock.get_task_completion_deadline.return_value = 100.0
+    self.mock.get_revisions_list.return_value = [100, 150, 180, 200]
+    tested_revisions = []
+
+    def fake_setup(revision, fuzz_target=None):  # pylint: disable=unused-argument
+      tested_revisions.append(revision)
+      return True
+
+    self.mock.setup_build.side_effect = fake_setup
+    self.mock.check_for_bad_build.side_effect = (
+        lambda job_type, rev: uworker_msg_pb2.BuildData(
+            revision=rev, is_bad_build=False))
+    self.mock.test_for_crash_with_retries.side_effect = (
+        lambda *args, **kwargs: self._crashing_result()
+        if tested_revisions[-1] == 100 else self._clean_result())
+
+    with mock.patch(
+        'time.time',
+        side_effect=lambda: 200.0 if 100 in tested_revisions else 50.0):
+      output = progression_task.find_fixed_range(self._make_input())
+
+    self.assertEqual([180, 100], tested_revisions)
+    self.assertEqual(uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,
+                     output.error_type)
+    self.assertTrue(output.progression_task_output.clear_min_max_metadata)
