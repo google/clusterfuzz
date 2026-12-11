@@ -82,3 +82,36 @@ class FilterLogOutputTest(unittest.TestCase):
         logger.filter_log_output(
             'I/EXT4-fs (loop25)(  781): '
             'mounted filesystem without journal. Opts: (null)'))
+
+  def test_preserves_apk_offset_on_normalized_android_frames(self):
+    """Preserves (offset 0x...) on Android pc frames while stripping metadata."""
+    raw_log = ('F/DEBUG   ( 1234):       #00 pc 0000000000003234  '
+               '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk '
+               '(offset 0x1100) (BuildId: 3d729b7b2fd2ea9b)\n'
+               'F/chromium( 1234):       #01 pc 0x0000000000000234  '
+               '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk '
+               '(offset 0x2A00)\n')
+
+    actual = logger.filter_log_output(raw_log)
+
+    self.assertEqual(
+        '--------- DEBUG (1234):\n'
+        '    #0 0x0000000000003234 '
+        '(/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk'
+        '+0x0000000000003234) (offset 0x1100)\n'
+        '--------- chromium (1234):\n'
+        '    #1 0x0000000000000234 '
+        '(/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk'
+        '+0x0000000000000234) (offset 0x2A00)\n', actual)
+
+  def test_omits_apk_offset_on_standard_so_frames(self):
+    """Standard Android pc frames without (offset 0x...) remain unchanged."""
+    raw_log = ('F/DEBUG   ( 1234):       #00 pc 0000000000001234  '
+               '/system/lib64/libc.so (abort+164) (BuildId: abcdef)\n')
+
+    actual = logger.filter_log_output(raw_log)
+
+    self.assertEqual(
+        '--------- DEBUG (1234):\n'
+        '    #0 0x0000000000001234 (/system/lib64/libc.so+0x0000000000001234)\n',
+        actual)

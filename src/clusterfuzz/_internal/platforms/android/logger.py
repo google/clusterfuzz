@@ -20,6 +20,8 @@ from clusterfuzz._internal.metrics import logs
 
 from . import adb
 
+_APK_OFFSET_REGEX = re.compile(r'\(offset\s+(0x[0-9a-fA-F]+)\)')
+
 
 def clear_log():
   """Clear log."""
@@ -84,12 +86,15 @@ def filter_log_output(output):
       if not frame_address.startswith('0x'):
         frame_address = '0x%s' % frame_address
 
-      # Separate out the function argument.
+      # Separate out the function argument while preserving any APK mmap offset.
+      offset_match = _APK_OFFSET_REGEX.search(frame_binary)
       frame_binary = (frame_binary.split(' '))[0]
 
       # Normalize line into the same sanitizer tool format.
       filtered_line = ('    #%d %s (%s+%s)' % (frame_no, frame_address,
                                                frame_binary, frame_address))
+      if offset_match:
+        filtered_line += ' (offset %s)' % offset_match.group(1)
 
     # Process Chrome crash stack frames and convert into sanitizer format.
     # Stack frames don't have paranthesis around frame binary and address, so
