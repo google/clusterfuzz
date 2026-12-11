@@ -759,6 +759,106 @@ class StackAnalyzerTestcase(unittest.TestCase):
                                   expected_state, expected_stacktrace,
                                   expected_security_flag)
 
+  def test_assert_libcxx_hardening(self):
+    """Tests libc++ hardening assertions across platforms and path formats."""
+    environment.set_value('ASSERTS_HAVE_SECURITY_IMPLICATION', False)
+
+    # Linux UBSan ABRT with bare header name and 'libc++ Hardening' prefix.
+    linux_data = (
+        'array:268: libc++ Hardening assertion __n < _Size failed: '
+        'out-of-bounds access in std::array<T, N>\n'
+        'UndefinedBehaviorSanitizer:DEADLYSIGNAL\n'
+        '==365==ERROR: UndefinedBehaviorSanitizer: ABRT on unknown address '
+        '0x05390000016d (pc 0x7b5f0cc8bbec bp 0x7ffc50a44e20 '
+        'sp 0x7ffc50a44de0 T365)\n'
+        '    #0 0x7b5f0cc8bbec in abort stdlib/abort.c:79:7\n'
+        '    #1 0x55ae976343e7 in CPDF_CalRGB::GetRGB() '
+        '../../third_party/pdfium/core/cpdf_colorspace.cpp:10\n'
+        '    #2 0x55ae9763044a in CPDF_Color::GetRGB() '
+        '../../third_party/pdfium/core/cpdf_color.cpp:126:19\n'
+        '    #3 0x55ae97630186 in CPDF_Color::GetColorRef() '
+        '../../third_party/pdfium/core/cpdf_color.cpp:104:51\n')
+    self._validate_get_crash_data(
+        linux_data,
+        expected_type='ASSERT',
+        expected_address='',
+        expected_state=('out-of-bounds access in std::array<T, N>\n'
+                        'CPDF_CalRGB::GetRGB\n'
+                        'CPDF_Color::GetRGB\n'),
+        expected_stacktrace=linux_data,
+        expected_security_flag=False,
+    )
+
+    # Windows libFuzzer deadly signal with bare header name.
+    windows_data = (
+        'string_view:436: libc++ Hardening assertion __n <= size() failed: '
+        "remove_suffix() can't remove more than size()\n"
+        '==4488== ERROR: libFuzzer: deadly signal\n'
+        '    #0 0x7ff612683aaa in JsInProcessFuzzer::Fuzz(unsigned char const*)'
+        r' C:\b\src\chrome\test\fuzzing\js_in_process_fuzzer.cc:42'
+        '\n'
+        '    #1 0x7ff612684bbb in InProcessFuzzer::DoFuzz()'
+        r' C:\b\src\chrome\test\fuzzing\in_process_fuzzer.cc:99'
+        '\n')
+    self._validate_get_crash_data(
+        windows_data,
+        expected_type='ASSERT',
+        expected_address='',
+        expected_state=("remove_suffix() can't remove more than size()\n"
+                        'JsInProcessFuzzer::Fuzz\n'
+                        'InProcessFuzzer::DoFuzz\n'),
+        expected_stacktrace=windows_data,
+        expected_security_flag=False,
+    )
+
+    # Path and wording variants: Windows drive/backslash, POSIX path, legacy
+    # wording without 'libc++ Hardening', and failure messages containing
+    # 'failed:'.
+    variants = [
+        (
+            r'C:\src\third_party\libc++\include\vector:420: '
+            'libc++ Hardening assertion __n < size() failed: '
+            'vector[] index out of bounds',
+            'vector[] index out of bounds\n',
+        ),
+        (
+            r'..\..\third_party\libc++\include\vector:420: '
+            'assertion __n < size() failed: vector[] index out of bounds',
+            'vector[] index out of bounds\n',
+        ),
+        (
+            '../../third_party/libc++/src/include/__vector/vector.h:419: '
+            'libc++ Hardening assertion __n < size() failed: '
+            'vector[] index out of bounds',
+            'vector[] index out of bounds\n',
+        ),
+        (
+            'foo.h:10: libc++ Hardening assertion cond failed: '
+            'inner check failed: out of range',
+            'inner check failed: out of range\n',
+        ),
+    ]
+    for assert_line, expected_state in variants:
+      with self.subTest(line=assert_line):
+        parsed = StackParser().parse(assert_line + '\n')
+        self.assertEqual(parsed.crash_type, 'ASSERT')
+        self.assertEqual(parsed.crash_state, expected_state)
+
+    # ASan global-variable string descriptions containing a libc++ assertion
+    # literal must not overwrite the actual ASan crash type.
+    asan_global_str_data = (
+        '==123==ERROR: AddressSanitizer: global-buffer-overflow on address '
+        '0x555555551234 at pc 0x555555550001 bp 0x7fff0000 sp 0x7fff0000\n'
+        'READ of size 4 at 0x555555551234 thread T0\n'
+        '    #0 0x555555550001 in Foo::Bar() foo.cc:10\n'
+        '0x555555551234 is located 0 bytes inside of global variable '
+        "'.str.42' defined in 'foo.cc' (0x555555551234) of size 90\n"
+        "  '.str.42' is ascii string 'string:1759: libc++ Hardening assertion "
+        "__n <= size() failed: index out of bounds'\n")
+    parsed = StackParser().parse(asan_global_str_data)
+    self.assertEqual(parsed.crash_type, 'Global-buffer-overflow\nREAD 4')
+    self.assertEqual(parsed.crash_state, 'Foo::Bar\n')
+
   def test_stack_filtering(self):
     """Test ignore lists and stack frame filtering."""
     data = self._read_test_data('stack_filtering.txt')
