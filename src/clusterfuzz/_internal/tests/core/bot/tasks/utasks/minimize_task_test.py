@@ -26,6 +26,8 @@ from clusterfuzz._internal.bot.minimizer import errors as minimizer_errors
 from clusterfuzz._internal.bot.tasks import setup
 from clusterfuzz._internal.bot.tasks.utasks import minimize_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
+from clusterfuzz._internal.crash_analysis import \
+    crash_result as crash_result_lib
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.google_cloud_utils import blobs
@@ -457,6 +459,129 @@ class UTaskPostprocessTest(unittest.TestCase):
     minimize_task.utask_postprocess(uworker_output)
     self.assertFalse(self.mock.finalize_testcase.called)
 
+  @mock.patch('clusterfuzz._internal.base.tasks.add_task')
+  def test_zero_work_deadline_exceeded_reschedules_without_consuming_attempts(
+      self, mock_add_task):
+    """Tests zero-work deadline exceeded reschedules without using attempts."""
+    testcase = data_types.Testcase(fuzzed_keys='NA', minimized_keys='')
+    testcase.set_metadata(
+        'minimization_phase',
+        minimize_task.MinimizationPhase.MAIN_FILE,
+        update_testcase=False)
+    testcase.set_metadata(
+        'minimization_deadline_exceeded_attempts', 3, update_testcase=False)
+    testcase.put()
+    minimize_task_input = uworker_msg_pb2.MinimizeTaskInput(
+        testcase_blob_name='testcase_blob_name',
+        stacktrace_blob_name='stacktrace_blob_name')
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='job_type',
+        testcase_id=str(testcase.key.id()),
+        minimize_task_input=minimize_task_input,
+        testcase=uworker_io.entity_to_protobuf(testcase))
+    uworker_output = uworker_msg_pb2.Output(
+        uworker_input=uworker_input,
+        minimize_task_output=uworker_msg_pb2.MinimizeTaskOutput(),
+        error_type=uworker_msg_pb2.ErrorType.
+        MINIMIZE_DEADLINE_EXCEEDED_IN_MAIN_FILE_PHASE,
+        error_message='Timed out before starting minimization phases.')
+
+    minimize_task.utask_postprocess(uworker_output)
+
+    self.mock.finalize_testcase.assert_not_called()
+    self.mock.delete_blob.assert_has_calls(
+        [mock.call('testcase_blob_name'),
+         mock.call('stacktrace_blob_name')])
+    mock_add_task.assert_called_once_with('minimize', str(testcase.key.id()),
+                                          'job_type')
+    updated = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertEqual(
+        3, updated.get_metadata('minimization_deadline_exceeded_attempts'))
+    self.assertEqual(minimize_task.MinimizationPhase.MAIN_FILE,
+                     updated.get_metadata('minimization_phase'))
+    self.assertEqual('', updated.minimized_keys)
+
+  @mock.patch('clusterfuzz._internal.base.tasks.add_task')
+  def test_gesture_timeout_increments_attempts_and_preserves_phase(
+      self, mock_add_task):
+    """Tests gesture timeout increments attempts and keeps phase at GESTURES."""
+    testcase = data_types.Testcase(gestures=['click', 'scroll'])
+    testcase.set_metadata(
+        'minimization_phase',
+        minimize_task.MinimizationPhase.GESTURES,
+        update_testcase=False)
+    testcase.put()
+    minimize_task_input = uworker_msg_pb2.MinimizeTaskInput(
+        testcase_blob_name='testcase_blob_name',
+        stacktrace_blob_name='stacktrace_blob_name')
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='job_type',
+        testcase_id=str(testcase.key.id()),
+        minimize_task_input=minimize_task_input,
+        testcase=uworker_io.entity_to_protobuf(testcase))
+    uworker_output = uworker_msg_pb2.Output(
+        uworker_input=uworker_input,
+        minimize_task_output=uworker_msg_pb2.MinimizeTaskOutput(
+            gestures=['click']),
+        error_type=uworker_msg_pb2.ErrorType.MINIMIZE_DEADLINE_EXCEEDED,
+        error_message='Timed out during gesture minimization.')
+
+    minimize_task.utask_postprocess(uworker_output)
+
+    mock_add_task.assert_called_once_with('minimize', str(testcase.key.id()),
+                                          'job_type')
+    updated = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertEqual(
+        1, updated.get_metadata('minimization_deadline_exceeded_attempts'))
+    self.assertEqual(minimize_task.MinimizationPhase.GESTURES,
+                     updated.get_metadata('minimization_phase'))
+    self.assertEqual(['click'], updated.gestures)
+
+  @mock.patch('clusterfuzz._internal.bot.tasks.task_creation.'
+              'create_postminimize_tasks')
+  @mock.patch('clusterfuzz._internal.base.tasks.add_task')
+  def test_gesture_timeout_at_max_attempts_skips_minimization(
+      self, mock_add_task, mock_create_postminimize_tasks):
+    """Tests gesture timeout at retry cap skips minimization without retrying."""
+    testcase = data_types.Testcase(
+        fuzzed_keys='NA', minimized_keys='', gestures=['click', 'scroll'])
+    testcase.set_metadata(
+        'minimization_phase',
+        minimize_task.MinimizationPhase.GESTURES,
+        update_testcase=False)
+    testcase.set_metadata(
+        'minimization_deadline_exceeded_attempts',
+        minimize_task.MAX_DEADLINE_EXCEEDED_ATTEMPTS,
+        update_testcase=False)
+    testcase.put()
+    minimize_task_input = uworker_msg_pb2.MinimizeTaskInput(
+        testcase_blob_name='testcase_blob_name',
+        stacktrace_blob_name='stacktrace_blob_name')
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='job_type',
+        testcase_id=str(testcase.key.id()),
+        minimize_task_input=minimize_task_input,
+        testcase=uworker_io.entity_to_protobuf(testcase))
+    uworker_output = uworker_msg_pb2.Output(
+        uworker_input=uworker_input,
+        minimize_task_output=uworker_msg_pb2.MinimizeTaskOutput(
+            gestures=['click']),
+        error_type=uworker_msg_pb2.ErrorType.MINIMIZE_DEADLINE_EXCEEDED,
+        error_message='Timed out during gesture minimization.')
+
+    minimize_task.utask_postprocess(uworker_output)
+
+    mock_add_task.assert_not_called()
+    mock_create_postminimize_tasks.assert_called_once()
+    updated = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertEqual('NA', updated.minimized_keys)
+    self.assertEqual(minimize_task.MinimizationPhase.GESTURES,
+                     updated.get_metadata('minimization_phase'))
+    self.assertEqual(
+        minimize_task.MAX_DEADLINE_EXCEEDED_ATTEMPTS,
+        updated.get_metadata('minimization_deadline_exceeded_attempts'))
+    self.assertEqual(['click'], updated.gestures)
+
 
 @test_utils.with_cloud_emulators('datastore')
 class UTaskMainTest(unittest.TestCase):
@@ -488,6 +613,139 @@ class UTaskMainTest(unittest.TestCase):
     uworker_output = minimize_task.utask_main(uworker_input)
     self.assertEqual(uworker_output.error_type,
                      uworker_msg_pb2.ErrorType.MINIMIZE_SETUP)
+
+  @mock.patch('clusterfuzz._internal.base.utils.'
+              'get_file_contents_with_fatal_error_on_failure')
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.minimize_task.minimize_gestures')
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.minimize_task.'
+      'check_for_initial_crash',
+      return_value=('state', False, [1.0]))
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.minimize_task.TestRunner.run',
+      return_value=crash_result_lib.CrashResult(1, 1.0, 'stack'))
+  @mock.patch(
+      'clusterfuzz._internal.base.tasks.get_task_completion_deadline',
+      return_value=100.0)
+  @mock.patch(
+      'clusterfuzz._internal.system.environment.is_engine_fuzzer_job',
+      return_value=False)
+  @mock.patch(
+      'clusterfuzz._internal.system.environment.is_libfuzzer_job',
+      return_value=False)
+  @mock.patch(
+      'clusterfuzz._internal.build_management.build_manager.check_app_path',
+      return_value=True)
+  @mock.patch(
+      'clusterfuzz._internal.build_management.build_manager.setup_build',
+      return_value=True)
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.setup.setup_testcase',
+      return_value=([], '/path', None))
+  def test_timeout_during_gestures_does_not_advance_phase_to_main_file(
+      self, mock_setup_testcase, mock_setup_build, mock_check_app_path,
+      mock_is_libfuzzer, mock_is_engine, mock_get_deadline, mock_run,
+      mock_check_initial_crash, mock_minimize_gestures, mock_get_file_contents):
+    """Tests gesture timeout returns without advancing phase to MAIN_FILE."""
+    del (mock_setup_testcase, mock_setup_build, mock_check_app_path,
+         mock_is_libfuzzer, mock_is_engine, mock_get_deadline, mock_run,
+         mock_check_initial_crash)
+    current_time = {'value': 50.0}
+
+    def fake_minimize_gestures(test_runner, testcase):
+      del test_runner, testcase
+      current_time['value'] = 200.0
+      return ['click']
+
+    mock_minimize_gestures.side_effect = fake_minimize_gestures
+    environment.set_value('CRASH_RETRIES', 1)
+    environment.set_value('WARMUP_TIMEOUT', 10)
+    environment.set_value('FUZZ_INPUTS', '/tmp/inputs')
+    testcase = data_types.Testcase(trusted=True, gestures=['click', 'scroll'])
+    testcase.put()
+    uworker_input = uworker_msg_pb2.Input(
+        testcase_id=str(testcase.key.id()),
+        job_type='job_type',
+        minimize_task_input=uworker_msg_pb2.MinimizeTaskInput(),
+        testcase=uworker_io.entity_to_protobuf(testcase))
+
+    with mock.patch('time.time', side_effect=lambda: current_time['value']):
+      output = minimize_task.utask_main(uworker_input)
+
+    self.assertEqual(uworker_msg_pb2.ErrorType.MINIMIZE_DEADLINE_EXCEEDED,
+                     output.error_type)
+    self.assertFalse(output.minimize_task_output.HasField('minimization_phase'))
+    self.assertEqual(['click'], list(output.minimize_task_output.gestures))
+    mock_get_file_contents.assert_not_called()
+
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.minimize_task.'
+              'store_minimized_testcase')
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.minimize_task.minimize_main_file')
+  @mock.patch('clusterfuzz._internal.bot.tasks.utasks.minimize_task.'
+              'check_for_initial_crash')
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.utasks.minimize_task.TestRunner.run',
+      return_value=crash_result_lib.CrashResult(1, 1.0, 'stack'))
+  @mock.patch(
+      'clusterfuzz._internal.base.tasks.get_task_completion_deadline',
+      return_value=100.0)
+  @mock.patch(
+      'clusterfuzz._internal.system.environment.is_engine_fuzzer_job',
+      return_value=False)
+  @mock.patch(
+      'clusterfuzz._internal.system.environment.is_libfuzzer_job',
+      return_value=False)
+  @mock.patch(
+      'clusterfuzz._internal.build_management.build_manager.check_app_path',
+      return_value=True)
+  @mock.patch(
+      'clusterfuzz._internal.build_management.build_manager.setup_build',
+      return_value=True)
+  @mock.patch(
+      'clusterfuzz._internal.bot.tasks.setup.setup_testcase',
+      return_value=([], '/path', None))
+  def test_post_warmup_expired_deadline_skips_phases_and_preserves_phase(
+      self, mock_setup_testcase, mock_setup_build, mock_check_app_path,
+      mock_is_libfuzzer, mock_is_engine, mock_get_deadline, mock_run,
+      mock_check_initial_crash, mock_minimize_main_file, mock_store_minimized):
+    """Tests post-warmup expired deadline skips phases and preserves phase."""
+    del (mock_setup_testcase, mock_setup_build, mock_check_app_path,
+         mock_is_libfuzzer, mock_is_engine, mock_get_deadline, mock_run)
+    current_time = {'value': 50.0}
+
+    def fake_initial_crash(*args, **kwargs):
+      del args, kwargs
+      current_time['value'] = 200.0
+      return ('state', False, [1.0])
+
+    mock_check_initial_crash.side_effect = fake_initial_crash
+    environment.set_value('CRASH_RETRIES', 1)
+    environment.set_value('WARMUP_TIMEOUT', 10)
+    environment.set_value('FUZZ_INPUTS', '/tmp/inputs')
+    testcase = data_types.Testcase(trusted=True, gestures=['click'])
+    testcase.set_metadata(
+        'minimization_phase',
+        minimize_task.MinimizationPhase.MAIN_FILE,
+        update_testcase=False)
+    testcase.put()
+    uworker_input = uworker_msg_pb2.Input(
+        testcase_id=str(testcase.key.id()),
+        job_type='job_type',
+        minimize_task_input=uworker_msg_pb2.MinimizeTaskInput(),
+        testcase=uworker_io.entity_to_protobuf(testcase))
+
+    with mock.patch('time.time', side_effect=lambda: current_time['value']):
+      output = minimize_task.utask_main(uworker_input)
+
+    self.assertEqual(
+        uworker_msg_pb2.ErrorType.MINIMIZE_DEADLINE_EXCEEDED_IN_MAIN_FILE_PHASE,
+        output.error_type)
+    self.assertFalse(output.minimize_task_output.HasField('minimization_phase'))
+    self.assertFalse(output.minimize_task_output.HasField('minimized_keys'))
+    mock_minimize_main_file.assert_not_called()
+    mock_store_minimized.assert_not_called()
 
 
 @test_utils.with_cloud_emulators('datastore')
