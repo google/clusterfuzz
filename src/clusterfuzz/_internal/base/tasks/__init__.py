@@ -1192,20 +1192,16 @@ def add_task(command,
   bulk_add_tasks([task], queue=queue)
 
 
-def get_task_lease_timeout(
-    command: str | None = None,
-    env: dict | None = None,
-) -> int:
+def get_task_lease_timeout(command: str | None = None) -> int:
   """Returns the task lease timeout in seconds.
 
   Args:
     command: Optional task command name.
-    env: Optional environment mapping to read TASK_LEASE_SECONDS from.
 
   Returns:
     The task lease timeout in seconds.
   """
-  lease_seconds = environment.get_value('TASK_LEASE_SECONDS', env=env)
+  lease_seconds = environment.get_value('TASK_LEASE_SECONDS')
   if (isinstance(lease_seconds,
                  (int, float)) and not isinstance(lease_seconds, bool) and
       math.isfinite(lease_seconds) and int(lease_seconds) > 0):

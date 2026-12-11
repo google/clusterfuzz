@@ -406,9 +406,8 @@ def update_environment_for_task(task_name: str, task_argument: str,
 
   # Update environment for the job.
   uworker_env = update_environment_for_job(environment_string)
-  lease_env = uworker_env if environment.is_tworker() else None
   uworker_env['TASK_LEASE_SECONDS'] = str(
-      tasks.get_task_lease_timeout(task_name, env=lease_env))
+      tasks.get_task_lease_timeout(task_name))
   uworker_env.update(task_env)
   return uworker_env, job_name
 
