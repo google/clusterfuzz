@@ -15,6 +15,7 @@
 
 import datetime
 import unittest
+from unittest import mock
 
 from clusterfuzz._internal.cron import grouper
 from clusterfuzz._internal.datastore import data_handler
@@ -866,3 +867,31 @@ class GrouperRejectionEventsTest(unittest.TestCase):
                          events.RejectionReason.GROUPER_OVERFLOW)
         count_rejection_events += 1
     self.assertEqual(5, count_rejection_events)
+
+  def test_failed_original_issue_lookup_cached_per_run(self):
+    """Test that failed get_original_issue lookups are cached for the run."""
+    tc1 = test_utils.create_generic_testcase()
+    tc1.bug_information = '1234'
+    tc1.crash_state = 'state_a'
+    tc1.put()
+
+    tc2 = test_utils.create_generic_testcase()
+    tc2.bug_information = '1234'
+    tc2.crash_state = 'state_b'
+    tc2.put()
+
+    mock_tracker = mock.MagicMock()
+    mock_tracker.project = 'oss-fuzz'
+    mock_tracker.get_original_issue.return_value = None
+
+    with mock.patch(
+        'clusterfuzz._internal.issue_management.issue_tracker_utils.'
+        'get_issue_tracker_for_testcase',
+        return_value=mock_tracker):
+      grouper.group_testcases()
+
+    mock_tracker.get_original_issue.assert_called_once_with(1234)
+    refreshed_1 = data_handler.get_testcase_by_id(tc1.key.id())
+    refreshed_2 = data_handler.get_testcase_by_id(tc2.key.id())
+    self.assertNotEqual(0, refreshed_1.group_id)
+    self.assertEqual(refreshed_1.group_id, refreshed_2.group_id)

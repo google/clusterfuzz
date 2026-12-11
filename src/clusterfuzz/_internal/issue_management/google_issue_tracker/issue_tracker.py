@@ -29,6 +29,7 @@ import urllib.parse
 
 from google.auth import exceptions
 import googleapiclient.http
+import httplib2
 
 from clusterfuzz._internal.issue_management import issue_tracker
 from clusterfuzz._internal.issue_management.google_issue_tracker import client
@@ -74,7 +75,7 @@ def _get_access_limit_from_labels(labels: issue_tracker.LabelStore):
 _EMAIL_REGEX = r'(?<![\w.\-+])[\w.\-+]+@[\w-]+(?:\.[\w-]+)+'
 
 
-class IssueTrackerError(Exception):
+class IssueTrackerError(issue_tracker.IssueTrackerError):
   """Base issue tracker error."""
 
 
@@ -82,7 +83,8 @@ class IssueTrackerNotFoundError(IssueTrackerError):
   """Not found error."""
 
 
-class IssueTrackerPermissionError(IssueTrackerError):
+class IssueTrackerPermissionError(IssueTrackerError,
+                                  issue_tracker.IssueTrackerPermissionError):
   """Permission error."""
 
 
@@ -1060,23 +1062,39 @@ class IssueTracker(issue_tracker.IssueTracker):
       self._client = client.build()
     return self._client
 
+  def _rebuild_http(self):
+    """Rebuilds the HTTP client and discovery client."""
+    try:
+      http = client.build_http()
+      self._client = client.build('issuetracker', http=http)
+      return http
+    except (exceptions.RefreshError, OSError, httplib2.HttpLib2Error,
+            exceptions.TransportError, client.HttpError) as e:
+      raise IssueTrackerError(str(e)) from e
+
   def _execute(self, request):
     """Executes a request."""
     http = None
-    for _ in range(2):
+    for attempt in range(2):
       try:
         return request.execute(num_retries=_NUM_RETRIES, http=http)
-      except exceptions.RefreshError:
-        # Rebuild client and retry request.
-        http = client.build_http()
-        self._client = client.build('issuetracker', http=http)
-        return request.execute(num_retries=_NUM_RETRIES, http=http)
+      except exceptions.RefreshError as e:
+        if attempt == 1:
+          raise IssueTrackerError(str(e)) from e
+        # Rebuild client and retry request once.
+        http = self._rebuild_http()
+      except (OSError, httplib2.HttpLib2Error, exceptions.TransportError) as e:
+        if attempt == 1 or getattr(request, 'method', None) != 'GET':
+          raise IssueTrackerError(str(e)) from e
+        # Rebuild client and retry read-only GET requests once.
+        http = self._rebuild_http()
       except client.HttpError as e:
         if e.resp.status == 404:
-          raise IssueTrackerNotFoundError(str(e))
+          raise IssueTrackerNotFoundError(str(e)) from e
         if e.resp.status == 403:
-          raise IssueTrackerPermissionError(str(e))
-        raise IssueTrackerError(str(e))
+          raise IssueTrackerPermissionError(str(e)) from e
+        raise IssueTrackerError(str(e)) from e
+    raise IssueTrackerError('Request execution failed unexpectedly.')
 
   @property
   def project(self):
@@ -1134,8 +1152,8 @@ class IssueTracker(issue_tracker.IssueTracker):
           parent_component_id) + ">" + component_name
     return None
 
-  def get_issue(self, issue_id):
-    """Gets the issue with the given ID."""
+  def get_issue_or_raise(self, issue_id):
+    """Gets the issue with the given ID, raising on retrieval failure."""
     try:
       issue = self._execute(self.client.issues().get(issueId=str(issue_id)))
       logs.info('google_issue_tracker: get_issue. issue: %s' % issue)
@@ -1144,6 +1162,13 @@ class IssueTracker(issue_tracker.IssueTracker):
       return None
     except IssueTrackerError:
       logs.error('Failed to retrieve issue.', issue_id=issue_id)
+      raise
+
+  def get_issue(self, issue_id):
+    """Gets the issue with the given ID."""
+    try:
+      return self.get_issue_or_raise(issue_id)
+    except IssueTrackerError:
       return None
 
   def get_description(self, issue_id):

@@ -22,6 +22,8 @@ from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.cron import triage
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
+from clusterfuzz._internal.issue_management import \
+    issue_tracker as issue_tracker_lib
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.tests.test_libs import appengine_test_utils
 from clusterfuzz._internal.tests.test_libs import helpers
@@ -281,6 +283,37 @@ class CheckAndUpdateSimilarBug(unittest.TestCase):
     self.assertEqual(
         False,
         triage._check_and_update_similar_bug(self.testcase, self.issue_tracker))
+
+  def test_similar_testcase_get_issue_error_delays_filing(self):
+    """Tests transient retrieval error raises and records delay message."""
+    similar_testcase = test_utils.create_generic_testcase()
+    similar_testcase.bug_information = '42'
+    similar_testcase.put()
+
+    with mock.patch.object(
+        self.issue_tracker,
+        'get_issue_or_raise',
+        side_effect=issue_tracker_lib.IssueTrackerError('HTTP 429')):
+      with self.assertRaises(issue_tracker_lib.IssueTrackerError):
+        triage._check_and_update_similar_bug(self.testcase, self.issue_tracker)
+
+    refreshed = data_handler.get_testcase_by_id(self.testcase.key.id())
+    self.assertIn('42', refreshed.get_metadata(triage.TRIAGE_MESSAGE_KEY))
+
+  def test_similar_testcase_permission_error_is_skipped(self):
+    """Tests permanent 403 permission errors do not permanently block filing."""
+    similar_testcase = test_utils.create_generic_testcase()
+    similar_testcase.bug_information = '43'
+    similar_testcase.put()
+
+    with mock.patch.object(
+        self.issue_tracker,
+        'get_issue_or_raise',
+        side_effect=issue_tracker_lib.IssueTrackerPermissionError('HTTP 403')):
+      self.assertEqual(
+          False,
+          triage._check_and_update_similar_bug(self.testcase,
+                                               self.issue_tracker))
 
   def test_similar_testcase_is_reproducible_and_open(self):
     """Tests result is true when there is a similar testcase which is
@@ -944,3 +977,104 @@ class ReproducibleCrashFreshnessGateTest(unittest.TestCase):
         throttler=triage.Throttler())
 
     self.mock._file_issue.assert_not_called()
+
+  def test_similar_issue_read_error_delays_without_clearing_stuck(self):
+    """Tests IssueTrackerError skips filing and preserves stuck_in_triage."""
+    testcase = self._make_ready_testcase(created_days_ago=1)
+    testcase.stuck_in_triage = True
+    testcase.put()
+    self.mock._check_and_update_similar_bug.side_effect = (
+        issue_tracker_lib.IssueTrackerError('HTTP 429'))
+
+    triage._triage_testcase(
+        testcase,
+        excluded_jobs=[],
+        all_jobs=[testcase.job_type],
+        throttler=triage.Throttler())
+
+    self.mock._file_issue.assert_not_called()
+    refreshed = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertTrue(refreshed.stuck_in_triage)
+    self.mock._emit_untriaged_testcase_age_metric.assert_called_once_with(
+        testcase, triage.PENDING_FILING)
+    self.mock._increment_untriaged_testcase_count.assert_called_once_with(
+        testcase.job_type, triage.PENDING_FILING)
+
+
+@test_utils.with_cloud_emulators('datastore')
+class TriageMainTest(unittest.TestCase):
+  """Tests per-testcase exception isolation in triage.main."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.python_gc',
+        'clusterfuzz._internal.cron.grouper.group_testcases',
+        'clusterfuzz._internal.cron.triage._emit_untriaged_testcase_count_metric',
+        'clusterfuzz._internal.cron.triage._get_excluded_jobs',
+        'clusterfuzz._internal.cron.triage._triage_testcase',
+        'clusterfuzz._internal.datastore.data_handler.get_all_job_type_names',
+    ])
+    self.mock._get_excluded_jobs.return_value = []
+    self.mock.get_all_job_type_names.return_value = ['test_job']
+
+  def test_single_testcase_exception_does_not_abort_run(self):
+    """Ensure a single failed testcase read does not abort triage.main."""
+    tc1 = test_utils.create_generic_testcase()
+    tc2 = test_utils.create_generic_testcase()
+    triaged_ids = []
+
+    def triage_side_effect(testcase, *unused_args):
+      if testcase.key.id() == tc1.key.id():
+        raise BrokenPipeError(32, 'Broken pipe')
+      triaged_ids.append(testcase.key.id())
+
+    self.mock._triage_testcase.side_effect = triage_side_effect
+
+    self.assertTrue(triage.main())
+    self.assertEqual([tc2.key.id()], triaged_ids)
+    self.mock.group_testcases.assert_called_once()
+
+  def test_aborts_after_consecutive_failure_limit(self):
+    """Ensure triage.main aborts on sustained consecutive failures."""
+    for _ in range(3):
+      test_utils.create_generic_testcase()
+
+    self.mock._triage_testcase.side_effect = RuntimeError('outage')
+
+    with mock.patch.object(triage, 'MAX_CONSECUTIVE_TRIAGE_FAILURES', 2):
+      self.assertFalse(triage.main())
+    self.assertEqual(2, self.mock._triage_testcase.call_count)
+    self.mock._emit_untriaged_testcase_count_metric.assert_not_called()
+
+  def test_aborts_after_total_failure_limit(self):
+    """Ensure triage.main aborts on sustained non-consecutive failures."""
+    testcases = [test_utils.create_generic_testcase() for _ in range(4)]
+    failing_ids = {testcases[0].key.id(), testcases[2].key.id()}
+
+    def triage_side_effect(testcase, *unused_args):
+      if testcase.key.id() in failing_ids:
+        raise RuntimeError('outage')
+
+    self.mock._triage_testcase.side_effect = triage_side_effect
+
+    with mock.patch.object(
+        triage, 'MAX_CONSECUTIVE_TRIAGE_FAILURES', 10), mock.patch.object(
+            triage, 'MAX_TOTAL_TRIAGE_FAILURES', 2):
+      self.assertFalse(triage.main())
+    self.assertEqual(3, self.mock._triage_testcase.call_count)
+    self.mock._emit_untriaged_testcase_count_metric.assert_not_called()
+
+  def test_success_resets_consecutive_failure_count(self):
+    """Ensure intermittent failures separated by a success do not abort."""
+    testcases = [test_utils.create_generic_testcase() for _ in range(3)]
+    failing_ids = {testcases[0].key.id(), testcases[2].key.id()}
+
+    def triage_side_effect(testcase, *unused_args):
+      if testcase.key.id() in failing_ids:
+        raise RuntimeError('transient')
+
+    self.mock._triage_testcase.side_effect = triage_side_effect
+
+    with mock.patch.object(triage, 'MAX_CONSECUTIVE_TRIAGE_FAILURES', 2):
+      self.assertTrue(triage.main())
+    self.assertEqual(3, self.mock._triage_testcase.call_count)
