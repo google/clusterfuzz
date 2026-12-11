@@ -20,6 +20,7 @@ import zipfile
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.platforms.android import adb
+from clusterfuzz._internal.platforms.android import apk_symbol_resolver
 from clusterfuzz._internal.platforms.android import fetch_artifact
 from clusterfuzz._internal.platforms.android import kernel_utils
 from clusterfuzz._internal.platforms.android import settings
@@ -338,3 +339,60 @@ def filter_binary_path(binary_path):
 
   logs.error(f'Unable to find library {binary_path} for symbolization.')
   return ''
+
+
+def resolve_apk_frame(
+    binary_path: str,
+    offset: str,
+    apk_offset: str | None,
+) -> tuple[str, str]:
+  """Resolves an Android ``base.apk`` frame to a local ``.so`` and ELF vaddr.
+
+  Reads the local ``APP_PATH`` APK without pulling from the device. Returns
+  ``(binary_path, offset)`` unchanged when ``apk_offset`` is absent (e.g.
+  ``libsigchain`` frames carrying an ELF ``rel_pc``), when the APK belongs to
+  another package, or when no matching local ``.so`` exists in ``BUILD_DIR``.
+
+  Args:
+    binary_path: Device APK path parsed from a stack trace frame.
+    offset: Hexadecimal frame offset parsed from ``(<binary>+<offset>)``.
+    apk_offset: Optional hexadecimal APK mmap offset from ``(offset 0x...)``.
+
+  Returns:
+    ``(local_so_path, hex_vaddr)`` tuple, or ``(binary_path, offset)`` on
+    failure so callers preserve ``base.apk`` in symbolized output.
+  """
+  if (apk_offset is None or not binary_path.startswith('/data/app/') or
+      os.path.basename(binary_path) != 'base.apk'):
+    return binary_path, offset
+
+  pkg_name = environment.get_value('PKG_NAME')
+  if (pkg_name and not os.path.basename(os.path.dirname(binary_path))
+      .startswith('%s-' % pkg_name)):
+    return binary_path, offset
+
+  app_path = environment.get_value('APP_PATH')
+  if not app_path:
+    return binary_path, offset
+
+  resolved = apk_symbol_resolver.resolve_apk_offset(app_path, int(offset, 16),
+                                                    int(apk_offset, 16))
+  if resolved is None:
+    logs.warning(
+        f'Unable to map APK offset {offset} (apk_offset={apk_offset}) in '
+        f'{app_path}.')
+    return binary_path, offset
+
+  build_directory = environment.get_value('BUILD_DIR')
+  member_basename = os.path.basename(resolved.member_path)
+  local_so_path = (
+      utils.find_binary_path(build_directory,
+                             os.path.join('lib.unstripped', member_basename))
+      if build_directory else None)
+  if not local_so_path or not os.path.isfile(local_so_path):
+    logs.error(
+        f'Unable to find library {binary_path}!/{resolved.member_path} for '
+        'symbolization.')
+    return binary_path, offset
+
+  return local_so_path, hex(resolved.vaddr)
