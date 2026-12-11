@@ -1286,3 +1286,537 @@ class GoogleIssueTrackerTest(unittest.TestCase):
         'attachment:373893311:60127668')
     self.assertEqual(b'<!DOCTYPE html>\n<html>hello world</html>',
                      attachment[1])
+
+  def test_new_issue_retry_preserves_limit_view_and_metadata(self):
+    """Test invalid-GAIA retry preserves security labels and post-save state."""
+    created_issue = {
+        'issueId': '68828999',
+        'issueState': {
+            'componentId':
+                '1337',
+            'type':
+                'VULNERABILITY',
+            'status':
+                'NEW',
+            'priority':
+                'P1',
+            'severity':
+                'S1',
+            'title':
+                'security bug',
+            'ccs': [
+                {
+                    'emailAddress': 'valid@example.com'
+                },
+                {
+                    'emailAddress': 'bot@example.com'
+                },
+            ],
+            'collaborators': [{
+                'emailAddress': 'collab@example.com'
+            }],
+            'hotlistIds': ['12345'],
+            'accessLimit': {
+                'accessLevel': 'LIMIT_VIEW'
+            },
+        },
+    }
+    self.client.issues().create().execute.side_effect = [
+        issue_tracker.IssueTrackerError(
+            '400: User invalid@example.org does not have a GAIA account.'),
+        created_issue,
+    ]
+    self.client.issues().modify().execute.return_value = created_issue
+    self.client.issues().get().execute.return_value = created_issue
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.reporter = 'reporter@example.com'
+    issue.body = 'secret reproducer'
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.ccs.add('valid@example.com')
+    issue.ccs.add('Invalid@Example.org')
+    issue.non_accountable_ccs.add('bot@example.com')
+    issue.apply_extension_fields({'_ext_collaborators': ['collab@example.com']})
+    issue.labels.add('LIMIT_VIEW')
+    issue.labels.add('Type-VULNERABILITY')
+    issue.labels.add('Pri-P1')
+    issue.labels.add('Security_Severity-High')
+    issue.labels.add('Reported-2026-01-01')
+    issue.labels.add('Proj-example')
+    issue.labels.add('OS-Linux')
+    issue.labels.add('FoundIn-123')
+    issue.labels.add('12345')
+    issue.save()
+
+    self.assertEqual(2, self.client.issues().create.call_count)
+    retry_body = self.client.issues().create.call_args_list[1][1]['body']
+    retry_state = retry_body['issueState']
+    self.assertEqual(issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+                     retry_state['accessLimit']['accessLevel'])
+    self.assertEqual('VULNERABILITY', retry_state['type'])
+    self.assertEqual('P1', retry_state['priority'])
+    self.assertEqual('S1', retry_state['severity'])
+    self.assertEqual(['123'], retry_state['foundInVersions'])
+    self.assertEqual([12345], retry_state['hotlistIds'])
+    self.assertEqual([{
+        'emailAddress': 'collab@example.com'
+    }], retry_state['collaborators'])
+    self.assertEqual(
+        ['valid@example.com', 'bot@example.com'],
+        [cc['emailAddress'] for cc in retry_state['ccs']],
+    )
+    custom_fields = {
+        cf['customFieldId']: cf for cf in retry_state['customFields']
+    }
+    self.assertEqual({
+        'values': ['Linux']
+    }, custom_fields['1223084']['repeatedEnumValue'])
+    self.assertEqual({
+        'year': 2026,
+        'month': 1,
+        'day': 1
+    }, custom_fields['1349561']['dateValue'])
+    self.assertEqual('example', custom_fields['1349507']['textValue'])
+    self.assertEqual(['12345'], list(issue.labels))
+    self.assertEqual(['valid@example.com', 'bot@example.com'], list(issue.ccs))
+
+    self.client.issues().modify.reset_mock()
+    self.client.hotlists().entries().delete.reset_mock()
+    issue.save(new_comment='follow up')
+    self.client.issues().modify.assert_called_once_with(
+        issueId='68828999',
+        body={
+            'add': {},
+            'addMask': '',
+            'remove': {},
+            'removeMask': '',
+            'significanceOverride': 'MAJOR',
+            'issueComment': {
+                'comment': 'follow up'
+            },
+        },
+    )
+    self.client.hotlists().entries().delete.assert_not_called()
+
+  def test_new_issue_retry_fails_closed_all_accountable_ccs_invalid_with_bot(
+      self):
+    """Test all-invalid accountable CCs fail closed even with valid bot CC."""
+    self.client.issues().create().execute.side_effect = (
+        issue_tracker.IssueTrackerError(
+            '400: User onlybad@example.org does not have a GAIA account.'))
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.ccs.add('OnlyBad@Example.org')
+    issue.non_accountable_ccs.add('bot@example.com')
+    issue.labels.add('LIMIT_VIEW')
+    issue.labels.add('Reported-2026-01-01')
+
+    with self.assertRaises(issue_tracker.IssueTrackerError):
+      issue.save()
+    self.assertEqual(1, self.client.issues().create.call_count)
+
+  def test_new_issue_retry_fails_closed_all_accountable_ccs_invalid_alone(self):
+    """Test all-invalid accountable CCs fail closed without non-accountable."""
+    self.client.issues().create().execute.side_effect = (
+        issue_tracker.IssueTrackerError(
+            '400: User bad@example.org does not have a GAIA account.'))
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.ccs.add('bad@example.org')
+    issue.labels.add('LIMIT_VIEW')
+
+    with self.assertRaises(issue_tracker.IssueTrackerError):
+      issue.save()
+    self.assertEqual(1, self.client.issues().create.call_count)
+
+  def test_new_issue_retry_zero_maintainers_invalid_non_accountable_empty_ccs(
+      self):
+    """Test zero-maintainer invalid non-accountable CC retries with ccs=[]."""
+    self.client.issues().create().execute.side_effect = [
+        issue_tracker.IssueTrackerError(
+            '400: User bad-bot@example.org does not have a GAIA account.'),
+        {
+            'issueId': '68829001',
+            'issueState': {
+                'componentId': '1337'
+            }
+        },
+    ]
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.non_accountable_ccs.add('Bad-Bot@Example.org')
+    issue.labels.add('LIMIT_VIEW')
+    issue.labels.add('Type-VULNERABILITY')
+    issue.labels.add('Pri-P1')
+    issue.labels.add('Security_Severity-High')
+    issue.save()
+
+    self.assertEqual(2, self.client.issues().create.call_count)
+    retry_state = self.client.issues().create.call_args_list[1][1]['body'][
+        'issueState']
+    self.assertEqual([], retry_state['ccs'])
+    self.assertEqual(issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+                     retry_state['accessLimit']['accessLevel'])
+    self.assertEqual('VULNERABILITY', retry_state['type'])
+    self.assertEqual('P1', retry_state['priority'])
+    self.assertEqual('S1', retry_state['severity'])
+
+  def test_new_issue_retry_zero_maintainers_keeps_surviving_non_accountable(
+      self):
+    """Test zero-maintainer retry keeps valid non-accountable CCs."""
+    self.client.issues().create().execute.side_effect = [
+        issue_tracker.IssueTrackerError(
+            '400: User bad-bot@example.org does not have a GAIA account.'),
+        {
+            'issueId': '68829002',
+            'issueState': {
+                'componentId': '1337'
+            }
+        },
+    ]
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.non_accountable_ccs.add('bad-bot@example.org')
+    issue.non_accountable_ccs.add('good-bot@example.com')
+    issue.labels.add('LIMIT_VIEW')
+    issue.save()
+
+    self.assertEqual(2, self.client.issues().create.call_count)
+    retry_state = self.client.issues().create.call_args_list[1][1]['body'][
+        'issueState']
+    self.assertEqual([{
+        'emailAddress': 'good-bot@example.com'
+    }], retry_state['ccs'])
+    self.assertEqual(issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+                     retry_state['accessLimit']['accessLevel'])
+
+  def test_new_issue_retry_valid_maintainer_and_invalid_non_accountable_cc(
+      self):
+    """Test invalid non-accountable CC retry preserves maintainer and fields."""
+    self.client.issues().create().execute.side_effect = [
+        issue_tracker.IssueTrackerError(
+            '400: User bad-bot@example.org does not have a GAIA account.'),
+        {
+            'issueId': '68829003',
+            'issueState': {
+                'componentId': '1337'
+            }
+        },
+    ]
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.ccs.add('maintainer@example.com')
+    issue.non_accountable_ccs.add('bad-bot@example.org')
+    issue.labels.add('LIMIT_VIEW')
+    issue.labels.add('Type-VULNERABILITY')
+    issue.labels.add('Pri-P1')
+    issue.labels.add('Security_Severity-High')
+    issue.labels.add('Reported-2026-01-01')
+    issue.save()
+
+    self.assertEqual(2, self.client.issues().create.call_count)
+    retry_state = self.client.issues().create.call_args_list[1][1]['body'][
+        'issueState']
+    self.assertEqual([{
+        'emailAddress': 'maintainer@example.com'
+    }], retry_state['ccs'])
+    self.assertEqual(issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+                     retry_state['accessLimit']['accessLevel'])
+    self.assertEqual('VULNERABILITY', retry_state['type'])
+    self.assertEqual('P1', retry_state['priority'])
+    self.assertEqual('S1', retry_state['severity'])
+    custom_fields = {
+        cf['customFieldId']: cf for cf in retry_state['customFields']
+    }
+    self.assertEqual({
+        'year': 2026,
+        'month': 1,
+        'day': 1
+    }, custom_fields['1349561']['dateValue'])
+
+  def test_new_issue_retry_skips_when_error_has_no_matching_cc(self):
+    """Test unrelated errors without matching CC emails do not retry create."""
+    for err_message in (
+        '500: internal backend failure',
+        '403: caller service-acct@example.com lacks create permission',
+    ):
+      self.client.issues().create().execute.side_effect = (
+          issue_tracker.IssueTrackerError(err_message))
+      self.client.issues().create.reset_mock()
+
+      issue = self.issue_tracker.new_issue()
+      issue.status = 'NEW'
+      issue.title = 'security bug'
+      issue.ccs.add('maintainer@example.com')
+      issue.labels.add('LIMIT_VIEW')
+
+      with self.assertRaises(issue_tracker.IssueTrackerError):
+        issue.save()
+      self.assertEqual(1, self.client.issues().create.call_count)
+
+  def test_new_issue_retry_preserves_ext_access_limit_and_component_tags(self):
+    """Test retry keeps _ext_issue_access_limit and customFields with tags."""
+    self.client.issues().create().execute.side_effect = [
+        issue_tracker.IssueTrackerError(
+            '400: User bad@example.org does not have a GAIA account.'),
+        {
+            'issueId': '68829004',
+            'issueState': {
+                'componentId': '1337'
+            }
+        },
+    ]
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.ccs.add('valid@example.com')
+    issue.ccs.add('bad@example.org')
+    issue.apply_extension_fields({
+        '_ext_issue_access_limit': issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+    })
+    issue.components.add('Blink>JavaScript')
+    issue.labels.add('Type-VULNERABILITY')
+    issue.labels.add('Pri-P1')
+    issue.labels.add('Security_Severity-Critical')
+    issue.labels.add('OS-Linux')
+    issue.labels.add('Reported-2026-01-01')
+    issue.labels.add('Proj-example')
+    issue.save()
+
+    self.assertEqual(2, self.client.issues().create.call_count)
+    retry_state = self.client.issues().create.call_args_list[1][1]['body'][
+        'issueState']
+    self.assertEqual(issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+                     retry_state['accessLimit']['accessLevel'])
+    self.assertEqual('S0', retry_state['severity'])
+    custom_fields = {
+        cf['customFieldId']: cf for cf in retry_state['customFields']
+    }
+    self.assertEqual({
+        'values': ['Linux']
+    }, custom_fields['1223084']['repeatedEnumValue'])
+    self.assertEqual({
+        'year': 2026,
+        'month': 1,
+        'day': 1
+    }, custom_fields['1349561']['dateValue'])
+    self.assertEqual('example', custom_fields['1349507']['textValue'])
+    self.assertEqual({
+        'values': ['Blink>JavaScript']
+    }, custom_fields['1222907']['repeatedEnumValue'])
+
+  def test_update_issue_retry_removes_only_added_invalid_cc(self):
+    """Test update retry strips only newly added invalid CC, not existing."""
+    existing_issue = copy.deepcopy(BASIC_ISSUE)
+    existing_issue['issueState']['ccs'] = [
+        {
+            'emailAddress': 'existing@example.com',
+            'userGaiaStatus': 'ACTIVE'
+        },
+    ]
+    self.client.issues().get().execute.return_value = existing_issue
+    self.client.issues().modify().execute.side_effect = [
+        issue_tracker.IssueTrackerError(
+            '400: existing@example.com cannot add bad@example.org.'),
+        existing_issue,
+    ]
+    self.client.issues().modify.reset_mock()
+
+    issue = self.issue_tracker.get_issue(68828938)
+    issue.ccs.add('Bad@Example.org')
+    issue.ccs.add('good@example.com')
+    issue.save()
+
+    self.assertEqual(2, self.client.issues().modify.call_count)
+    retry_body = self.client.issues().modify.call_args_list[1][1]['body']
+    self.assertEqual([{
+        'emailAddress': 'good@example.com'
+    }], retry_body['add']['ccs'])
+    self.assertEqual({}, retry_body['remove'])
+    self.assertIn('existing@example.com', issue.ccs)
+
+    self.client.issues().modify().execute.side_effect = (
+        issue_tracker.IssueTrackerError(
+            '403: existing@example.com cannot perform action'))
+    self.client.issues().modify.reset_mock()
+    with self.assertRaises(issue_tracker.IssueTrackerError):
+      issue.save(new_comment='comment')
+    self.assertEqual(1, self.client.issues().modify.call_count)
+
+  def test_new_issue_retry_handles_trailing_period_in_error_email(self):
+    """Test email extraction ignores trailing sentence period."""
+    self.client.issues().create().execute.side_effect = [
+        issue_tracker.IssueTrackerError('400: Invalid user bad@example.org.'),
+        {
+            'issueId': '68829005',
+            'issueState': {
+                'componentId': '1337'
+            }
+        },
+    ]
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.ccs.add('valid@example.com')
+    issue.ccs.add('bad@example.org')
+    issue.labels.add('LIMIT_VIEW')
+    issue.save()
+
+    self.assertEqual(2, self.client.issues().create.call_count)
+    retry_state = self.client.issues().create.call_args_list[1][1]['body'][
+        'issueState']
+    self.assertEqual([{
+        'emailAddress': 'valid@example.com'
+    }], retry_state['ccs'])
+    self.assertEqual(issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+                     retry_state['accessLimit']['accessLevel'])
+
+  def test_retry_does_not_fire_on_permission_or_not_found_errors(self):
+    """Test 403/404 errors mentioning a CC email never trigger retry."""
+    for exc_cls in (issue_tracker.IssueTrackerPermissionError,
+                    issue_tracker.IssueTrackerNotFoundError):
+      self.client.issues().create().execute.side_effect = exc_cls(
+          '403: maintainer@example.com is not allowed')
+      self.client.issues().create.reset_mock()
+
+      issue = self.issue_tracker.new_issue()
+      issue.status = 'NEW'
+      issue.title = 'security bug'
+      issue.ccs.add('maintainer@example.com')
+      issue.ccs.add('other@example.com')
+      issue.labels.add('LIMIT_VIEW')
+
+      with self.assertRaises(exc_cls):
+        issue.save()
+      self.assertEqual(1, self.client.issues().create.call_count)
+
+  def test_new_issue_retry_multi_email_errors_and_duplicate_overlap(self):
+    """Test comma-separated multi-email invalid-GAIA errors and overlap."""
+    self.client.issues().create().execute.side_effect = (
+        issue_tracker.IssueTrackerError(
+            '400: No Google accounts: bad1@example.org, bad2@example.org.'))
+    self.client.issues().create.reset_mock()
+
+    issue = self.issue_tracker.new_issue()
+    issue.status = 'NEW'
+    issue.title = 'security bug'
+    issue.ccs.add('bad1@example.org')
+    issue.ccs.add('bad2@example.org')
+    issue.non_accountable_ccs.add('bot@example.com')
+    issue.labels.add('LIMIT_VIEW')
+
+    with self.assertRaises(issue_tracker.IssueTrackerError):
+      issue.save()
+    self.assertEqual(1, self.client.issues().create.call_count)
+
+    self.client.issues().create().execute.side_effect = [
+        issue_tracker.IssueTrackerError(
+            '400: No Google accounts: bad-human@example.org, '
+            'bad-bot@example.org.'),
+        {
+            'issueId': '68829006',
+            'issueState': {
+                'componentId': '1337'
+            }
+        },
+    ]
+    self.client.issues().create.reset_mock()
+
+    issue_partial = self.issue_tracker.new_issue()
+    issue_partial.status = 'NEW'
+    issue_partial.title = 'security bug'
+    issue_partial.ccs.add('valid@example.com')
+    issue_partial.ccs.add('bad-human@example.org')
+    issue_partial.non_accountable_ccs.add('bad-bot@example.org')
+    issue_partial.labels.add('LIMIT_VIEW')
+    issue_partial.save()
+
+    self.assertEqual(2, self.client.issues().create.call_count)
+    retry_state = self.client.issues().create.call_args_list[1][1]['body'][
+        'issueState']
+    self.assertEqual([{
+        'emailAddress': 'valid@example.com'
+    }], retry_state['ccs'])
+    self.assertEqual(issue_tracker.IssueAccessLevel.LIMIT_VIEW,
+                     retry_state['accessLimit']['accessLevel'])
+
+    self.client.issues().create().execute.side_effect = (
+        issue_tracker.IssueTrackerError(
+            '400: No Google account: shared@example.org.'))
+    self.client.issues().create.reset_mock()
+
+    issue_overlap = self.issue_tracker.new_issue()
+    issue_overlap.status = 'NEW'
+    issue_overlap.title = 'security bug'
+    issue_overlap.ccs.add('Shared@Example.org')
+    issue_overlap.non_accountable_ccs.add('shared@example.org')
+    issue_overlap.labels.add('LIMIT_VIEW')
+
+    with self.assertRaises(issue_tracker.IssueTrackerError):
+      issue_overlap.save()
+    self.assertEqual(1, self.client.issues().create.call_count)
+
+  def test_update_issue_retry_preserves_labels_and_skips_duplicate_move(self):
+    """Test update retry preserves label-derived fields and does not re-move."""
+    existing_issue = copy.deepcopy(BASIC_ISSUE)
+    self.client.issues().get().execute.return_value = existing_issue
+    self.client.issues().move().execute.return_value = existing_issue
+    self.client.issues().modify().execute.side_effect = [
+        issue_tracker.IssueTrackerError('400: Invalid user bad@example.org.'),
+        existing_issue,
+    ]
+    self.client.issues().move.reset_mock()
+    self.client.issues().modify.reset_mock()
+
+    issue = self.issue_tracker.get_issue(68828938)
+    issue.component_id = 987654321
+    issue.ccs.add('bad@example.org')
+    issue.ccs.add('good@example.com')
+    issue.labels.add('OS-Linux')
+    issue.labels.add('Reported-2026-01-01')
+    issue.labels.add('Proj-example')
+    issue.labels.add('FoundIn-123')
+    issue.labels.add('Security_Severity-High')
+    issue.save()
+
+    self.assertEqual(1, self.client.issues().move.call_count)
+    self.assertEqual(2, self.client.issues().modify.call_count)
+    retry_body = self.client.issues().modify.call_args_list[1][1]['body']
+    self.assertEqual([{
+        'emailAddress': 'good@example.com'
+    }], retry_body['add']['ccs'])
+    self.assertEqual('S1', retry_body['add']['severity'])
+    self.assertEqual(['123'], retry_body['add']['foundInVersions'])
+    custom_fields = {
+        cf['customFieldId']: cf for cf in retry_body['add']['customFields']
+    }
+    self.assertEqual({
+        'values': ['Linux']
+    }, custom_fields['1223084']['repeatedEnumValue'])
+    self.assertEqual({
+        'year': 2026,
+        'month': 1,
+        'day': 1
+    }, custom_fields['1349561']['dateValue'])
+    self.assertEqual('example', custom_fields['1349507']['textValue'])
