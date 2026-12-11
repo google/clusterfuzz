@@ -488,7 +488,7 @@ def _is_stuck_untriaged_testcase(testcase: data_types.Testcase) -> bool:
   if crash_analyzer.is_experimental_crash(testcase.crash_type):
     return False
 
-  created_time = _normalize_utc_naive(testcase.get_created_time())
+  created_time = dates.normalize_utc_naive(testcase.get_created_time())
   if created_time is None or not dates.time_has_expired(
       created_time, days=STUCK_TESTCASE_DEADLINE_DAYS):
     return False
