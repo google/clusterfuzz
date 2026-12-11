@@ -850,6 +850,24 @@ class SymbolizeStacktraceChainTest(unittest.TestCase):
 
     self.mock_loop.process_stacktrace.assert_called_once_with(
         'unsymbolized_input')
+    self.mock.SymbolizationLoop.assert_called_once_with(
+        binary_path_filter=stack_symbolizer.filter_binary_path,
+        dsym_hint_producer=stack_symbolizer.chrome_dsym_hints,
+        apk_frame_resolver=None)
+    self.assertEqual('final_symbolized_output', result)
+
+  def test_symbolize_stacktrace_wires_apk_frame_resolver_on_android(self):
+    """Wires symbols_downloader.resolve_apk_frame on Android platforms."""
+    self.mock.platform.return_value = 'ANDROID'
+    self.mock.is_android_emulator.return_value = False
+
+    result = stack_symbolizer.symbolize_stacktrace('unsymbolized_input')
+
+    self.mock.SymbolizationLoop.assert_called_once_with(
+        binary_path_filter=stack_symbolizer.filter_binary_path,
+        dsym_hint_producer=stack_symbolizer.chrome_dsym_hints,
+        apk_frame_resolver=stack_symbolizer.symbols_downloader.resolve_apk_frame
+    )
     self.assertEqual('final_symbolized_output', result)
 
 
@@ -998,3 +1016,76 @@ class DarwinMixedArchSymbolizerReuseTest(unittest.TestCase):
         '0x100001000', '/build/universal.dylib', '0x1000')
     sym_arm64e.symbolize.assert_called_once_with(
         '0x100002000', '/build/universal.dylib', '0x2000')
+
+
+class ApkFrameResolverLoopTest(unittest.TestCase):
+  """Tests APK frame resolution and fallback in SymbolizationLoop."""
+
+  def test_apk_frame_with_offset_uses_apk_frame_resolver(self):
+    """Passes trailing (offset 0x...) to apk_frame_resolver instead of filter."""
+    path_filter = mock.Mock()
+    apk_resolver = mock.Mock(return_value=('/build/libchrome.so', '0x3234'))
+    loop = stack_symbolizer.SymbolizationLoop(
+        binary_path_filter=path_filter, apk_frame_resolver=apk_resolver)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/org.chromium.chrome-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x00000050 in Foo::Bar() foo.cc:42']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in Foo::Bar() foo.cc:42\n', output)
+    path_filter.assert_not_called()
+    apk_resolver.assert_called_once_with(
+        '/data/app/org.chromium.chrome-1/base.apk', '0x00000050', '0x1100')
+    mock_symbolize.assert_called_once_with('0x00000050', '/build/libchrome.so',
+                                           '0x3234', mock.ANY)
+
+  def test_apk_frame_without_offset_passes_none_to_resolver(self):
+    """APK frames without (offset ...) preserve base.apk via resolver."""
+    device_apk = '/data/app/org.chromium.chrome-1/base.apk'
+    path_filter = mock.Mock()
+    apk_resolver = mock.Mock(return_value=(device_apk, '0x2246a64a'))
+    loop = stack_symbolizer.SymbolizationLoop(
+        binary_path_filter=path_filter, apk_frame_resolver=apk_resolver)
+    stacktrace = (
+        '    #0 0x2246a64a (/data/app/org.chromium.chrome-1/base.apk+0x2246a64a)'
+        '\n')
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x2246a64a in base.apk']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x2246a64a in base.apk\n', output)
+    path_filter.assert_not_called()
+    apk_resolver.assert_called_once_with(device_apk, '0x2246a64a', None)
+    mock_symbolize.assert_called_once_with('0x2246a64a', device_apk,
+                                           '0x2246a64a', mock.ANY)
+
+  def test_non_apk_frame_uses_binary_path_filter(self):
+    """Non-APK frames use binary_path_filter even when apk_frame_resolver is set."""
+    path_filter = mock.Mock(return_value='/symbols/libc.so')
+    apk_resolver = mock.Mock()
+    loop = stack_symbolizer.SymbolizationLoop(
+        binary_path_filter=path_filter, apk_frame_resolver=apk_resolver)
+    stacktrace = '    #0 0x00000050 (/system/lib64/libc.so+0x00000050)\n'
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x00000050 in abort libc.c:10']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in abort libc.c:10\n', output)
+    apk_resolver.assert_not_called()
+    path_filter.assert_called_once_with('/system/lib64/libc.so')
+    mock_symbolize.assert_called_once_with('0x00000050', '/symbols/libc.so',
+                                           '0x00000050', mock.ANY)

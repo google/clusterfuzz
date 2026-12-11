@@ -20,6 +20,7 @@ from unittest import mock
 
 from clusterfuzz._internal.crash_analysis.stack_parsing import stack_symbolizer
 from clusterfuzz._internal.platforms.android import adb
+from clusterfuzz._internal.platforms.android import apk_symbol_resolver
 from clusterfuzz._internal.platforms.android import symbols_downloader
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 
@@ -415,3 +416,119 @@ class GetBinaryFromBuildOrDeviceTest(unittest.TestCase):
     self.assertEqual('', actual_path)
     self.mock.fetch_artifact_get.assert_called_once()
     self.mock.run_command.assert_called_once()
+
+
+class ResolveApkFrameTest(unittest.TestCase):
+  """Tests offline base.apk frame resolution in symbols_downloader."""
+
+  def setUp(self):
+    super().setUp()
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.adb.run_command',
+    ])
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.temp_dir = os.path.realpath(temp_dir.name)
+    self.build_dir = os.path.join(self.temp_dir, 'build')
+    os.makedirs(self.build_dir)
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['LOCAL_DEVELOPMENT'] = 'True'
+
+  def test_resolves_base_apk_prefers_nested_unstripped_so_without_adb_pull(
+      self):
+    """Prefers nested <release-dir>/lib.unstripped/.so over stripped copy."""
+    release_dir = os.path.join(self.build_dir, 'chrome-android-release')
+    apk_path = os.path.join(release_dir, 'apks', 'ChromePublic.apk')
+    stripped_so = os.path.join(release_dir, 'libchrome.so')
+    unstripped_so = os.path.join(release_dir, 'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    with open(stripped_so, 'wb'):
+      pass
+    with open(unstripped_so, 'wb'):
+      pass
+
+    os.environ['APP_PATH'] = apk_path
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+    device_apk = '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'resolve_apk_offset',
+        autospec=True,
+        return_value=apk_symbol_resolver.ResolvedApkFrame(
+            member_path='lib/x86_64/libchrome.so', vaddr=0x1234)) as mock_res:
+      result = symbols_downloader.resolve_apk_frame(device_apk, '0x234',
+                                                    '0x5000')
+
+    self.assertEqual((unstripped_so, '0x1234'), result)
+    mock_res.assert_called_once_with(apk_path, 0x234, 0x5000)
+    self.mock.run_command.assert_not_called()
+
+  def test_missing_apk_offset_returns_original_frame_without_adb_pull(self):
+    """Frames without (offset ...) return (binary_path, offset) without adb."""
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'ChromePublic.apk')
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+    device_apk = '/data/app/~~abc==/org.chromium.chrome-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver, 'resolve_apk_offset', autospec=True) as mock_res:
+      result = symbols_downloader.resolve_apk_frame(device_apk, '0x2246a64a',
+                                                    None)
+
+    self.assertEqual((device_apk, '0x2246a64a'), result)
+    mock_res.assert_not_called()
+    self.mock.run_command.assert_not_called()
+
+  def test_skips_foreign_package_and_system_apk_without_adb_pull(self):
+    """Foreign PKG_NAME and system APKs return (binary_path, offset)."""
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'ChromePublic.apk')
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+    system_apk = '/system/priv-app/SystemUI/SystemUI.apk'
+    other_apk = '/data/app/~~abc==/com.other.app-XYZ==/base.apk'
+    canary_apk = '/data/app/~~abc==/org.chromium.chrome.canary-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver, 'resolve_apk_offset', autospec=True) as mock_res:
+      self.assertEqual((system_apk, '0x100'),
+                       symbols_downloader.resolve_apk_frame(
+                           system_apk, '0x100', '0x1000'))
+      self.assertEqual((other_apk, '0x100'),
+                       symbols_downloader.resolve_apk_frame(
+                           other_apk, '0x100', '0x1000'))
+      self.assertEqual((canary_apk, '0x100'),
+                       symbols_downloader.resolve_apk_frame(
+                           canary_apk, '0x100', '0x1000'))
+
+    mock_res.assert_not_called()
+    self.mock.run_command.assert_not_called()
+
+  def test_unmapped_offset_or_missing_local_so_returns_original_frame(self):
+    """Missing APP_PATH, unmapped offset, or missing .so returns original pair."""
+    device_apk = '/data/app/org.chromium.chrome-1/base.apk'
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+    os.environ.pop('APP_PATH', None)
+
+    self.assertEqual((device_apk, '0x10'),
+                     symbols_downloader.resolve_apk_frame(
+                         device_apk, '0x10', '0x1000'))
+
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'ChromePublic.apk')
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'resolve_apk_offset',
+        autospec=True,
+        side_effect=[
+            None,
+            apk_symbol_resolver.ResolvedApkFrame(
+                member_path='lib/x86_64/libmissing.so', vaddr=0x10),
+        ]):
+      self.assertEqual((device_apk, '0x10'),
+                       symbols_downloader.resolve_apk_frame(
+                           device_apk, '0x10', '0x1000'))
+      self.assertEqual((device_apk, '0x10'),
+                       symbols_downloader.resolve_apk_frame(
+                           device_apk, '0x10', '0x1000'))
+
+    self.mock.run_command.assert_not_called()

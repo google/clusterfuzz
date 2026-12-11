@@ -63,6 +63,7 @@ symbolizers = {}
 # 0 0x7f6e35cf2e45  (/blah/foo.so+0x11fe45)
 STACK_TRACE_LINE_REGEX = re.compile(
     r'^( *#([0-9]+) *)(0x[0-9a-f]+) *\(([^+]*)\+(0x[0-9a-f]+)\)')
+_APK_OFFSET_SUFFIX_REGEX = re.compile(r'\)\s+\(offset\s+(0x[0-9a-fA-F]+)\)')
 # [    0.058680] #0 [<0x000000000062a66a>] print_address_description+0x6a/0x5c0
 STACK_TRACE_LINE_REGEX_LKL = re.compile(
     r'^\[ *\d+\.\d+\]( *#([0-9]+) *)\[\<([x0-9a-fA-F]+)\>\] *'
@@ -528,11 +529,15 @@ def SystemSymbolizerFactory(system, addr, binary, arch):
 
 class SymbolizationLoop:
 
-  def __init__(self, binary_path_filter=None, dsym_hint_producer=None):
+  def __init__(self,
+               binary_path_filter=None,
+               dsym_hint_producer=None,
+               apk_frame_resolver=None):
     # Used by clients who may want to supply a different binary name.
     # E.g. in Chrome several binaries may share a single .dSYM.
     self.binary_path_filter = binary_path_filter
     self.dsym_hint_producer = dsym_hint_producer
+    self.apk_frame_resolver = apk_frame_resolver
     self.system = sys.platform
     self.llvm_symbolizers = {}
     self.last_llvm_symbolizers = {}
@@ -740,13 +745,18 @@ class SymbolizationLoop:
         # Assume that frame #0 is the first frame of new stack trace.
         self.frame_no = 0
       original_binary = binary
-      if self.binary_path_filter:
+      original_offset = offset
+      if self.apk_frame_resolver and binary.endswith('.apk'):
+        apk_offset_match = _APK_OFFSET_SUFFIX_REGEX.search(line)
+        apk_offset = apk_offset_match.group(1) if apk_offset_match else None
+        binary, offset = self.apk_frame_resolver(binary, offset, apk_offset)
+      elif self.binary_path_filter:
         binary = self.binary_path_filter(binary)
       symbolized_line = self.symbolize_address(addr, binary, offset, arch)
       if not symbolized_line:
         if original_binary != binary:
           symbolized_line = self.symbolize_address(addr, original_binary,
-                                                   offset, arch)
+                                                   original_offset, arch)
 
       if not symbolized_line:
         symbolized_crash_stacktrace += '%s\n' % self.current_line
@@ -826,9 +836,13 @@ def symbolize_stacktrace(unsymbolized_crash_stacktrace,
   # Disable buffering for stdout.
   disable_buffering()
 
+  apk_frame_resolver = (
+      symbols_downloader.resolve_apk_frame
+      if environment.is_android() else None)
   loop = SymbolizationLoop(
       binary_path_filter=filter_binary_path,
-      dsym_hint_producer=chrome_dsym_hints)
+      dsym_hint_producer=chrome_dsym_hints,
+      apk_frame_resolver=apk_frame_resolver)
   symbolized_crash_stacktrace = unsymbolized_crash_stacktrace
   if environment.is_android_emulator():
     symbolized_crash_stacktrace = loop.process_trusty_stacktrace(
