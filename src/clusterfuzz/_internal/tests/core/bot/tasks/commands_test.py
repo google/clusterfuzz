@@ -850,3 +850,99 @@ class TworkerNonFuzzGuardsCommandTest(unittest.TestCase):
     self.assertEqual('arm64', environment.get_value('CPU_ARCH'))
     mock_unpack_execute.assert_called_once_with('999', 'android_emu_swarming')
     self.assertEqual(2, mock_update_status.call_count)
+
+
+@test_utils.with_cloud_emulators('datastore')
+class ProcessCommandImplTaskDurationTest(unittest.TestCase):
+  """Tests for TASK_LEASE_SECONDS propagation in process_command_impl."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.commands.cleanup_task_state',
+        'clusterfuzz._internal.bot.tasks.commands.run_command',
+        'clusterfuzz._internal.bot.tasks.commands.start_web_server_if_needed',
+    ])
+    os.environ['TWORKER'] = 'True'
+    os.environ['BOT_NAME'] = 'bot_name'
+    os.environ['FAIL_WAIT'] = '1'
+    self.testcase = test_utils.create_generic_testcase()
+    self.testcase.put()
+
+  def test_sets_default_task_lease_seconds_by_command(self):
+    """Populates uworker_env TASK_LEASE_SECONDS from command duration."""
+    data_types.Job(name='default_job', platform='LINUX').put()
+
+    commands.process_command_impl(
+        task_name='regression',
+        task_argument=str(self.testcase.key.id()),
+        job_name='default_job',
+        high_end=False,
+        is_command_override=False)
+    regression_env = self.mock.run_command.call_args[0][3]
+    self.assertEqual('86400', regression_env['TASK_LEASE_SECONDS'])
+
+    commands.process_command_impl(
+        task_name='minimize',
+        task_argument=str(self.testcase.key.id()),
+        job_name='default_job',
+        high_end=False,
+        is_command_override=False)
+    minimize_env = self.mock.run_command.call_args[0][3]
+    self.assertEqual('21600', minimize_env['TASK_LEASE_SECONDS'])
+
+  def test_preserves_job_task_lease_seconds_override(self):
+    """Preserves explicit TASK_LEASE_SECONDS configured on the job."""
+    data_types.Job(
+        name='override_job',
+        platform='LINUX',
+        environment_string='TASK_LEASE_SECONDS = 43200\n').put()
+
+    commands.process_command_impl(
+        task_name='regression',
+        task_argument=str(self.testcase.key.id()),
+        job_name='override_job',
+        high_end=False,
+        is_command_override=False)
+    override_env = self.mock.run_command.call_args[0][3]
+    self.assertEqual('43200', override_env['TASK_LEASE_SECONDS'])
+
+  def test_overwrites_invalid_job_task_lease_seconds_with_default(self):
+    """Overwrites blank or malformed job TASK_LEASE_SECONDS with command default."""
+    for idx, env_str in enumerate([
+        'TASK_LEASE_SECONDS = \n',
+        'TASK_LEASE_SECONDS = invalid\n',
+        'TASK_LEASE_SECONDS = 0\n',
+        'TASK_LEASE_SECONDS = True\n',
+    ]):
+      with self.subTest(env_str=env_str):
+        job_name = f'invalid_lease_job_{idx}'
+        data_types.Job(
+            name=job_name, platform='LINUX', environment_string=env_str).put()
+
+        commands.process_command_impl(
+            task_name='regression',
+            task_argument=str(self.testcase.key.id()),
+            job_name=job_name,
+            high_end=False,
+            is_command_override=False)
+        env = self.mock.run_command.call_args[0][3]
+        self.assertEqual('86400', env['TASK_LEASE_SECONDS'])
+
+  def test_preserves_env_task_lease_seconds_on_non_tworker(self):
+    """Preserves TASK_LEASE_SECONDS from os.environ on a local non-tworker bot."""
+    os.environ.pop('TWORKER', None)
+    os.environ['OS_OVERRIDE'] = 'LINUX'
+    os.environ['TASK_LEASE_SECONDS'] = '43200'
+    self.testcase.platform_id = None
+    self.testcase.put()
+    data_types.Job(name='local_job', platform='LINUX').put()
+
+    commands.process_command_impl(
+        task_name='minimize',
+        task_argument=str(self.testcase.key.id()),
+        job_name='local_job',
+        high_end=False,
+        is_command_override=False)
+    local_env = self.mock.run_command.call_args[0][3]
+    self.assertEqual('43200', local_env['TASK_LEASE_SECONDS'])
