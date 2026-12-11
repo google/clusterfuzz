@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 from clusterfuzz._internal.base import errors
-from clusterfuzz._internal.base import tasks
+from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot.tasks import commands
 from clusterfuzz._internal.bot.tasks import task_types
 from clusterfuzz._internal.bot.tasks.utasks import fuzz_task
@@ -266,7 +266,7 @@ class PreprocessTaskTest(unittest.TestCase):
     self.assertTrue(seen_env['tworker'])
     self.assertTrue(seen_env['remote_utask_execution'])
     self.assertEqual(
-        tasks.get_task_duration('fuzz'), seen_env['task_lease_seconds'])
+        task_utils.get_task_duration('fuzz'), seen_env['task_lease_seconds'])
     self.assertTrue(seen_env['bot_name'])
     self.assertIsNotNone(seen_env['fail_wait'])
     self.assertEqual('linux_asan_d8', seen_env['job_name'])

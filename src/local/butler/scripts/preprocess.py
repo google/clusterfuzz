@@ -38,8 +38,8 @@ import dataclasses
 import enum
 import uuid
 
-from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base import utils
+from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot.fuzzers import init as fuzzers_init
 from clusterfuzz._internal.bot.tasks import commands
 from clusterfuzz._internal.bot.tasks import utasks
@@ -277,7 +277,7 @@ def _set_up_task_environment(task_name: str, task_argument: str,
   environment.set_value('TWORKER', True)
   environment.set_value('REMOTE_UTASK_EXECUTION', True)
   environment.set_value('TASK_LEASE_SECONDS',
-                        tasks.get_task_duration(task_name))
+                        task_utils.get_task_duration(task_name))
   return commands.update_environment_for_task(task_name, task_argument,
                                               requisites.job,
                                               requisites.testcase, uuid.uuid4())

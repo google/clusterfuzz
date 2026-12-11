@@ -36,6 +36,28 @@ _FUZZER_BASED_TASKS = {
     'fuzz',
 }
 
+# Various variables for task leasing and completion times (in seconds).
+TASK_COMPLETION_BUFFER = 90 * 60
+TASK_LEASE_SECONDS = 6 * 60 * 60  # Can be overridden via environment variable.
+TASK_LEASE_SECONDS_BY_COMMAND = {
+    'corpus_pruning': 24 * 60 * 60,
+    'regression': 24 * 60 * 60,
+}
+
+
+def get_task_duration(command: str | None) -> int:
+  """Gets the duration of a task in seconds.
+
+  Args:
+    command: The task command name.
+
+  Returns:
+    The configured task duration in seconds.
+  """
+  return TASK_LEASE_SECONDS_BY_COMMAND.get(
+      command,
+      TASK_LEASE_SECONDS) if command is not None else TASK_LEASE_SECONDS
+
 
 def get_command_from_module(full_module_name: str) -> str:
   module_name = full_module_name.split('.')[-1]
