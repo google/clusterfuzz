@@ -257,7 +257,7 @@ def download_trusty_symbols_if_needed(symbols_directory, app_name, bid):
         symbols_zipfile.extract(filepath, symbols_directory)
 
 
-_VALID_DEVICE_BINARY_PATH_REGEX = re.compile(r'^/[A-Za-z0-9._+@~=/!-]+\Z')
+_VALID_DEVICE_BINARY_PATH_REGEX = re.compile(r'^/[A-Za-z0-9._+@~=/-]+\Z')
 _DOWNLOADED_SYMBOLS_SUBDIR = 'downloaded'
 _DEVICE_FILES_SUBDIR = 'device'
 _UNSTRIPPED_BUILD_SUBDIRS = ('lib.unstripped', 'exe.unstripped')
@@ -275,6 +275,29 @@ def _is_valid_device_binary_path(binary_path):
     return False
   basename = parts[-1]
   return bool(basename) and not basename.startswith(('-', '.'))
+
+
+def _parse_archive_member_path(binary_path: str) -> tuple[str, str] | None:
+  """Parses and validates an Android ``<container_path>!<member_path>`` path.
+
+  Args:
+    binary_path: Device binary path containing ``!``.
+
+  Returns:
+    ``(container_path, member_subpath)`` with any single leading ``/`` stripped
+    from ``member_subpath`` if both sides are safe paths; otherwise ``None``.
+  """
+  if '!' not in binary_path:
+    return None
+  container_path, member_path = binary_path.split('!', 1)
+  if not _is_valid_device_binary_path(container_path):
+    return None
+  if not member_path or '!' in member_path:
+    return None
+  member_subpath = member_path.removeprefix('/')
+  if not _is_valid_device_binary_path('/%s' % member_subpath):
+    return None
+  return container_path, member_subpath
 
 
 def _find_binary_in_build_dir(build_directory: str, lookup_subpath: str,
@@ -344,13 +367,25 @@ def filter_binary_path(binary_path: str) -> str:
   """Filter binary path to provide local copy."""
   # LKL fuzzer name is not full path.
   is_android = environment.is_android()
+  build_directory = environment.get_value('BUILD_DIR')
+
+  if is_android and '!' in binary_path:
+    parsed = _parse_archive_member_path(binary_path)
+    if not parsed:
+      return ''
+    _, member_subpath = parsed
+    if build_directory:
+      local_binary_path = _find_binary_in_build_dir(
+          build_directory, member_subpath, prefer_unstripped=True)
+      if local_binary_path:
+        return local_binary_path
+    logs.error(f'Unable to find library {binary_path} for symbolization.')
+    return ''
+
   if is_android:
     # Skip symbolization when running it on bad entries like [stack:XYZ].
     if not _is_valid_device_binary_path(binary_path):
       return ''
-
-  # Initialize some helper variables.
-  build_directory = environment.get_value('BUILD_DIR')
 
   # Try to find the library in the build directory first.
   lookup_subpath = binary_path.lstrip('/') if is_android else binary_path
