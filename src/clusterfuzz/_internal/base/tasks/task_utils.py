@@ -86,6 +86,13 @@ def is_fuzzer_based_task(task_name: str):
   return task_name in _FUZZER_BASED_TASKS
 
 
+def is_stateless_task(task_name: str) -> bool:
+  """Returns True if the task is stateless (fuzzer/fuzz-target based) and
+  periodically re-scheduled, rather than tied to a stateful entity (e.g. a
+  testcase or upload bundle)."""
+  return is_fuzzer_based_task(task_name)
+
+
 def get_task_execution_event_data(
     task_command: str,
     task_argument: str | uworker_msg_pb2.Input | None,  # pylint: disable=no-member
