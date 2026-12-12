@@ -199,14 +199,14 @@ class UTask(BaseUTask):
     # TODO(metzman): This is really complicated because of the need to test
     # remote execution. This is no longer a need, so simplify this.
     is_tworker = environment.is_tworker()
-    if not is_tworker and not self.is_execution_remote(command):
-      self.execute_locally(task_argument, job_type, uworker_env)
-      return
+    # Resolve the remote backend once (instead of calling is_remote_utask()
+    # first) before inspecting queue depth or running preprocess, so unroutable
+    # tasks fail fast without uploading orphaned uworker_input blobs to GCS
+    # (b/594527968, b/564999007).
+    queue = None
+    if is_tworker or self.is_execution_remote(command):
+      queue = _get_remote_utask_main_queue(command, job_type)
 
-    # Validate the remote backend before inspecting queue depth or running
-    # preprocess so unroutable tasks fail fast without uploading orphaned
-    # uworker_input blobs to GCS (b/594527968, b/564999007).
-    queue = _get_remote_utask_main_queue(command, job_type)
     if queue is None:
       if not is_tworker:
         self.execute_locally(task_argument, job_type, uworker_env)
