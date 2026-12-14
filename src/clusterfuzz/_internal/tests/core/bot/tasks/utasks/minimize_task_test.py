@@ -747,6 +747,39 @@ class UTaskMainTest(unittest.TestCase):
     mock_minimize_main_file.assert_not_called()
     mock_store_minimized.assert_not_called()
 
+  @mock.patch(
+      'clusterfuzz._internal.build_management.build_manager.setup_build')
+  @mock.patch('clusterfuzz._internal.bot.tasks.setup.setup_testcase')
+  @mock.patch('time.time', return_value=100.0)
+  @mock.patch(
+      'clusterfuzz._internal.base.tasks.get_task_completion_deadline',
+      return_value=100.0)
+  def test_expired_deadline_at_entry_returns_timeout_without_setup(
+      self, mock_get_deadline, mock_time, mock_setup_testcase,
+      mock_setup_build):
+    """Tests expired deadline at entry returns timeout without running setup."""
+    del mock_get_deadline, mock_time
+    testcase = data_types.Testcase(trusted=True, gestures=['click'])
+    testcase.set_metadata(
+        'minimization_phase',
+        minimize_task.MinimizationPhase.GESTURES,
+        update_testcase=False)
+    testcase.put()
+    uworker_input = uworker_msg_pb2.Input(
+        testcase_id=str(testcase.key.id()),
+        job_type='job_type',
+        minimize_task_input=uworker_msg_pb2.MinimizeTaskInput(),
+        testcase=uworker_io.entity_to_protobuf(testcase))
+
+    output = minimize_task.utask_main(uworker_input)
+
+    self.assertEqual(
+        uworker_msg_pb2.ErrorType.MINIMIZE_DEADLINE_EXCEEDED_IN_MAIN_FILE_PHASE,
+        output.error_type)
+    self.assertFalse(output.HasField('minimize_task_output'))
+    mock_setup_testcase.assert_not_called()
+    mock_setup_build.assert_not_called()
+
 
 @test_utils.with_cloud_emulators('datastore')
 class JsMinimizeTest(unittest.TestCase):

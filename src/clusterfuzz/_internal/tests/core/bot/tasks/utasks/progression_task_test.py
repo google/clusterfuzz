@@ -1670,7 +1670,9 @@ class FindFixedRangeBadMinRevisionAndErrorTest(unittest.TestCase):
             revision=rev, is_bad_build=rev == 100))
     self.mock.test_for_crash_with_retries.return_value = self._clean_result()
 
-    with mock.patch('time.time', return_value=200.0):
+    with mock.patch(
+        'time.time',
+        side_effect=lambda: 200.0 if 100 in tested_revisions else 50.0):
       output = progression_task.find_fixed_range(self._make_input())
 
     self.assertEqual([200, 100], tested_revisions)
@@ -2160,7 +2162,9 @@ class FindFixedRangeBadMinRevisionAndErrorTest(unittest.TestCase):
 
     uworker_input = self._make_input()
     uworker_input.progression_task_input.bad_revisions.extend([101, 102, 103])
-    with mock.patch('time.time', return_value=200.0):
+    with mock.patch(
+        'time.time',
+        side_effect=lambda: 200.0 if 100 in tested_revisions else 50.0):
       output = progression_task.find_fixed_range(uworker_input)
 
     self.assertEqual([200, 100], tested_revisions)
@@ -2321,3 +2325,22 @@ class FindFixedRangeBadMinRevisionAndErrorTest(unittest.TestCase):
     self.assertEqual(uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,
                      output.error_type)
     self.assertTrue(output.progression_task_output.clear_min_max_metadata)
+
+  def test_expired_deadline_at_entry_returns_timeout_without_setup(self):
+    """Tests expired deadline at entry returns PROGRESSION_TIMEOUT early."""
+    self.testcase.set_metadata(
+        'last_progression_min', 120, update_testcase=False)
+    self.testcase.set_metadata(
+        'last_progression_max', 180, update_testcase=False)
+    self.testcase.put()
+    self.mock.get_task_completion_deadline.return_value = 100.0
+
+    with mock.patch('time.time', return_value=100.0):
+      output = progression_task.find_fixed_range(self._make_input())
+
+    self.assertEqual(uworker_msg_pb2.ErrorType.PROGRESSION_TIMEOUT,
+                     output.error_type)
+    self.assertFalse(output.HasField('progression_task_output'))
+    self.mock.setup_testcase.assert_not_called()
+    self.mock.get_revisions_list.assert_not_called()
+    self.mock.setup_build.assert_not_called()

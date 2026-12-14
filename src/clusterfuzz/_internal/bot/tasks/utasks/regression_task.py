@@ -415,6 +415,11 @@ def find_regression_range(
   job_type = uworker_input.job_type
 
   deadline = tasks.get_task_completion_deadline()
+  if time.time() >= deadline:
+    logs.info('Timed out before starting regression search.')
+    return uworker_msg_pb2.Output(  # pylint: disable=no-member
+        error_type=uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR,  # pylint: disable=no-member
+        error_message='Timed out before starting regression search.')
 
   fuzz_target = testcase_manager.get_fuzz_target_from_input(uworker_input)
 
