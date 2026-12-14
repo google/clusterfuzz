@@ -61,6 +61,7 @@ PROGRESSION_RETRY_METADATA_KEYS = (
 STUCK_RETRY_STAGE_KEY = 'retry_stuck_task_stage'
 STUCK_RETRY_ATTEMPT_COUNT_KEY = 'retry_stuck_task_attempt_count'
 STUCK_RETRY_LAST_ATTEMPT_TIME_KEY = 'retry_stuck_task_last_attempt_time'
+LAST_ANALYSIS_REDO_TIME_KEY = 'last_analysis_redo_time'
 STUCK_RETRY_METADATA_KEYS = (
     STUCK_RETRY_STAGE_KEY,
     STUCK_RETRY_ATTEMPT_COUNT_KEY,
@@ -1272,6 +1273,9 @@ def redo_testcase(testcase, tasks, user_email):
   task_list = []
   testcase_id = testcase.key.id()
 
+  # Capture closure state before progression redo reopens the testcase.
+  was_closed = not testcase.open or bool(testcase.fixed)
+
   # Metadata keys to clear based on which redo tasks were selected.
   metadata_keys_to_clear = ['potentially_flaky']
 
@@ -1280,10 +1284,7 @@ def redo_testcase(testcase, tasks, user_email):
     testcase.minimized_keys = ''
     testcase.set_metadata('redo_minimize', True, update_testcase=False)
     metadata_keys_to_clear += [
-        'env',
-        'current_minimization_phase_attempts',
-        'minimization_phase',
-        *STUCK_RETRY_METADATA_KEYS,
+        'env', 'current_minimization_phase_attempts', 'minimization_phase'
     ]
 
     # If this testcase was archived during minimization, update the state.
@@ -1292,11 +1293,7 @@ def redo_testcase(testcase, tasks, user_email):
   if regression:
     task_list.append('regression')
     testcase.regression = ''
-    metadata_keys_to_clear += [
-        'last_regression_min',
-        'last_regression_max',
-        *STUCK_RETRY_METADATA_KEYS,
-    ]
+    metadata_keys_to_clear += ['last_regression_min', 'last_regression_max']
 
   if progression:
     task_list.append('progression')
@@ -1310,7 +1307,6 @@ def redo_testcase(testcase, tasks, user_email):
         'last_progression_max',
         'last_tested_revision',
         *PROGRESSION_RETRY_METADATA_KEYS,
-        *STUCK_RETRY_METADATA_KEYS,
     ]
 
   if impact:
@@ -1321,6 +1317,15 @@ def redo_testcase(testcase, tasks, user_email):
     task_list.append('blame')
     testcase.set_metadata('blame_pending', True, update_testcase=False)
     testcase.set_metadata('predator_result', None, update_testcase=False)
+
+  if minimize or regression:
+    metadata_keys_to_clear += list(STUCK_RETRY_METADATA_KEYS)
+    # Record redo time so retry_stuck_tasks gives manual redos a full stage
+    # deadline instead of retrying old testcases in parallel.
+    testcase.set_metadata(
+        LAST_ANALYSIS_REDO_TIME_KEY, utils.utcnow(), update_testcase=False)
+  elif progression and was_closed:
+    metadata_keys_to_clear += list(STUCK_RETRY_METADATA_KEYS)
 
   for key in metadata_keys_to_clear:
     testcase.delete_metadata(key, update_testcase=False)

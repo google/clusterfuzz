@@ -22,7 +22,6 @@ unfiled non-security Chromium testcases once retries exhaust past deadline.
 import argparse
 from collections.abc import Iterable
 import datetime
-from enum import StrEnum
 import os
 from typing import cast
 from typing import NamedTuple
@@ -42,23 +41,16 @@ from clusterfuzz._internal.metrics import logs
 RETRY_STAGE_KEY = tasks.STUCK_RETRY_STAGE_KEY
 RETRY_ATTEMPT_COUNT_KEY = tasks.STUCK_RETRY_ATTEMPT_COUNT_KEY
 RETRY_LAST_ATTEMPT_TIME_KEY = tasks.STUCK_RETRY_LAST_ATTEMPT_TIME_KEY
+LAST_ANALYSIS_REDO_TIME_KEY = tasks.LAST_ANALYSIS_REDO_TIME_KEY
 
 EXPIRY_DEADLINE_DAYS = 7
-
-
-class StuckReason(StrEnum):
-  """Enumerates the missing stages logged for a stuck testcase."""
-
-  IS_NOT_MINIMIZED = 'is not minimized'
-  NO_REGRESSION_RANGE = 'has no regression range'
-  NO_IMPACT_SET = 'has no impact set'
 
 
 class ScriptConfig(NamedTuple):
   """Contains the configuration parameters for the cron job."""
 
   current_time: datetime.datetime
-  stuck_deadline: datetime.datetime
+  stuck_deadline_hours: int
   expiry_deadline: datetime.datetime
   cooldown_hours: int
   max_retry_attempts: int
@@ -74,7 +66,8 @@ def parse_script_args(args: list[str]) -> argparse.Namespace:
       '--stuck-deadline-hours',
       type=int,
       default=int(os.getenv('STUCK_DEADLINE_HOURS', '24')),
-      help="The deadline in hours for considering a testcase as 'stuck'.")
+      help=('Base deadline in hours before a missing stage is considered stuck '
+            '(regression adds its task completion window on top).'))
   parser.add_argument(
       '--cooldown-hours',
       type=int,
@@ -103,13 +96,11 @@ def parse_script_args(args: list[str]) -> argparse.Namespace:
 def get_script_config(parsed_args: argparse.Namespace) -> ScriptConfig:
   """Creates the immutable ScriptConfig object from parsed arguments."""
   current_time = utils.utcnow()
-  stuck_deadline = current_time - datetime.timedelta(
-      hours=parsed_args.stuck_deadline_hours)
   expiry_deadline = current_time - datetime.timedelta(days=EXPIRY_DEADLINE_DAYS)
 
   return ScriptConfig(
       current_time=current_time,
-      stuck_deadline=stuck_deadline,
+      stuck_deadline_hours=parsed_args.stuck_deadline_hours,
       expiry_deadline=expiry_deadline,
       cooldown_hours=parsed_args.cooldown_hours,
       max_retry_attempts=parsed_args.max_retries,
@@ -162,15 +153,20 @@ def _get_stage_attempt_count(testcase: data_types.Testcase,
   return value
 
 
-def _get_cooldown_delta(task_name: str,
-                        cooldown_hours: int) -> datetime.timedelta:
-  """Returns stage cooldown, floored to the task's completion deadline."""
+def _get_task_completion_window(task_name: str) -> datetime.timedelta:
+  """Returns the effective task completion window (lease minus buffer)."""
   min_task_seconds = max(
       0,
       tasks.get_task_duration(task_name) - tasks.TASK_COMPLETION_BUFFER)
+  return datetime.timedelta(seconds=min_task_seconds)
+
+
+def _get_cooldown_delta(task_name: str,
+                        cooldown_hours: int) -> datetime.timedelta:
+  """Returns stage cooldown, floored to the task's completion deadline."""
   return max(
       datetime.timedelta(hours=cooldown_hours),
-      datetime.timedelta(seconds=min_task_seconds))
+      _get_task_completion_window(task_name))
 
 
 def _is_in_cooldown(testcase: data_types.Testcase, task_name: str,
@@ -194,17 +190,48 @@ def _has_reached_max_attempts(testcase: data_types.Testcase, task_name: str,
   return _get_stage_attempt_count(testcase, task_name) >= max_attempts
 
 
-def _is_past_stuck_deadline(testcase: data_types.Testcase,
+def _get_stuck_deadline_delta(task_name: str,
+                              stuck_deadline_hours: int) -> datetime.timedelta:
+  """Returns minimum stage-chain age before a missing stage is considered stuck.
+
+  minimize_task does not bump testcase.timestamp on completion, so a healthy
+  regression task can run well past stuck_deadline_hours after hours spent in
+  minimization. Add regression's completion window on top of the base deadline
+  so healthy regressions are not retried in parallel and daily runs avoid exact
+  48h jitter skips.
+  """
+  base_delta = datetime.timedelta(hours=stuck_deadline_hours)
+  if task_name == 'regression':
+    return base_delta + _get_task_completion_window(task_name)
+  return base_delta
+
+
+def _is_past_stuck_deadline(testcase: data_types.Testcase, task_name: str,
                             config: ScriptConfig) -> bool:
   """Returns whether the testcase is old enough to be considered stuck."""
-  reference_time = dates.normalize_utc_naive(testcase.timestamp or
-                                             testcase.get_created_time())
-  if reference_time is None:
+  testcase_time = (
+      dates.normalize_utc_naive(testcase.timestamp) or
+      dates.normalize_utc_naive(testcase.get_created_time()))
+  redo_time = dates.normalize_utc_naive(
+      testcase.get_metadata(LAST_ANALYSIS_REDO_TIME_KEY))
+  prior_minimize_retry_time = None
+  if (task_name == 'regression' and
+      (testcase.get_metadata(RETRY_STAGE_KEY) or 'minimize') == 'minimize'):
+    prior_minimize_retry_time = dates.normalize_utc_naive(
+        testcase.get_metadata(RETRY_LAST_ATTEMPT_TIME_KEY))
+  reference_times = [
+      t for t in (testcase_time, redo_time, prior_minimize_retry_time)
+      if t is not None
+  ]
+  if not reference_times:
     logs.warning(
         f'Testcase {_get_testcase_id(testcase)} has no valid timestamp or '
         'created time; treating as past stuck deadline.')
     return True
-  return reference_time < config.stuck_deadline
+  reference_time = max(reference_times)
+  stuck_deadline = config.current_time - _get_stuck_deadline_delta(
+      task_name, config.stuck_deadline_hours)
+  return reference_time < stuck_deadline
 
 
 def _has_associated_bug(testcase: data_types.Testcase) -> bool:
@@ -238,21 +265,34 @@ def _should_expire_stuck_testcase(testcase: data_types.Testcase, task_name: str,
 def _is_open_reproducible_processed(testcase: data_types.Testcase) -> bool:
   """Returns whether a freshly fetched testcase still needs stuck handling."""
   return bool(testcase.open and testcase.status == 'Processed' and
-              not testcase.one_time_crasher_flag and not testcase.fixed and
-              not data_handler.critical_tasks_completed(testcase))
+              not testcase.one_time_crasher_flag and not testcase.fixed)
 
 
-def _get_stuck_reason(testcase: data_types.Testcase) -> str:
-  """Generates a human-readable reason for why a testcase is stuck."""
-  reasons = []
-  if not testcase.minimized_keys:
-    reasons.append(StuckReason.IS_NOT_MINIMIZED)
-  if not testcase.regression:
-    reasons.append(StuckReason.NO_REGRESSION_RANGE)
-  if (utils.is_chromium() and not testcase.is_impact_set_flag and
-      data_handler.is_impact_required(testcase)):
-    reasons.append(StuckReason.NO_IMPACT_SET)
-  return ', '.join(reasons)
+def _get_actionable_target(
+    testcase: data_types.Testcase,
+    config: ScriptConfig,
+) -> tuple[data_types.Testcase, str] | None:
+  """Returns a verified (target, task_name) pair, re-fetching in non-dry-run."""
+  expected_task = get_task_to_retry(testcase)
+  if not expected_task:
+    return None
+
+  if not config.non_dry_run:
+    return testcase, expected_task
+
+  try:
+    target = data_handler.get_testcase_by_id(testcase.key.id())
+  except errors.InvalidTestcaseError:
+    return None
+  if not _is_open_reproducible_processed(target):
+    return None
+  task_name = get_task_to_retry(target)
+  if not task_name or task_name != expected_task:
+    return None
+  if (not _is_past_stuck_deadline(target, task_name, config) or
+      _is_in_cooldown(target, task_name, config)):
+    return None
+  return target, task_name
 
 
 def restart_analysis_for_testcases(
@@ -272,29 +312,15 @@ def restart_analysis_for_testcases(
                 'restarts for this run. Exiting remediation loop.')
       break
 
-    expected_task = get_task_to_retry(testcase)
-    if not expected_task:
+    resolved = _get_actionable_target(testcase, config)
+    if resolved is None:
       continue
-
-    target = testcase
-    if config.non_dry_run:
-      try:
-        target = data_handler.get_testcase_by_id(testcase.key.id())
-      except errors.InvalidTestcaseError:
-        continue
-      if not _is_open_reproducible_processed(target):
-        continue
-
-    task_name = get_task_to_retry(target)
-    if task_name != expected_task:
-      continue
-    if config.non_dry_run and (_is_in_cooldown(
-        target, task_name, config) or _has_reached_max_attempts(
-            target, task_name, config.max_retry_attempts)):
+    target, task_name = resolved
+    if config.non_dry_run and _has_reached_max_attempts(
+        target, task_name, config.max_retry_attempts):
       continue
 
     testcase_id = _get_testcase_id(target)
-    stuck_reason = _get_stuck_reason(target)
     attempt_count = _get_stage_attempt_count(target, task_name)
 
     log_prefix = ('[DRY RUN] Would retrigger'
@@ -302,7 +328,6 @@ def restart_analysis_for_testcases(
 
     logs.warning(f"{log_prefix} '{task_name}' for stuck testcase "
                  f'{testcase_id}. (Attempt #{attempt_count + 1}). '
-                 f'Reason: Testcase {stuck_reason}. '
                  f'Details: [Job: {target.job_type}, '
                  f'Crash Type: {target.crash_type}, '
                  f'Fuzzer: {target.fuzzer_name}]')
@@ -342,25 +367,12 @@ def expire_stuck_testcases(testcases_to_expire: list[data_types.Testcase],
   """
   expired_count = 0
   for testcase in testcases_to_expire:
-    expected_task = get_task_to_retry(testcase)
-    if not expected_task:
+    resolved = _get_actionable_target(testcase, config)
+    if resolved is None:
       continue
-
-    target = testcase
-    if config.non_dry_run:
-      try:
-        target = data_handler.get_testcase_by_id(testcase.key.id())
-      except errors.InvalidTestcaseError:
-        continue
-      if not _is_open_reproducible_processed(target):
-        continue
-
-    task_name = get_task_to_retry(target)
-    if task_name != expected_task:
-      continue
-    if config.non_dry_run and (
-        _is_in_cooldown(target, task_name, config) or
-        not _should_expire_stuck_testcase(target, task_name, config)):
+    target, task_name = resolved
+    if config.non_dry_run and not _should_expire_stuck_testcase(
+        target, task_name, config):
       continue
 
     testcase_id = _get_testcase_id(target)
@@ -429,11 +441,13 @@ def filter_and_categorize_candidates(
 
   for testcase in candidates:
     total_candidates += 1
-    if testcase.fixed or data_handler.critical_tasks_completed(testcase):
+    if testcase.fixed or (testcase.minimized_keys and testcase.regression and
+                          not testcase.analyze_pending):
       skipped_as_complete += 1
       continue
-    if not _is_past_stuck_deadline(testcase, config):
-      skipped_too_recent += 1
+    task_name = get_task_to_retry(testcase)
+    if task_name is None:
+      skipped_non_retryable += 1
       continue
     if testcase.job_type not in valid_jobs:
       logs.error(
@@ -441,9 +455,8 @@ def filter_and_categorize_candidates(
           f"'{testcase.job_type}' no longer exists in Job entities.")
       skipped_for_invalid_job += 1
       continue
-    task_name = get_task_to_retry(testcase)
-    if task_name is None:
-      skipped_non_retryable += 1
+    if not _is_past_stuck_deadline(testcase, task_name, config):
+      skipped_too_recent += 1
       continue
     if _is_in_cooldown(testcase, task_name, config):
       skipped_for_cooldown += 1

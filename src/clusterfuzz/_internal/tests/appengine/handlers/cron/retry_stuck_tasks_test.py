@@ -18,6 +18,7 @@ import os
 import unittest
 from unittest import mock
 
+from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.cron import retry_stuck_tasks
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
@@ -129,23 +130,25 @@ class RetryStuckTasksTest(unittest.TestCase):
   def test_query_and_categorize_candidates_end_to_end(self):
     """Real Datastore query executes cleanly and categorizes all buckets."""
     tc_restart = self._create_testcase(age_hours=48)
-    # Skipped as complete.
+    # Skipped as complete (minimize and regression done, even without impact
+    # or on a deleted job).
     self._create_testcase(
         age_hours=48,
         minimized_keys='MIN',
         regression='1:2',
         is_impact_set_flag=True)
+    self._create_testcase(
+        age_hours=48,
+        job_type='deleted_job',
+        minimized_keys='MIN',
+        regression='1:2',
+        is_impact_set_flag=False)
     # Skipped as too recent.
     self._create_testcase(age_hours=6)
     # Skipped for deleted job.
     self._create_testcase(age_hours=48, job_type='deleted_job')
-    # Skipped as non-retryable (analyze_pending and impact-only).
+    # Skipped as non-retryable (analyze_pending).
     self._create_testcase(age_hours=48, analyze_pending=True)
-    self._create_testcase(
-        age_hours=48,
-        minimized_keys='MIN',
-        regression='1:2',
-        is_impact_set_flag=False)
     # Skipped for cooldown.
     self._create_testcase(
         age_hours=48,
@@ -197,10 +200,10 @@ class RetryStuckTasksTest(unittest.TestCase):
                      [tc_to_expire.key.id()])
     self.assertEqual([tc.key.id() for tc in results.skipped_max_attempts],
                      [tc_exhausted_recent.key.id()])
-    self.assertEqual(results.skipped_as_complete, 1)
+    self.assertEqual(results.skipped_as_complete, 2)
     self.assertEqual(results.skipped_too_recent, 1)
     self.assertEqual(results.skipped_for_invalid_job, 1)
-    self.assertEqual(results.skipped_non_retryable, 2)
+    self.assertEqual(results.skipped_non_retryable, 1)
     self.assertEqual(results.skipped_for_cooldown, 1)
 
   def test_main_dry_run_does_not_mutate_datastore_or_enqueue(self):
@@ -257,8 +260,8 @@ class RetryStuckTasksTest(unittest.TestCase):
         updated_reg.get_metadata(retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY), 1)
 
   def test_stage_transition_resets_attempt_count_for_regression(self):
-    """Minimized testcase that exhausted minimize retries gets fresh budget."""
-    tc = self._create_testcase(
+    """Minimized testcase waits past stage-chain deadline, then resets count."""
+    tc_healthy = self._create_testcase(
         age_hours=9 * 24,
         minimized_keys='MIN_KEY',
         regression='',
@@ -270,12 +273,27 @@ class RetryStuckTasksTest(unittest.TestCase):
             retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
                 self.now - datetime.timedelta(hours=24),
         })
+    tc_stuck = self._create_testcase(
+        age_hours=9 * 24,
+        minimized_keys='MIN_KEY',
+        regression='',
+        metadata={
+            retry_stuck_tasks.RETRY_STAGE_KEY:
+                'minimize',
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+                3,
+            retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+                self.now - datetime.timedelta(hours=47),
+        })
 
     self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_called_once_with(
-        'regression', tc.key.id(), 'mac_asan_job', queue='jobs-mac')
-    updated = tc.key.get()
+        'regression', tc_stuck.key.id(), 'mac_asan_job', queue='jobs-mac')
+    self.assertEqual(
+        tc_healthy.key.get().get_metadata(retry_stuck_tasks.RETRY_STAGE_KEY),
+        'minimize')
+    updated = tc_stuck.key.get()
     self.assertTrue(updated.open)
     self.assertEqual(
         updated.get_metadata(retry_stuck_tasks.RETRY_STAGE_KEY), 'regression')
@@ -412,8 +430,8 @@ class RetryStuckTasksTest(unittest.TestCase):
         retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY))
 
   def test_legacy_metadata_without_stage_resets_count_for_regression(self):
-    """Legacy retry counts without stage metadata do not carry into regression."""
-    tc = self._create_testcase(
+    """Legacy retry metadata protects healthy regression, then resets count."""
+    tc_healthy = self._create_testcase(
         age_hours=9 * 24,
         minimized_keys='MIN_KEY',
         regression='',
@@ -423,12 +441,24 @@ class RetryStuckTasksTest(unittest.TestCase):
             retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
                 self.now - datetime.timedelta(hours=24),
         })
+    tc_stuck = self._create_testcase(
+        age_hours=9 * 24,
+        minimized_keys='MIN_KEY',
+        regression='',
+        metadata={
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+                3,
+            retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+                self.now - datetime.timedelta(hours=47),
+        })
 
     self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_called_once_with(
-        'regression', tc.key.id(), 'mac_asan_job', queue='jobs-mac')
-    updated = tc.key.get()
+        'regression', tc_stuck.key.id(), 'mac_asan_job', queue='jobs-mac')
+    self.assertIsNone(tc_healthy.key.get().get_metadata(
+        retry_stuck_tasks.RETRY_STAGE_KEY))
+    updated = tc_stuck.key.get()
     self.assertTrue(updated.open)
     self.assertEqual(
         updated.get_metadata(retry_stuck_tasks.RETRY_STAGE_KEY), 'regression')
@@ -683,3 +713,112 @@ class RetryStuckTasksTest(unittest.TestCase):
     self.assertFalse(tc2.key.get().open)
     self.mock.emit.assert_called_once()
     self.assertEqual(self.mock.emit.call_args[0][0].testcase_id, tc2.key.id())
+
+  def test_regression_stuck_deadline_accounts_for_stage_duration(self):
+    """Regression waits past base deadline plus completion window."""
+    tc_healthy_reg = self._create_testcase(
+        age_hours=30, minimized_keys='MIN_KEY', regression='')
+    tc_stuck_reg = self._create_testcase(
+        age_hours=47, minimized_keys='MIN_KEY', regression='')
+
+    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+
+    self.mock.add_task.assert_called_once_with(
+        'regression', tc_stuck_reg.key.id(), 'mac_asan_job', queue='jobs-mac')
+    self.assertIsNone(tc_healthy_reg.key.get().get_metadata(
+        retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY))
+    self.assertEqual(
+        tc_stuck_reg.key.get().get_metadata(
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY), 1)
+
+  def test_manual_redo_protects_old_testcase_for_full_stage_deadlines(self):
+    """Manual redo resets stuck deadlines for both minimize and regression."""
+    tc_min_recent = self._create_testcase(
+        age_hours=72,
+        minimized_keys='MIN_KEY',
+        metadata={
+            retry_stuck_tasks.RETRY_STAGE_KEY:
+                'minimize',
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+                3,
+            retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+                self.now - datetime.timedelta(hours=48),
+        })
+    tc_both_in_reg = self._create_testcase(
+        age_hours=72,
+        minimized_keys='MIN_KEY',
+        regression='1:2',
+    )
+    tc_min_expired_redo = self._create_testcase(
+        age_hours=72,
+        minimized_keys='MIN_KEY',
+    )
+
+    # 16h ago: past 12h cooldown, still within 24h minimize stuck deadline.
+    self.mock.utcnow.return_value = self.now - datetime.timedelta(hours=16)
+    tasks.redo_testcase(tc_min_recent, ['minimize'], 'sheriff@example.com')
+
+    # 28h ago: past 22.5h cooldown after minimize finished, within 48h
+    # regression stuck deadline.
+    self.mock.utcnow.return_value = self.now - datetime.timedelta(hours=28)
+    tasks.redo_testcase(tc_both_in_reg, ['minimize', 'regression'],
+                        'sheriff@example.com')
+    tc_both_in_reg = tc_both_in_reg.key.get()
+    tc_both_in_reg.minimized_keys = 'MIN_KEY'
+    tc_both_in_reg.put()
+
+    # 25h ago: past 24h minimize stuck deadline, should now retry.
+    self.mock.utcnow.return_value = self.now - datetime.timedelta(hours=25)
+    tasks.redo_testcase(tc_min_expired_redo, ['minimize'],
+                        'sheriff@example.com')
+
+    self.mock.utcnow.return_value = self.now
+    self.mock.add_task.reset_mock()
+
+    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+
+    self.mock.add_task.assert_called_once_with(
+        'minimize',
+        tc_min_expired_redo.key.id(),
+        'mac_asan_job',
+        queue='jobs-mac')
+    self.assertIsNone(tc_min_recent.key.get().get_metadata(
+        retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY))
+    self.assertIsNone(tc_both_in_reg.key.get().get_metadata(
+        retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY))
+    self.assertEqual(
+        tc_min_expired_redo.key.get().get_metadata(
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY), 1)
+
+  def test_concurrent_manual_redo_blocks_restart_and_expiry_on_refetch(self):
+    """Manual redo between scan and action skips restart and expiry."""
+    tc_restart = self._create_testcase(age_hours=72)
+    tc_expire = self._create_testcase(
+        age_hours=24 * 8,
+        metadata={
+            retry_stuck_tasks.RETRY_STAGE_KEY:
+                'minimize',
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+                3,
+            retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+                self.now - datetime.timedelta(hours=48),
+        })
+    config = retry_stuck_tasks.get_script_config(
+        retry_stuck_tasks.parse_script_args(['--non-dry-run']))
+    # Keep pre-redo snapshots as if already categorized during the scan.
+    stale_restart = tc_restart.key.get()
+    stale_expire = tc_expire.key.get()
+
+    tasks.redo_testcase(tc_restart, ['minimize'], 'sheriff@example.com')
+    tasks.redo_testcase(tc_expire, ['minimize'], 'sheriff@example.com')
+    self.mock.add_task.reset_mock()
+
+    restarted = retry_stuck_tasks.restart_analysis_for_testcases(
+        [stale_restart], config)
+    expired = retry_stuck_tasks.expire_stuck_testcases([stale_expire], config)
+
+    self.assertEqual(restarted, 0)
+    self.assertEqual(expired, 0)
+    self.mock.add_task.assert_not_called()
+    self.assertTrue(tc_expire.key.get().open)
+    self.mock.emit.assert_not_called()

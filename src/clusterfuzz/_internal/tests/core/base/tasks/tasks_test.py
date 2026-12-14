@@ -1239,24 +1239,73 @@ class RedoTestcaseProgressionRetryResetTest(unittest.TestCase):
     self.assertIsNone(updated.get_metadata('progression_bad_min_build_retry'))
     self.assertIsNone(updated.get_metadata('potentially_flaky'))
 
-  def test_redo_clears_stuck_retry_metadata(self):
-    """Tests redoing minimize, regression, or progression clears retry state."""
-    for task_name in ('minimize', 'regression', 'progression'):
-      with self.subTest(task=task_name):
+  def test_redo_clears_stuck_retry_metadata_and_records_redo_time(self):
+    """Tests minimize/regression redo clears retry state and stamps redo time."""
+    now = datetime.datetime(2026, 12, 4, 12, 0, 0)
+    with mock.patch(
+        'clusterfuzz._internal.base.utils.utcnow', return_value=now):
+      for task_list in (
+          ['minimize'],
+          ['regression'],
+          ['minimize', 'regression', 'progression'],
+      ):
+        with self.subTest(tasks=task_list):
+          testcase = test_utils.create_generic_testcase()
+          testcase.job_type = 'linux_asan_app'
+          testcase.set_metadata(
+              tasks.STUCK_RETRY_STAGE_KEY, 'regression', update_testcase=False)
+          testcase.set_metadata(
+              tasks.STUCK_RETRY_ATTEMPT_COUNT_KEY, 3, update_testcase=False)
+          testcase.set_metadata(
+              tasks.STUCK_RETRY_LAST_ATTEMPT_TIME_KEY,
+              datetime.datetime(2026, 12, 3, 10, 0, 0),
+              update_testcase=False)
+          testcase.put()
+
+          tasks.redo_testcase(testcase, task_list, 'sheriff@example.com')
+
+          updated = testcase.key.get()
+          for key in tasks.STUCK_RETRY_METADATA_KEYS:
+            self.assertIsNone(updated.get_metadata(key))
+          self.assertEqual(
+              updated.get_metadata(tasks.LAST_ANALYSIS_REDO_TIME_KEY), now)
+
+  def test_redo_progression_clears_stuck_retry_metadata_only_when_reopening(
+      self):
+    """Tests progression-only redo clears stuck metadata only on reopen."""
+    last_attempt = datetime.datetime(2026, 12, 3, 10, 0, 0)
+    for open_flag, fixed, expect_cleared in (
+        (True, '', False),
+        (False, 'NA', True),
+    ):
+      with self.subTest(open=open_flag, fixed=fixed):
         testcase = test_utils.create_generic_testcase()
         testcase.job_type = 'linux_asan_app'
+        testcase.open = open_flag
+        testcase.fixed = fixed
         testcase.set_metadata(
-            tasks.STUCK_RETRY_STAGE_KEY, task_name, update_testcase=False)
+            tasks.STUCK_RETRY_STAGE_KEY, 'minimize', update_testcase=False)
         testcase.set_metadata(
             tasks.STUCK_RETRY_ATTEMPT_COUNT_KEY, 3, update_testcase=False)
         testcase.set_metadata(
             tasks.STUCK_RETRY_LAST_ATTEMPT_TIME_KEY,
-            datetime.datetime(2026, 12, 3, 10, 0, 0),
+            last_attempt,
             update_testcase=False)
         testcase.put()
 
-        tasks.redo_testcase(testcase, [task_name], 'sheriff@example.com')
+        tasks.redo_testcase(testcase, ['progression'], 'sheriff@example.com')
 
         updated = testcase.key.get()
-        for key in tasks.STUCK_RETRY_METADATA_KEYS:
-          self.assertIsNone(updated.get_metadata(key))
+        if expect_cleared:
+          for key in tasks.STUCK_RETRY_METADATA_KEYS:
+            self.assertIsNone(updated.get_metadata(key))
+        else:
+          self.assertEqual(
+              updated.get_metadata(tasks.STUCK_RETRY_STAGE_KEY), 'minimize')
+          self.assertEqual(
+              updated.get_metadata(tasks.STUCK_RETRY_ATTEMPT_COUNT_KEY), 3)
+          self.assertEqual(
+              updated.get_metadata(tasks.STUCK_RETRY_LAST_ATTEMPT_TIME_KEY),
+              last_attempt)
+        self.assertIsNone(
+            updated.get_metadata(tasks.LAST_ANALYSIS_REDO_TIME_KEY))
