@@ -447,6 +447,7 @@ class TestcaseRunningTest(fake_filesystem_unittest.TestCase):
     os.environ['FUZZER_DIR'] = '/fuzzer'
     os.environ['WARMUP_TIMEOUT'] = '120'
     os.environ['BOT_NAME'] = 'bot_name'
+    os.environ['TASK_NAME'] = 'fuzz'
 
     data_types.FuzzTarget(engine='engine', project=None, binary='target').put()
 
@@ -1139,6 +1140,7 @@ class GetCommandLineFlagsTest(fake_filesystem_unittest.TestCase):
 
     os.environ['FAIL_WAIT'] = '0'
     os.environ['FAIL_RETRIES'] = '1'
+    os.environ['TASK_NAME'] = 'fuzz'
 
     self.fs.create_file('/fuzz-testcase')
 
@@ -1165,6 +1167,109 @@ class GetCommandLineFlagsTest(fake_filesystem_unittest.TestCase):
     """Test both APP_ARGS and additional args."""
     self.assertEqual('',
                      testcase_manager.get_command_line_flags('/fuzz-testcase'))
+
+  def test_ignores_flags_file_for_non_fuzz_tasks(self):
+    """Tests that disk flags-<suffix> files are only read during fuzz tasks."""
+    os.environ['ADDITIONAL_COMMAND_LINE_FLAGS'] = '--env-flag'
+    self.fs.create_file('/fuzz-x___0')
+    self.fs.create_file('/flags-x___0', contents='--injected')
+    self.fs.create_file('/flags-testcase', contents='--injected')
+
+    for task_name in ('minimize', 'analyze', 'progression', 'variant', '',
+                      None):
+      with self.subTest(task_name=task_name):
+        if task_name is None:
+          os.environ.pop('TASK_NAME', None)
+        else:
+          os.environ['TASK_NAME'] = task_name
+        self.assertEqual(
+            '--env-flag',
+            testcase_manager.get_additional_command_line_flags('/fuzz-x___0'))
+        self.assertEqual(
+            '--env-flag',
+            testcase_manager.get_additional_command_line_flags(
+                '/fuzz-testcase'))
+
+    os.environ['TASK_NAME'] = 'fuzz'
+    self.assertEqual(
+        '--env-flag --injected',
+        testcase_manager.get_additional_command_line_flags('/fuzz-testcase'))
+
+
+class GetCommandLineHttpUrlQuotingTest(fake_filesystem_unittest.TestCase):
+  """Tests HTTP URL percent-encoding in get_command_line_for_application."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    test_utils.set_up_pyfakefs(self)
+    os.environ['APP_PATH'] = '/app/chrome'
+    os.environ['APP_NAME'] = 'chrome'
+    os.environ['APP_DIR'] = '/app'
+    os.environ['INPUT_DIR'] = '/input'
+    os.environ['FUZZ_INPUTS'] = '/input/fuzzed-testcases'
+    os.environ['CRASH_STACKTRACES_DIR'] = '/stacks'
+    os.environ['FUZZER_DIR'] = '/fuzzer'
+    os.environ['ROOT_DIR'] = '/root'
+    os.environ['BOT_TMPDIR'] = '/bot-tmp'
+    os.environ['USER_PROFILE_IN_MEMORY'] = 'True'
+    os.environ['APP_ARGS'] = '%TESTCASE_FILE_URL%'
+    self.fs.create_dir('/app')
+    self.fs.create_dir('/bot-tmp')
+
+  def test_http_url_percent_encodes_shell_metacharacters(self):
+    """Tests that testcase_http_url encodes quotes and shell characters."""
+    file_path = "/input/fuzzed-testcases/fuzz-' ; id ; '$(x)#?.html"
+    self.fs.create_file(file_path, contents='<html></html>')
+
+    command = testcase_manager.get_command_line_for_application(
+        file_to_run=file_path, needs_http=True)
+
+    self.assertEqual(
+        '/app/chrome http://127.0.0.1:8000/fuzzed-testcases/'
+        'fuzz-%27%20%3B%20id%20%3B%20%27%24%28x%29%23%3F.html', command)
+
+  def test_android_http_launch_command_does_not_break_single_quotes(self):
+    """Tests that Android APP_LAUNCH_COMMAND stays quoted on HTTP retry."""
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['PKG_NAME'] = 'org.chromium.chrome'
+    os.environ['APP_LAUNCH_COMMAND'] = (
+        "shell am start -a android.intent.action.MAIN -n %PKG_NAME%/.Main "
+        "'%TESTCASE_FILE_URL%'")
+    file_path = "/input/fuzzed-testcases/fuzz-' ; id ; '.html"
+    self.fs.create_file(file_path, contents='<html></html>')
+
+    command = testcase_manager.get_command_line_for_application(
+        file_to_run=file_path, needs_http=True)
+
+    self.assertEqual(
+        "shell am start -a android.intent.action.MAIN "
+        "-n org.chromium.chrome/.Main "
+        "'http://127.0.0.1:8000/fuzzed-testcases/"
+        "fuzz-%27%20%3B%20id%20%3B%20%27.html'", command)
+
+  def test_http_url_handles_surrogateescape_filenames(self):
+    """Tests surrogateescape, unpaired surrogate, and UTF-8 filenames do not
+    crash when needs_http is False or True."""
+    for filename, expected_encoded in [
+        ('fuzz-\udcff.html', 'fuzz-%FF.html'),
+        ('fuzz-\ud800.html', 'fuzz-%ED%A0%80.html'),
+        ('fuzz-caf\u00e9.html', 'fuzz-caf%C3%A9.html'),
+    ]:
+      with self.subTest(filename=filename):
+        file_path = f'/input/fuzzed-testcases/{filename}'
+        self.fs.create_file(file_path, contents='<html></html>')
+
+        os.environ['APP_ARGS'] = '%TESTCASE%'
+        command_no_http = testcase_manager.get_command_line_for_application(
+            file_to_run=file_path, needs_http=False)
+        self.assertEqual(f'/app/chrome {file_path}', command_no_http)
+
+        os.environ['APP_ARGS'] = '%TESTCASE_FILE_URL%'
+        command_http = testcase_manager.get_command_line_for_application(
+            file_to_run=file_path, needs_http=True)
+        self.assertEqual(
+            f'/app/chrome http://127.0.0.1:8000/fuzzed-testcases/'
+            f'{expected_encoded}', command_http)
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -1262,7 +1367,7 @@ class CheckForBadBuildTest(unittest.TestCase):
     test_helpers.patch(self, [
         'clusterfuzz._internal.bot.testcase_manager.get_command_line_for_application',
         'clusterfuzz._internal.platforms.android.app.get_package_name',
-        'clusterfuzz._internal.platforms.android.adb.get_process_and_child_pids',
+        'clusterfuzz._internal.platforms.android.util.is_package_running',
         'clusterfuzz._internal.platforms.android.app.stop',
         'clusterfuzz._internal.system.process_handler.run_process',
         'clusterfuzz._internal.system.process_handler.terminate_stale_application_instances',
@@ -1278,7 +1383,7 @@ class CheckForBadBuildTest(unittest.TestCase):
     self.mock.run_process.return_value = (
         0, 1.0, 'Starting: Intent ...\nProcess org.chromium.chrome has died')
     self.mock.get_package_name.return_value = 'org.chromium.chrome'
-    self.mock.get_process_and_child_pids.return_value = []
+    self.mock.is_package_running.return_value = False
 
     build_data = testcase_manager.check_for_bad_build(
         job_type='aluminium_asan_chrome_public', crash_revision=123)
@@ -1292,11 +1397,10 @@ class CheckForBadBuildTest(unittest.TestCase):
     environment.set_value('OS_OVERRIDE', 'ANDROID')
     self.mock.run_process.return_value = (0, 1.0, 'Starting: Intent ...')
     self.mock.get_package_name.return_value = 'org.chromium.chrome'
-    self.mock.get_process_and_child_pids.return_value = [2155]
+    self.mock.is_package_running.return_value = True
     call_order = mock.Mock()
     call_order.attach_mock(self.mock.run_process, 'run_process')
-    call_order.attach_mock(self.mock.get_process_and_child_pids,
-                           'get_process_and_child_pids')
+    call_order.attach_mock(self.mock.is_package_running, 'is_package_running')
     call_order.attach_mock(self.mock.stop, 'stop')
 
     build_data = testcase_manager.check_for_bad_build(
@@ -1306,14 +1410,14 @@ class CheckForBadBuildTest(unittest.TestCase):
     self.assertEqual(build_data.revision, 123)
     self.assertTrue(
         self.mock.run_process.call_args.kwargs['dont_terminate_android_app'])
-    self.assertEqual(['run_process', 'get_process_and_child_pids', 'stop'],
+    self.assertEqual(['run_process', 'is_package_running', 'stop'],
                      [name for name, _, _ in call_order.mock_calls])
 
   def test_android_no_package_name_skips_process_check(self):
     """Test that Android fuzzing without an APK package (e.g. a native binary
     target) does not run the package process-liveness check at all. Expects
-    get_process_and_child_pids to never be called and, with a clean run, the
-    build not to be flagged as bad."""
+    is_package_running to never be called and, with a clean run, the build not
+    to be flagged as bad."""
     environment.set_value('OS_OVERRIDE', 'ANDROID')
     self.mock.run_process.return_value = (0, 1.0, 'Running 1 inputs...')
     self.mock.get_package_name.return_value = None
@@ -1321,7 +1425,7 @@ class CheckForBadBuildTest(unittest.TestCase):
     build_data = testcase_manager.check_for_bad_build(
         job_type='android_libfuzzer_target', crash_revision=123)
 
-    self.mock.get_process_and_child_pids.assert_not_called()
+    self.mock.is_package_running.assert_not_called()
     self.mock.stop.assert_not_called()
     self.assertFalse(build_data.is_bad_build)
     self.assertEqual(build_data.revision, 123)
@@ -1339,7 +1443,7 @@ class CheckForBadBuildTest(unittest.TestCase):
     build_data = testcase_manager.check_for_bad_build(
         job_type='android_libfuzzer_target', crash_revision=123)
 
-    self.mock.get_process_and_child_pids.assert_not_called()
+    self.mock.is_package_running.assert_not_called()
     self.assertTrue(build_data.is_bad_build)
     self.assertEqual(build_data.revision, 123)
 
@@ -1352,7 +1456,7 @@ class CheckForBadBuildTest(unittest.TestCase):
         1, 1.0,
         'ERROR: AddressSanitizer: SEGV on unknown address 0x000000000000')
     self.mock.get_package_name.return_value = 'org.chromium.chrome'
-    self.mock.get_process_and_child_pids.return_value = [2155]
+    self.mock.is_package_running.return_value = True
 
     build_data = testcase_manager.check_for_bad_build(
         job_type='aluminium_asan_chrome_public', crash_revision=123)
@@ -1365,7 +1469,7 @@ class CheckForBadBuildTest(unittest.TestCase):
     environment.set_value('OS_OVERRIDE', 'ANDROID')
     self.mock.run_process.return_value = (0, 1.0, 'Starting: Intent ...')
     self.mock.get_package_name.return_value = 'org.chromium.chrome'
-    self.mock.get_process_and_child_pids.side_effect = RuntimeError('adb error')
+    self.mock.is_package_running.side_effect = RuntimeError('adb error')
 
     with self.assertRaises(RuntimeError):
       testcase_manager.check_for_bad_build(

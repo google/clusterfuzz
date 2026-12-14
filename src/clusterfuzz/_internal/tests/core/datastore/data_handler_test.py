@@ -105,6 +105,23 @@ class SetInitialTestcaseMetadata(fake_filesystem_unittest.TestCase):
     self.assertIsNone(testcase.get_metadata('build_url'))
     self.assertEqual('is_asan = true', testcase.get_metadata('gn_args'))
 
+  @parameterized.parameterized.expand([
+      ('', 'ANDROID:sdk_gphone64_x86_64:35', 'android',
+       'android:sdk_gphone64_x86_64:35'),
+      ('WINDOWS', '', 'windows', 'windows'),
+  ])
+  def test_derives_missing_platform_field(
+      self, platform, platform_id, expected_platform, expected_platform_id):
+    """Tests single-sided platform/platform_id derivation over host defaults."""
+    os.environ['OS_OVERRIDE'] = 'LINUX'
+    testcase = data_types.Testcase()
+
+    data_handler.set_initial_testcase_metadata(
+        testcase, platform=platform, platform_id=platform_id)
+
+    self.assertEqual(testcase.platform, expected_platform)
+    self.assertEqual(testcase.platform_id, expected_platform_id)
+
 
 @test_utils.with_cloud_emulators('datastore')
 class DataHandlerTest(unittest.TestCase):
@@ -637,10 +654,8 @@ class DataHandlerTest(unittest.TestCase):
     testcase.regression = 'nots NA'
     self.assertFalse(data_handler.critical_tasks_completed(testcase))
 
-  def test_critical_tasks_completed_swarming_job_skips_impact(self):
-    """Tests that in Chrome, impact only blocks filing for Swarming jobs while
-    SWARMING_REMOTE_EXECUTION is disabled, since impact tasks are not run for
-    Swarming jobs once it is enabled."""
+  def test_critical_tasks_completed_swarming_job_requires_impact(self):
+    """Tests that in Chrome, impact is required for Swarming jobs."""
     self.mock.is_chromium.return_value = True
     data_types.Job(
         name='swarming_job',
@@ -652,12 +667,10 @@ class DataHandlerTest(unittest.TestCase):
     testcase.is_impact_set_flag = False
     testcase.analyze_pending = False
 
-    flag = data_types.FeatureFlag(id='swarming_remote_execution', enabled=False)
-    flag.put()
+    data_types.FeatureFlag(id='swarming_remote_execution', enabled=True).put()
     self.assertFalse(data_handler.critical_tasks_completed(testcase))
 
-    flag.enabled = True
-    flag.put()
+    testcase.is_impact_set_flag = True
     self.assertTrue(data_handler.critical_tasks_completed(testcase))
 
 
@@ -742,10 +755,36 @@ class SanitizeIssueMetadataTest(unittest.TestCase):
     """Ensure non-string keys are dropped."""
     self.assertEqual({}, data_handler.sanitize_issue_metadata({1: 'a'}))
 
+  def test_non_mapping_dropped(self):
+    """Ensure metadata that is not a mapping, e.g. JSON from a worker that is
+    not an object, is dropped instead of raising."""
+    for metadata in [None, [], ['issue_labels'], 'issue_labels', 1]:
+      with self.subTest(metadata=metadata):
+        self.assertEqual({}, data_handler.sanitize_issue_metadata(metadata))
+
   def test_env_dropped(self):
     """Ensure env, which holds the memory tool options later tasks apply to
     their environment, is dropped."""
     metadata = {'env': {'ASAN_OPTIONS': {'redzone': 64}}, 'issue_labels': 'a'}
+    self.assertEqual({
+        'issue_labels': 'a'
+    }, data_handler.sanitize_issue_metadata(metadata))
+
+  def test_predator_result_dropped(self):
+    """Ensure predator_result, which holds the suspected CLs linked on the
+    testcase detail page, is dropped."""
+    metadata = {
+        'predator_result': {
+            'result': {
+                'found': True,
+                'suspected_cls': [{
+                    'url': 'javascript:alert(1)'
+                }],
+                'feedback_url': 'javascript:alert(2)',
+            }
+        },
+        'issue_labels': 'a',
+    }
     self.assertEqual({
         'issue_labels': 'a'
     }, data_handler.sanitize_issue_metadata(metadata))

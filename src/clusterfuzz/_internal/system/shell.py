@@ -18,6 +18,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -519,6 +520,37 @@ def remove_directory(directory, recreate=False, ignore_errors=False):
     return False
 
   return True
+
+
+def is_path_inside_directory(path, directory, allow_missing=False):
+  """Returns True if |path| resolves strictly inside |directory|.
+
+  If |path| exists (including as a symlink), it must resolve to a regular file.
+  If |path| does not exist, returns |allow_missing| after checking containment.
+  """
+  if (not isinstance(path, str) or not isinstance(directory, str) or not path or
+      not directory or '\x00' in path or '\x00' in directory):
+    return False
+
+  if os.path.basename(path) in ('', '.', '..'):
+    return False
+
+  try:
+    try:
+      os.lstat(path)
+    except FileNotFoundError:
+      if not allow_missing:
+        return False
+    else:
+      if not stat.S_ISREG(os.stat(path).st_mode):
+        return False
+
+    real_dir = os.path.normcase(os.path.realpath(directory))
+    real_path = os.path.normcase(os.path.realpath(path))
+    return (real_path != real_dir and
+            os.path.commonpath([real_dir, real_path]) == real_dir)
+  except (OSError, ValueError):
+    return False
 
 
 def walk(directory, **kwargs):

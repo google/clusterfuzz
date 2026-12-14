@@ -274,13 +274,17 @@ class Crash:
     if self.is_uploaded():
       return
 
+    self.archived, self.absolute_path, self.archive_filename = (
+        setup.archive_testcase_and_dependencies_in_gcs(
+            self.resource_list, self.file_path, upload_url.url))
+    if self.archived is None:
+      self.archived = False
+      self.fuzzed_key = ''
+      return
     if upload_url.key:
       # TODO(metzman): Figure out if we need this check and if we can get rid of
       # the archived return value.
       self.fuzzed_key = upload_url.key
-    self.archived, self.absolute_path, self.archive_filename = (
-        setup.archive_testcase_and_dependencies_in_gcs(
-            self.resource_list, self.file_path, upload_url.url))
 
   def is_valid(self):
     """Return true if the crash is valid for processing."""
@@ -1201,7 +1205,9 @@ def create_testcase(group: uworker_msg_pb2.FuzzTaskCrashGroup,
       timeout_multiplier=get_testcase_timeout_multiplier(
           group.context.timeout_multiplier, crash, group.context.test_timeout),
       minimized_arguments=crash.arguments,
-      trusted=is_trusted)
+      trusted=is_trusted,
+      platform=uworker_output.platform,
+      platform_id=uworker_output.platform_id)
   testcase = data_handler.get_testcase_by_id(testcase_id)
   events.emit(
       events.TestcaseCreationEvent(

@@ -246,3 +246,116 @@ class ArchiveReaderTest(unittest.TestCase):
         self.assertEqual(reader.root_dir(), 'top/sub')
         with helpers.emulate_host_os(ntpath, (archive,)):
           self.assertEqual(reader.root_dir(), 'top/sub')
+
+
+class FlagsMemberMatchingTest(unittest.TestCase):
+  """Tests for archive flags-<suffix> matching helpers."""
+
+  def test_is_matching_flags_member_variants(self):
+    """Tests cross-platform normalization, zip/tar quirks, and path variants."""
+    matching_cases = [
+        ('flags-x', 'fuzz-x'),
+        ('sub/flags-x', 'sub/fuzz-x'),
+        ('./sub/a/../flags-x', 'sub/fuzz-x'),
+        (r'sub\flags-x', r'sub\fuzz-x'),
+        ('FLAGS-X', 'fuzz-x'),
+        ('SUB/Flags-x', 'sub/fuzz-x'),
+        ('flags-x ', 'fuzz-x'),
+        ('flags-x.', 'fuzz-x'),
+        ('dir/flags-x', 'fuzz-x'),
+        ('flags-', 'fuzz-'),
+        ('flags-e\u0301', 'fuzz-\u00e9'),
+        ('\ufb02ags-x', 'fuzz-x'),
+        ('flags-x/..', 'fuzz-x'),
+        ('flags-x/...', 'fuzz-x'),
+        ('flags-x/ ', 'fuzz-x'),
+        ('flags-x/ . ', 'fuzz-x'),
+        ('sub/flags-x/..', 'sub/fuzz-x'),
+        ('sub/flags-x/...', 'sub/fuzz-x'),
+        ('sub/flags-x/ /dummy', 'sub/fuzz-x'),
+        ('flags-x/dummy', 'fuzz-x'),
+        ('flags-a$(id)/dummy', 'fuzz-a$(id)'),
+        ('dir$(id)/flags-1/dummy', 'dir$(id)/fuzz-1'),
+        ('flags-x///..', 'fuzz-x'),
+        ('flags-x/./..', 'fuzz-x'),
+        ('c:flags-x', 'fuzz-x'),
+        ('//a/flags-x', 'fuzz-x'),
+        ('flags-x::$DATA', 'fuzz-x'),
+        ('flags-x', 'fuzz-x::$DATA'),
+        ('flags-x', r'c:\afuzz-x::$DATA'),
+        ('c:flags-x::$DATA/..', 'fuzz-x'),
+        ('flags-a:b', 'fuzz-a:b'),
+        ('flags-a?b', 'fuzz-a_b'),
+        ('flags-a*b', 'fuzz-a_b'),
+        ('flags-a:b', 'fuzz-a_b'),
+        ('flags-x', r'c:\afuzz-x'),
+        ('flags-x', '/abcfuzz-x'),
+        ('flags-x', '/a/bfuzz-x'),
+        ('flags-x\x00', 'fuzz-x'),
+        ('flags-x', 'fuzz-x\x00'),
+    ]
+    for member_name, testcase_path in matching_cases:
+      with self.subTest(member=member_name, testcase=testcase_path):
+        self.assertTrue(
+            archive.is_matching_flags_member(member_name, testcase_path))
+
+  def test_extract_all_empty_members_extracts_nothing(self):
+    """Tests that passing an explicit empty members list extracts nothing."""
+    with tempfile.NamedTemporaryFile(suffix='.zip') as tmp_zip_file:
+      _create_test_zip(tmp_zip_file.name, [
+          ('a.txt', b'hello', 0o100644 << 16),
+      ])
+      output_directory = tempfile.mkdtemp(prefix='zip-empty-members-')
+      self.addCleanup(shell.remove_directory, output_directory)
+
+      with archive.open(tmp_zip_file.name) as reader:
+        self.assertTrue(reader.extract_all(output_directory, members=[]))
+
+      self.assertEqual([], os.listdir(output_directory))
+
+  def test_is_matching_flags_member_non_matching_and_hostile(self):
+    """Tests non-matching files and hostile inputs return False safely."""
+    non_matching_cases = [
+        ('flags-helper.js', 'index.html'),
+        ('fuzz-dir/flags-helper.js', 'fuzz-dir/index.html'),
+        ('flags-other/dummy', 'fuzz-x'),
+        ('flags-testcase-123.html',
+         '/mnt/scratch0/bot/inputs/clusterfuzz-testcase-123.html'),
+        ('flags-y', 'fuzz-x'),
+        ('flags-x', 'FUZZ-x'),
+        ('fuzz-x', 'fuzz-x'),
+        ('flags-y\x00', 'fuzz-x'),
+        ('', 'fuzz-x'),
+        ('flags-x', ''),
+        ('/', 'fuzz-x'),
+        ('.', 'fuzz-x'),
+        ('..', 'fuzz-x'),
+        (None, 'fuzz-x'),
+        ('flags-x', None),
+        (b'flags-x', 'fuzz-x'),
+    ]
+    for member_name, testcase_path in non_matching_cases:
+      with self.subTest(member=member_name, testcase=testcase_path):
+        self.assertFalse(
+            archive.is_matching_flags_member(member_name, testcase_path))
+
+  def test_is_flags_member_for_testcase_tar_linkname(self):
+    """Tests matching tar symlink/hardlink targets via ArchiveMemberInfo."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+      link = tarfile.TarInfo('evil')
+      link.type = tarfile.SYMTYPE
+      link.linkname = 'flags-x'
+      tf.addfile(link)
+      safe = tarfile.TarInfo('other')
+      safe.type = tarfile.SYMTYPE
+      safe.linkname = 'resource.js'
+      tf.addfile(safe)
+    buf.seek(0)
+
+    with archive.open('test.tar', buf) as reader:
+      members = reader.list_members()
+
+    self.assertEqual(2, len(members))
+    self.assertTrue(archive.is_flags_member_for_testcase(members[0], 'fuzz-x'))
+    self.assertFalse(archive.is_flags_member_for_testcase(members[1], 'fuzz-x'))

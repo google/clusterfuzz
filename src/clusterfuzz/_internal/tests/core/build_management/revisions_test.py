@@ -730,3 +730,34 @@ class GooglesourceUrlTest(unittest.TestCase):
         'https://cr-rev.appspot.com/_ah/api/crrev/v1/get_numbering',
     ]:
       self.assertFalse(revisions._is_googlesource_url(url), url)  # pylint: disable=protected-access
+
+
+class FormatRevisionListTest(unittest.TestCase):
+  """Tests for format_revision_list."""
+
+  def setUp(self):
+    # Components, revisions and urls are set by the build (e.g. srcmap.json).
+    self.revisions = [{
+        'component': '<img src=1 onerror=alert(1)>',
+        'link_text': '<img src=1 onerror=alert(2)>:"2"',
+        'link_url': 'https://github.com/x"><img src=1 onerror=alert(3)>',
+    }, {
+        'component': 'Name',
+        'link_text': '<img src=1 onerror=alert(4)>',
+    }]
+
+  def test_html_is_escaped(self):
+    """Test that values can't inject html."""
+    self.assertEqual(
+        revisions.format_revision_list(self.revisions),
+        '&lt;img src=1 onerror=alert(1)&gt;: <a target="_blank" href="'
+        'https://github.com/x&quot;&gt;&lt;img src=1 onerror=alert(3)&gt;">'
+        '&lt;img src=1 onerror=alert(2)&gt;:&quot;2&quot;</a><br />'
+        'Name: &lt;img src=1 onerror=alert(4)&gt;<br />')
+
+  def test_text_is_not_escaped(self):
+    """Test that plain text (e.g. for issue descriptions) is left as is."""
+    self.assertEqual(
+        revisions.format_revision_list(self.revisions, use_html=False),
+        '<img src=1 onerror=alert(1)>: <img src=1 onerror=alert(2)>:"2"\n'
+        'Name: <img src=1 onerror=alert(4)>\n')

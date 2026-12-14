@@ -15,6 +15,7 @@
 
 from dataclasses import dataclass
 import os
+import posixpath
 import re
 
 from clusterfuzz._internal.metrics import logs
@@ -125,14 +126,20 @@ def get_device_path(local_path):
 
 def get_local_path(device_path):
   """Returns local path for the given device path."""
-  if not device_path.startswith(android.constants.DEVICE_FUZZING_DIR + '/'):
+  if (not isinstance(device_path, str) or not device_path or
+      '\x00' in device_path or '\\' in device_path):
+    logs.error('Bad device path: ' + repr(device_path))
+    return None
+
+  device_root = posixpath.normpath(android.constants.DEVICE_FUZZING_DIR)
+  normalized = posixpath.normpath(device_path)
+  if not normalized.startswith(device_root + '/'):
     logs.error('Bad device path: ' + device_path)
     return None
 
+  rel_path = normalized[len(device_root) + 1:]
   root_directory = environment.get_root_directory()
-  return os.path.join(
-      root_directory,
-      os.path.relpath(device_path, android.constants.DEVICE_FUZZING_DIR))
+  return os.path.join(root_directory, *rel_path.split('/'))
 
 
 def is_testcase_deprecated(platform_id=None):
@@ -244,7 +251,7 @@ def activity_crashed(exit_info: ProcessExitInfo | None) -> bool:
     True if exit_info indicates an activity crash, False otherwise.
   """
   if not exit_info:
-    logs.warning('[Android] Exit info empty, not checking for crashes.')
+    logs.debug('[Android] Exit info empty, not checking for crashes.')
     return False
 
   if exit_info.reason in (constants.ExitReason.CRASH_NATIVE,
@@ -278,3 +285,37 @@ def activity_crashed_by_package(app_package: str) -> bool:
 
   exit_info = get_exit_info_for_pid(app_package, pid)
   return activity_crashed(exit_info)
+
+
+def is_package_running(app_package: str) -> bool:
+  """Returns whether any process belonging to an Android package is running.
+
+  Matches only exact `app_package` or `<app_package>:*` service processes in a
+  single `ps -A` snapshot, ignoring prefix-sharing processes (e.g.
+  `*_zygote_native`) and monkey.
+
+  Args:
+    app_package: Android application package name.
+
+  Returns:
+    True if at least one process of `app_package` is running, False otherwise.
+
+  Raises:
+    RuntimeError: If `ps -A` returns None or empty output.
+  """
+  ps_output = adb.get_ps_output()
+  if not ps_output:
+    raise RuntimeError('[Android] Failed to determine if %s is running. '
+                       'Process list from device is empty.' % app_package)
+
+  service_prefix = '%s:' % app_package
+  for line in ps_output.splitlines():
+    data = line.split()
+    if not data:
+      continue
+
+    process_name = data[-1]
+    if process_name == app_package or process_name.startswith(service_prefix):
+      return True
+
+  return False

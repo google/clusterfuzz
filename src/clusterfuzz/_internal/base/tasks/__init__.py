@@ -17,6 +17,7 @@ import contextlib
 import datetime
 import functools
 import json
+import math
 import os
 import random
 import re
@@ -82,20 +83,11 @@ MAX_TASKS_LIMIT = 100000
 MAX_PUBSUB_MESSAGES_PER_REQ = 250
 
 # Various variables for task leasing and completion times (in seconds).
-TASK_COMPLETION_BUFFER = 90 * 60
+TASK_COMPLETION_BUFFER = task_utils.TASK_COMPLETION_BUFFER
 TASK_CREATION_WAIT_INTERVAL = 2 * 60
 TASK_EXCEPTION_WAIT_INTERVAL = 5 * 60
-TASK_LEASE_SECONDS = 6 * 60 * 60  # Can be overridden via environment variable.
-TASK_LEASE_SECONDS_BY_COMMAND = {
-    'corpus_pruning': 24 * 60 * 60,
-    'regression': 24 * 60 * 60,
-}
-
-
-def get_task_duration(command):
-  """Gets the duration of a task."""
-  return TASK_LEASE_SECONDS_BY_COMMAND.get(command, TASK_LEASE_SECONDS)
-
+TASK_LEASE_SECONDS = task_utils.TASK_LEASE_SECONDS
+TASK_LEASE_SECONDS_BY_COMMAND = task_utils.TASK_LEASE_SECONDS_BY_COMMAND
 
 TASK_QUEUE_DISPLAY_NAMES = {
     'LINUX': 'Linux',
@@ -1209,17 +1201,43 @@ def add_task(command,
   bulk_add_tasks([task], queue=queue)
 
 
-def get_task_lease_timeout():
-  """Return the task lease timeout."""
-  return environment.get_value('TASK_LEASE_SECONDS', TASK_LEASE_SECONDS)
+def get_task_lease_timeout(command: str | None = None) -> int:
+  """Returns the task lease timeout in seconds.
+
+  Args:
+    command: Optional task command name.
+
+  Returns:
+    The task lease timeout in seconds.
+  """
+  lease_seconds = environment.get_value('TASK_LEASE_SECONDS')
+  if (isinstance(lease_seconds,
+                 (int, float)) and not isinstance(lease_seconds, bool) and
+      math.isfinite(lease_seconds) and int(lease_seconds) > 0):
+    return int(lease_seconds)
+
+  return task_utils.get_task_duration(command)
 
 
-def get_task_completion_deadline():
-  """Return task completion deadline. This gives an additional buffer over the
-  task lease deadline."""
+def get_task_completion_deadline() -> float:
+  """Returns the task completion deadline timestamp.
+
+  Gives an additional buffer before the task lease deadline or uworker signed
+  upload URL expiration.
+
+  Returns:
+    The task completion deadline as a Unix timestamp in seconds.
+  """
   start_time = time.time()
-  task_lease_timeout = get_task_lease_timeout()
-  return start_time + task_lease_timeout - TASK_COMPLETION_BUFFER
+  end_time = start_time + get_task_lease_timeout(
+      environment.get_value_string('TASK_NAME'))
+  upload_expiration = environment.get_value(
+      'UWORKER_UPLOAD_EXPIRATION_TIMESTAMP')
+  if (isinstance(upload_expiration,
+                 (int, float)) and not isinstance(upload_expiration, bool) and
+      math.isfinite(upload_expiration)):
+    end_time = min(end_time, upload_expiration)
+  return end_time - TASK_COMPLETION_BUFFER
 
 
 @functools.lru_cache
@@ -1257,12 +1275,6 @@ def redo_testcase(testcase, tasks, user_email):
   for task in tasks:
     if task not in VALID_REDO_TASKS:
       raise InvalidRedoTask(task)
-
-  # TODO(crbug.com/582825425): Support blame and impact tasks for Swarming jobs.
-  if swarming.is_swarming_applicable(testcase.job_type):
-    for task in tasks:
-      if task in ('impact', 'blame'):
-        raise InvalidRedoTask(task)
 
   minimize = 'minimize' in tasks
   regression = 'regression' in tasks

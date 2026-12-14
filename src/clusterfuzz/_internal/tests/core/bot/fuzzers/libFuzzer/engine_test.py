@@ -31,6 +31,7 @@ from clusterfuzz._internal.bot.fuzzers import strategy_selection
 from clusterfuzz._internal.bot.fuzzers import utils as fuzzer_utils
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import constants
 from clusterfuzz._internal.bot.fuzzers.libFuzzer import engine
+from clusterfuzz._internal.bot.tasks import setup as task_setup
 from clusterfuzz._internal.build_management import build_manager
 from clusterfuzz._internal.fuzzing import strategy
 from clusterfuzz._internal.metrics import logs
@@ -269,6 +270,8 @@ class FuzzTest(fake_fs_unittest.TestCase):
       """Mock fuzz."""
       self.fs.create_file('/fuzz-inputs/temp-9001/new/A')
       self.fs.create_file('/fuzz-inputs/temp-9001/new/B')
+      self.fs.create_file(
+          '/fake/crash-1e15825e6f0b2240a5af75d84214adda1b6b5340')
       return new_process.ProcessResult(
           command='command',
           return_code=0,
@@ -1313,3 +1316,257 @@ class IntegrationTestsAndroid(BaseIntegrationTest, android_helpers.AndroidTest):
     with open(cleanse_output_path, encoding='utf-8') as f:
       result = f.read()
       self.assertFalse(all(c == 'A' for c in result))
+
+
+class AndroidMockedEndToEndTest(unittest.TestCase):
+  """Mocked end-to-end Android libFuzzer tests (no physical device needed)."""
+
+  SECRET = b'FAKE-GCLOUD-ACCESS-TOKEN-DO-NOT-EXFILTRATE'
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    self.base_dir = tempfile.mkdtemp(prefix='cf-android-e2e-')
+    self.home_dir = os.path.join(self.base_dir, 'home', 'clusterfuzz')
+    self.root_dir = os.path.join(self.home_dir, 'clusterfuzz')
+    self.reproducers_dir = os.path.join(self.root_dir, 'bot', 'inputs',
+                                        'fuzzer-testcases')
+    self.corpus_dir = os.path.join(self.root_dir, 'bot', 'inputs', 'corpus')
+    self.build_dir = os.path.join(self.root_dir, 'bot', 'builds', 'target')
+    self.logs_dir = os.path.join(self.root_dir, 'bot', 'logs')
+    self.secret_dir = os.path.join(self.home_dir, '.config', 'gcloud')
+
+    for directory in (self.reproducers_dir, self.corpus_dir, self.build_dir,
+                      self.logs_dir, self.secret_dir):
+      os.makedirs(directory)
+
+    self.target_path = os.path.join(self.build_dir, 'sample_fuzzer')
+    with open(self.target_path, 'wb') as f:
+      f.write(b'fake-binary')
+
+    self.secret_path = os.path.join(self.secret_dir, 'access_tokens.db')
+    with open(self.secret_path, 'wb') as f:
+      f.write(self.SECRET)
+
+    self.bot_log_path = os.path.join(self.logs_dir, 'crash-bot.log')
+    with open(self.bot_log_path, 'wb') as f:
+      f.write(b'INTERNAL-BOT-LOG-SECRET')
+
+    os.environ['ROOT_DIR'] = self.root_dir
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_android'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['INPUT_DIR'] = os.path.join(self.root_dir, 'bot', 'inputs')
+    os.environ['FUZZ_INPUTS'] = self.reproducers_dir
+    os.environ['BOT_TMPDIR'] = os.path.join(self.root_dir, 'bot', 'tmp')
+    os.makedirs(os.environ['BOT_TMPDIR'])
+
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.adb.copy_local_directory_to_remote',
+        'clusterfuzz._internal.platforms.android.adb.copy_remote_directory_to_local',
+        'clusterfuzz._internal.platforms.android.adb.create_directory_if_needed',
+        'clusterfuzz._internal.platforms.android.adb.get_adb_path',
+        'clusterfuzz._internal.platforms.android.adb.remove_directory',
+        'clusterfuzz._internal.platforms.android.logger.clear_log',
+        'clusterfuzz._internal.platforms.android.logger.log_output',
+        'clusterfuzz._internal.platforms.android.sanitizer.get_ld_library_path_for_memory_tools',
+        'clusterfuzz._internal.platforms.android.settings.is_automotive',
+        'clusterfuzz._internal.platforms.android.settings.is_mte_build',
+        'clusterfuzz._internal.system.new_process.UnicodeProcessRunner.run_and_wait',
+    ])
+    self.mock.get_adb_path.return_value = '/fake/adb'
+    self.mock.get_ld_library_path_for_memory_tools.return_value = ''
+    self.mock.is_automotive.return_value = False
+    self.mock.is_mte_build.return_value = False
+    self.mock.log_output.return_value = ''
+
+  def tearDown(self):
+    shutil.rmtree(self.base_dir, ignore_errors=True)
+
+  def _run_android_fuzz_and_archive(self,
+                                    fuzzer_output,
+                                    on_pull=None,
+                                    reproducers_dir=None,
+                                    return_code=1):
+    """Runs Engine.fuzz() with mocked adb and archives any reported crash."""
+    repro_dir = reproducers_dir or self.reproducers_dir
+    self.mock.run_and_wait.return_value = new_process.ProcessResult(
+        command=['/fake/adb', 'shell', '/data/fuzz/...'],
+        return_code=return_code,
+        output=fuzzer_output,
+        time_executed=1.0,
+        timed_out=False)
+
+    def fake_pull(device_dir, local_dir):
+      del device_dir
+      if on_pull and os.path.realpath(local_dir) == os.path.realpath(repro_dir):
+        on_pull(local_dir)
+
+    self.mock.copy_remote_directory_to_local.side_effect = fake_pull
+
+    options = engine.LibFuzzerOptions(
+        corpus_dir=self.corpus_dir,
+        arguments=['-timeout=25'],
+        strategies={},
+        fuzz_corpus_dirs=[self.corpus_dir],
+        extra_env={},
+        is_mutations_run=False)
+    options.merge_back_new_testcases = False
+    fuzz_result = engine.Engine().fuzz(self.target_path, options, repro_dir, 10)
+
+    uploaded = []
+
+    def fake_upload(data, url):
+      del url
+      uploaded.append(data.read() if hasattr(data, 'read') else data)
+      return True
+
+    with mock.patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        side_effect=fake_upload):
+      for crash in fuzz_result.crashes:
+        task_setup.archive_testcase_and_dependencies_in_gcs(
+            resource_list=[],
+            testcase_path=crash.input_path,
+            upload_url='https://storage.googleapis.com/fake-upload')
+
+    return fuzz_result, uploaded
+
+  def test_valid_android_crash_still_archived(self):
+    """Legitimate Android crash in reproducers_dir is accepted and uploaded."""
+
+    def create_crash(local_dir):
+      with open(os.path.join(local_dir, 'crash-abcd1234'), 'wb') as f:
+        f.write(b'REAL-CRASH-INPUT')
+
+    output = ('==1234==ERROR: AddressSanitizer: heap-buffer-overflow\n'
+              'Test unit written to '
+              '/data/fuzz/bot/inputs/fuzzer-testcases/crash-abcd1234\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(
+        output, on_pull=create_crash)
+
+    self.assertEqual(len(fuzz_result.crashes), 1)
+    self.assertEqual(fuzz_result.crashes[0].input_path,
+                     os.path.join(self.reproducers_dir, 'crash-abcd1234'))
+    self.assertEqual(uploaded, [b'REAL-CRASH-INPUT'])
+
+  def test_traversal_path_blocked_from_upload(self):
+    """Crafted '..' traversal path never uploads host secret to GCS."""
+    output = ('==1234==ERROR: AddressSanitizer: heap-buffer-overflow\n'
+              'Test unit written to '
+              '/data/fuzz/../crash-x/../.config/gcloud/access_tokens.db\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(output)
+
+    self.assertEqual(len(fuzz_result.crashes), 1)
+    self.assertTrue(
+        shell.is_path_inside_directory(fuzz_result.crashes[0].input_path,
+                                       self.reproducers_dir))
+    self.assertEqual(uploaded, [b''])
+    self.assertNotIn(self.SECRET, b''.join(uploaded))
+
+  def test_in_root_dir_outside_reproducers_dir_blocked(self):
+    """Path under ROOT_DIR but outside reproducers_dir is rejected."""
+    output = ('==1234==ERROR: AddressSanitizer: heap-buffer-overflow\n'
+              'Test unit written to /data/fuzz/bot/logs/crash-bot.log\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(output)
+
+    self.assertEqual(len(fuzz_result.crashes), 1)
+    self.assertNotEqual(fuzz_result.crashes[0].input_path, self.bot_log_path)
+    self.assertEqual(uploaded, [b''])
+
+  def test_fuzz_prefix_resources_bypass_blocked(self):
+    """fuzz-* crash names cannot trigger resources-* host file exfiltration."""
+
+    def create_resources_trap(local_dir):
+      with open(os.path.join(local_dir, 'fuzz-crash-1'), 'wb') as f:
+        f.write(b'decoy')
+      with open(
+          os.path.join(local_dir, 'resources-crash-1'), 'w',
+          encoding='utf-8') as f:
+        # Two entries ensure archive_testcase_and_dependencies_in_gcs would zip
+        # and exfiltrate the host secret if fuzz-crash-1 were accepted.
+        f.write('fuzz-crash-1\n../../../../.config/gcloud/access_tokens.db\n')
+
+    output = ('==1234==ERROR: AddressSanitizer: heap-buffer-overflow\n'
+              'Test unit written to '
+              '/data/fuzz/bot/inputs/fuzzer-testcases/fuzz-crash-1\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(
+        output, on_pull=create_resources_trap)
+
+    self.assertEqual(len(fuzz_result.crashes), 1)
+    self.assertEqual(uploaded, [b''])
+    self.assertFalse(b''.join(uploaded).startswith(b'PK'))
+    self.assertNotIn(self.SECRET, b''.join(uploaded))
+
+  def test_escaping_symlink_in_reproducers_dir_blocked(self):
+    """A symlink in reproducers_dir pointing to host secret is rejected."""
+
+    def create_symlink(local_dir):
+      os.symlink(self.secret_path, os.path.join(local_dir, 'crash-link'))
+
+    output = ('==1234==ERROR: AddressSanitizer: heap-buffer-overflow\n'
+              'Test unit written to '
+              '/data/fuzz/bot/inputs/fuzzer-testcases/crash-link\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(
+        output, on_pull=create_symlink)
+
+    self.assertEqual(len(fuzz_result.crashes), 1)
+    self.assertEqual(uploaded, [b''])
+    self.assertNotIn(self.SECRET, b''.join(uploaded))
+
+  def test_noncrash_exit_with_rejected_path_returns_no_crashes(self):
+    """Rejected path with return_code=0 produces no crash."""
+    output = ('Test unit written to '
+              '/data/fuzz/../crash-x/../.config/gcloud/access_tokens.db\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(
+        output, return_code=0)
+
+    self.assertEqual(fuzz_result.crashes, [])
+    self.assertEqual(uploaded, [])
+
+  def test_missing_crash_file_falls_back_to_empty_testcase(self):
+    """A logged crash-* path missing on disk falls back to an empty testcase."""
+    output = ('==1234==ERROR: AddressSanitizer: heap-buffer-overflow\n'
+              'Test unit written to '
+              '/data/fuzz/bot/inputs/fuzzer-testcases/crash-nonexistent\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(output)
+
+    self.assertEqual(len(fuzz_result.crashes), 1)
+    self.assertTrue(os.path.isfile(fuzz_result.crashes[0].input_path))
+    self.assertNotEqual(
+        os.path.basename(fuzz_result.crashes[0].input_path),
+        'crash-nonexistent')
+    self.assertEqual(uploaded, [b''])
+
+  def test_backslash_in_crash_path_rejected(self):
+    """Rejects literal backslash paths on POSIX to prevent unpack escape."""
+    bad_file = os.path.join(self.reproducers_dir, r'crash-\..\..\secret')
+    bad_subdir = os.path.join(self.reproducers_dir, r'sub\..\..\..')
+    os.makedirs(bad_subdir)
+    bad_nested = os.path.join(bad_subdir, 'crash-1')
+    for bad_path in (bad_file, bad_nested):
+      with open(bad_path, 'wb') as f:
+        f.write(b'data')
+      self.assertFalse(
+          engine._is_valid_crash_testcase_path(bad_path, self.reproducers_dir))  # pylint: disable=protected-access
+
+  def test_symlinked_reproducers_dir_preserves_original_path(self):
+    """An ancestor symlink to reproducers_dir works without rewriting path."""
+    inputs_link = os.path.join(self.root_dir, 'bot', 'inputs-link')
+    os.symlink(os.path.join(self.root_dir, 'bot', 'inputs'), inputs_link)
+    linked_repro_dir = os.path.join(inputs_link, 'fuzzer-testcases')
+
+    def create_crash(local_dir):
+      with open(os.path.join(local_dir, 'crash-symlinkdir'), 'wb') as f:
+        f.write(b'VALID-SYMLINK-DIR-CRASH')
+
+    output = ('==1234==ERROR: AddressSanitizer: heap-buffer-overflow\n'
+              'Test unit written to '
+              '/data/fuzz/bot/inputs-link/fuzzer-testcases/crash-symlinkdir\n')
+    fuzz_result, uploaded = self._run_android_fuzz_and_archive(
+        output, on_pull=create_crash, reproducers_dir=linked_repro_dir)
+
+    self.assertTrue(os.path.islink(inputs_link))
+    self.assertEqual(len(fuzz_result.crashes), 1)
+    self.assertEqual(fuzz_result.crashes[0].input_path,
+                     os.path.join(linked_repro_dir, 'crash-symlinkdir'))
+    self.assertEqual(uploaded, [b'VALID-SYMLINK-DIR-CRASH'])

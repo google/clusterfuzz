@@ -1852,6 +1852,7 @@ class Output(google.protobuf.message.Message):
     CRASH_STACKTRACE_OUTPUT_FIELD_NUMBER: builtins.int
     BOT_NAME_FIELD_NUMBER: builtins.int
     PLATFORM_ID_FIELD_NUMBER: builtins.int
+    PLATFORM_FIELD_NUMBER: builtins.int
     ANALYZE_TASK_OUTPUT_FIELD_NUMBER: builtins.int
     FUZZ_TASK_OUTPUT_FIELD_NUMBER: builtins.int
     MINIMIZE_TASK_OUTPUT_FIELD_NUMBER: builtins.int
@@ -1873,6 +1874,7 @@ class Output(google.protobuf.message.Message):
     crash_stacktrace_output: builtins.str
     bot_name: builtins.str
     platform_id: builtins.str
+    platform: builtins.str
     @property
     def analyze_task_output(self) -> global___AnalyzeTaskOutput: ...
     @property
@@ -1901,6 +1903,7 @@ class Output(google.protobuf.message.Message):
         crash_stacktrace_output: builtins.str | None = ...,
         bot_name: builtins.str | None = ...,
         platform_id: builtins.str | None = ...,
+        platform: builtins.str | None = ...,
         analyze_task_output: global___AnalyzeTaskOutput | None = ...,
         fuzz_task_output: global___FuzzTaskOutput | None = ...,
         minimize_task_output: global___MinimizeTaskOutput | None = ...,
@@ -1912,8 +1915,8 @@ class Output(google.protobuf.message.Message):
         issue_metadata: builtins.str | None = ...,
         error_message: builtins.str | None = ...,
     ) -> None: ...
-    def HasField(self, field_name: typing_extensions.Literal["_analyze_task_output", b"_analyze_task_output", "_bot_name", b"_bot_name", "_corpus_pruning_task_output", b"_corpus_pruning_task_output", "_crash_stacktrace_output", b"_crash_stacktrace_output", "_crash_time", b"_crash_time", "_error_message", b"_error_message", "_error_type", b"_error_type", "_fuzz_task_output", b"_fuzz_task_output", "_issue_metadata", b"_issue_metadata", "_minimize_task_output", b"_minimize_task_output", "_platform_id", b"_platform_id", "_progression_task_output", b"_progression_task_output", "_regression_task_output", b"_regression_task_output", "_symbolize_task_output", b"_symbolize_task_output", "_test_timeout", b"_test_timeout", "_uworker_input", b"_uworker_input", "_variant_task_output", b"_variant_task_output", "analyze_task_output", b"analyze_task_output", "bot_name", b"bot_name", "corpus_pruning_task_output", b"corpus_pruning_task_output", "crash_stacktrace_output", b"crash_stacktrace_output", "crash_time", b"crash_time", "error_message", b"error_message", "error_type", b"error_type", "fuzz_task_output", b"fuzz_task_output", "issue_metadata", b"issue_metadata", "minimize_task_output", b"minimize_task_output", "platform_id", b"platform_id", "progression_task_output", b"progression_task_output", "regression_task_output", b"regression_task_output", "symbolize_task_output", b"symbolize_task_output", "test_timeout", b"test_timeout", "uworker_input", b"uworker_input", "variant_task_output", b"variant_task_output"]) -> builtins.bool: ...
-    def ClearField(self, field_name: typing_extensions.Literal["_analyze_task_output", b"_analyze_task_output", "_bot_name", b"_bot_name", "_corpus_pruning_task_output", b"_corpus_pruning_task_output", "_crash_stacktrace_output", b"_crash_stacktrace_output", "_crash_time", b"_crash_time", "_error_message", b"_error_message", "_error_type", b"_error_type", "_fuzz_task_output", b"_fuzz_task_output", "_issue_metadata", b"_issue_metadata", "_minimize_task_output", b"_minimize_task_output", "_platform_id", b"_platform_id", "_progression_task_output", b"_progression_task_output", "_regression_task_output", b"_regression_task_output", "_symbolize_task_output", b"_symbolize_task_output", "_test_timeout", b"_test_timeout", "_uworker_input", b"_uworker_input", "_variant_task_output", b"_variant_task_output", "analyze_task_output", b"analyze_task_output", "bot_name", b"bot_name", "corpus_pruning_task_output", b"corpus_pruning_task_output", "crash_stacktrace_output", b"crash_stacktrace_output", "crash_time", b"crash_time", "error_message", b"error_message", "error_type", b"error_type", "fuzz_task_output", b"fuzz_task_output", "issue_metadata", b"issue_metadata", "minimize_task_output", b"minimize_task_output", "platform_id", b"platform_id", "progression_task_output", b"progression_task_output", "regression_task_output", b"regression_task_output", "symbolize_task_output", b"symbolize_task_output", "test_timeout", b"test_timeout", "uworker_input", b"uworker_input", "variant_task_output", b"variant_task_output"]) -> None: ...
+    def HasField(self, field_name: typing_extensions.Literal["_analyze_task_output", b"_analyze_task_output", "_bot_name", b"_bot_name", "_corpus_pruning_task_output", b"_corpus_pruning_task_output", "_crash_stacktrace_output", b"_crash_stacktrace_output", "_crash_time", b"_crash_time", "_error_message", b"_error_message", "_error_type", b"_error_type", "_fuzz_task_output", b"_fuzz_task_output", "_issue_metadata", b"_issue_metadata", "_minimize_task_output", b"_minimize_task_output", "_platform", b"_platform", "_platform_id", b"_platform_id", "_progression_task_output", b"_progression_task_output", "_regression_task_output", b"_regression_task_output", "_symbolize_task_output", b"_symbolize_task_output", "_test_timeout", b"_test_timeout", "_uworker_input", b"_uworker_input", "_variant_task_output", b"_variant_task_output", "analyze_task_output", b"analyze_task_output", "bot_name", b"bot_name", "corpus_pruning_task_output", b"corpus_pruning_task_output", "crash_stacktrace_output", b"crash_stacktrace_output", "crash_time", b"crash_time", "error_message", b"error_message", "error_type", b"error_type", "fuzz_task_output", b"fuzz_task_output", "issue_metadata", b"issue_metadata", "minimize_task_output", b"minimize_task_output", "platform", b"platform", "platform_id", b"platform_id", "progression_task_output", b"progression_task_output", "regression_task_output", b"regression_task_output", "symbolize_task_output", b"symbolize_task_output", "test_timeout", b"test_timeout", "uworker_input", b"uworker_input", "variant_task_output", b"variant_task_output"]) -> builtins.bool: ...
+    def ClearField(self, field_name: typing_extensions.Literal["_analyze_task_output", b"_analyze_task_output", "_bot_name", b"_bot_name", "_corpus_pruning_task_output", b"_corpus_pruning_task_output", "_crash_stacktrace_output", b"_crash_stacktrace_output", "_crash_time", b"_crash_time", "_error_message", b"_error_message", "_error_type", b"_error_type", "_fuzz_task_output", b"_fuzz_task_output", "_issue_metadata", b"_issue_metadata", "_minimize_task_output", b"_minimize_task_output", "_platform", b"_platform", "_platform_id", b"_platform_id", "_progression_task_output", b"_progression_task_output", "_regression_task_output", b"_regression_task_output", "_symbolize_task_output", b"_symbolize_task_output", "_test_timeout", b"_test_timeout", "_uworker_input", b"_uworker_input", "_variant_task_output", b"_variant_task_output", "analyze_task_output", b"analyze_task_output", "bot_name", b"bot_name", "corpus_pruning_task_output", b"corpus_pruning_task_output", "crash_stacktrace_output", b"crash_stacktrace_output", "crash_time", b"crash_time", "error_message", b"error_message", "error_type", b"error_type", "fuzz_task_output", b"fuzz_task_output", "issue_metadata", b"issue_metadata", "minimize_task_output", b"minimize_task_output", "platform", b"platform", "platform_id", b"platform_id", "progression_task_output", b"progression_task_output", "regression_task_output", b"regression_task_output", "symbolize_task_output", b"symbolize_task_output", "test_timeout", b"test_timeout", "uworker_input", b"uworker_input", "variant_task_output", b"variant_task_output"]) -> None: ...
     @typing.overload
     def WhichOneof(self, oneof_group: typing_extensions.Literal["_analyze_task_output", b"_analyze_task_output"]) -> typing_extensions.Literal["analyze_task_output"] | None: ...
     @typing.overload
@@ -1934,6 +1937,8 @@ class Output(google.protobuf.message.Message):
     def WhichOneof(self, oneof_group: typing_extensions.Literal["_issue_metadata", b"_issue_metadata"]) -> typing_extensions.Literal["issue_metadata"] | None: ...
     @typing.overload
     def WhichOneof(self, oneof_group: typing_extensions.Literal["_minimize_task_output", b"_minimize_task_output"]) -> typing_extensions.Literal["minimize_task_output"] | None: ...
+    @typing.overload
+    def WhichOneof(self, oneof_group: typing_extensions.Literal["_platform", b"_platform"]) -> typing_extensions.Literal["platform"] | None: ...
     @typing.overload
     def WhichOneof(self, oneof_group: typing_extensions.Literal["_platform_id", b"_platform_id"]) -> typing_extensions.Literal["platform_id"] | None: ...
     @typing.overload

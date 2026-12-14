@@ -1664,6 +1664,10 @@ def do_libfuzzer_minimization(
     for options_name, options_value in options.items():
       if utils.is_oss_fuzz() and options_name in MANDATORY_OSS_FUZZ_OPTIONS:
         continue
+      if (environment.platform() == 'WINDOWS' and
+          options_env_var == 'ASAN_OPTIONS' and
+          options_name in environment.REQUIRED_WINDOWS_ASAN_OPTIONS):
+        continue
 
       minimized_options.pop(options_name)
       environment.set_memory_tool_options(options_env_var, minimized_options)

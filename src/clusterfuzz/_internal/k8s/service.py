@@ -26,7 +26,6 @@ from kubernetes import client as k8s_client
 import yaml
 
 from clusterfuzz._internal.base import feature_flags
-from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.config import local_config
@@ -158,7 +157,7 @@ def _create_job_body(config: KubernetesJobConfig, input_url: str,
   # Define the context with all the dynamic values.
   context = {
       'job_name': job_name,
-      'active_deadline_seconds': tasks.get_task_duration(config.command),
+      'active_deadline_seconds': task_utils.get_task_duration(config.command),
       'service_account_name': service_account_name,
       'docker_image': config.docker_image,
       'clusterfuzz_release': config.clusterfuzz_release,

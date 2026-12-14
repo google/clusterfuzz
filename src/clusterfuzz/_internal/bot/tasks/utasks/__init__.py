@@ -390,6 +390,7 @@ def uworker_main_no_io(utask_module, serialized_uworker_input):
       recorder.utask_main_failure = uworker_output.error_type
     uworker_output.bot_name = environment.get_value('BOT_NAME', '')
     uworker_output.platform_id = environment.get_platform_id()
+    uworker_output.platform = environment.platform().lower()
 
     return uworker_io.serialize_uworker_output(uworker_output)
 
@@ -478,6 +479,13 @@ def uworker_main(input_download_url) -> None:
     set_uworker_env(uworker_input.uworker_env)
     uworker_input.uworker_env.clear()
     task_utils.reset_task_stage_env()
+    if (uworker_input.HasField('preprocess_start_time') and
+        uworker_input.preprocess_start_time.seconds > 0):
+      upload_expiration = (
+          uworker_input.preprocess_start_time.ToSeconds() +
+          storage.SIGNED_URL_EXPIRATION_MINUTES * 60)
+      environment.set_value('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP',
+                            upload_expiration)
 
     logs.info('Starting HTTP server.')
     _start_web_server_if_needed(uworker_input.job_type)
@@ -502,6 +510,7 @@ def uworker_main(input_download_url) -> None:
     # NOTE: Keep this in sync with `uworker_main_no_io()`.
     uworker_output.bot_name = environment.get_value('BOT_NAME', '')
     uworker_output.platform_id = environment.get_platform_id()
+    uworker_output.platform = environment.platform().lower()
 
     uworker_io.serialize_and_upload_uworker_output(uworker_output,
                                                    uworker_output_upload_url)

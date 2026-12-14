@@ -16,9 +16,12 @@
 
 import json
 import unittest
+from unittest import mock
 
 from clusterfuzz._internal.bot.tasks import blame_task
+from clusterfuzz._internal.build_management import overrides
 from clusterfuzz._internal.datastore import data_handler
+from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.system import environment
 from clusterfuzz._internal.tests.core.bot.tasks.component_revision_patching_test import \
     ComponentRevisionPatchingTest
@@ -462,6 +465,92 @@ class PreparePredatorRequestBodyTest(ComponentRevisionPatchingTest):
     actual_message = blame_task._prepare_predator_message(testcase)
     actual_message = json.loads(actual_message.data)
     self.assertDictEqual(actual_message, expected_message)
+
+  def test_android_emulator_platform_normalized_and_platform_id_passed(self):
+    """Test job.platform ANDROID_EMULATOR overrides Linux testcase.platform."""
+    testcase = test_utils.create_generic_testcase()
+    data_types.Job(name=testcase.job_type, platform='ANDROID_EMULATOR').put()
+    testcase.crash_revision = 398287
+    testcase.regression = '398287:399171'
+    testcase.platform = 'linux'
+    testcase.platform_id = 'android_emulator'
+    testcase.put()
+
+    actual_message = blame_task._prepare_predator_message(testcase)
+
+    self.assertIsNotNone(actual_message)
+    self.assertEqual('android', json.loads(actual_message.data)['platform'])
+    self.assertEqual([
+        mock.call(398287, testcase.job_type, platform_id='android_emulator'),
+        mock.call(398287, testcase.job_type, platform_id='android_emulator'),
+        mock.call(399171, testcase.job_type, platform_id='android_emulator'),
+    ], self.mock.get_component_revisions_dict.call_args_list)
+
+    job = data_types.Job.query(data_types.Job.name == testcase.job_type).get()
+    job.platform = 'LINUX_WITH_GPU'
+    job.put()
+    gpu_message = blame_task._prepare_predator_message(testcase)
+    self.assertEqual('linux', json.loads(gpu_message.data)['platform'])
+
+  def test_build_override_error_sets_predator_error_and_returns_none(self):
+    """Test BuildOverrideError records error, clears pending, and returns None."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 398287
+    testcase.regression = '398287:399171'
+    testcase.platform_id = 'android:missing'
+    testcase.set_metadata('blame_pending', True, update_testcase=False)
+    testcase.put()
+
+    self.mock.get_component_revisions_dict.side_effect = (
+        overrides.BuildOverrideError('missing platform_id'))
+
+    actual_message = blame_task._prepare_predator_message(testcase)
+
+    self.assertIsNone(actual_message)
+    testcase = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertIsNone(testcase.get_metadata('blame_pending'))
+    predator_result = testcase.get_metadata('predator_result')
+    self.assertFalse(predator_result['result']['found'])
+    self.assertEqual('missing platform_id',
+                     predator_result['result']['error_message'])
+
+  def test_missing_job_normalizes_variant_testcase_platform(self):
+    """Test fallback to testcase.platform still normalizes variant names."""
+    testcase = test_utils.create_generic_testcase()
+    testcase.crash_revision = 398287
+    testcase.regression = '398287:399171'
+    testcase.platform = 'android_emulator'
+    testcase.platform_id = 'android_emulator'
+    testcase.put()
+
+    actual_message = blame_task._prepare_predator_message(testcase)
+
+    self.assertIsNotNone(actual_message)
+    self.assertEqual('android', json.loads(actual_message.data)['platform'])
+
+
+class NormalizePlatformForPredatorTest(unittest.TestCase):
+  """Tests for _normalize_platform_for_predator."""
+
+  def test_variants_subqueues_passthrough_and_empty(self):
+    """Test platform normalization across variants, subqueues, and edge cases."""
+    cases = [
+        ('ANDROID:GPU', 'android'),
+        ('ANDROID_EMULATOR', 'android'),
+        ('LINUX:WITH_GPU', 'linux'),
+        ('LINUX_WITH_GPU', 'linux'),
+        ('WINDOWS_GPU', 'windows'),
+        ('MAC_ARM64', 'mac'),
+        ('CHROMEOS', 'chromeos'),
+        ('FUCHSIA', 'fuchsia'),
+        (':subqueue', ''),
+        ('', ''),
+        (None, None),
+    ]
+    for raw_platform, expected in cases:
+      with self.subTest(raw_platform=raw_platform):
+        self.assertEqual(
+            expected, blame_task._normalize_platform_for_predator(raw_platform))
 
 
 class FilterStacktraceTest(unittest.TestCase):

@@ -15,9 +15,11 @@
 # pylint: disable=protected-access
 """Google issue tracker implementation."""
 
+import copy
 import datetime
 import enum
 import functools
+import itertools
 import re
 from typing import List
 from typing import Optional
@@ -69,22 +71,7 @@ def _get_access_limit_from_labels(labels: issue_tracker.LabelStore):
     return None
 
 
-def retry_on_invalid_gaia_accounts(func):
-  """Decorator to retry saving an issue, skipping CCs
-    without a GAIA account."""
-
-  @functools.wraps(func)
-  def wrapper(self, *args, **kwargs):
-    try:
-      return func(self, *args, **kwargs)
-    except Exception as e:
-      # Try to handle the case where a 400 buganizer response is
-      # received due to a non gaia email.
-      email_regex = r'[\w\.\-\+]+@[\w\.-]+'
-      emails_to_skip = re.findall(email_regex, str(e))
-      return func(self, *args, **kwargs, skip_emails=emails_to_skip)
-
-  return wrapper
+_EMAIL_REGEX = r'(?<![\w.\-+])[\w.\-+]+@[\w-]+(?:\.[\w-]+)+'
 
 
 class IssueTrackerError(Exception):
@@ -97,6 +84,69 @@ class IssueTrackerNotFoundError(IssueTrackerError):
 
 class IssueTrackerPermissionError(IssueTrackerError):
   """Permission error."""
+
+
+def _filter_ccs_case_insensitive(ccs, skip_emails):
+  """Returns CCs excluding skip_emails using case-insensitive matching."""
+  skip_lower = {email.lower() for email in skip_emails}
+  return [cc for cc in ccs if cc.lower() not in skip_lower]
+
+
+def _merge_ccs_case_insensitive(accountable_ccs, non_accountable_ccs):
+  """Merges accountable and non-accountable CCs with case-insensitive dedup."""
+  merged = []
+  seen_lower = set()
+  for cc in itertools.chain(accountable_ccs, non_accountable_ccs):
+    cc_lower = cc.lower()
+    if cc_lower in seen_lower:
+      continue
+    seen_lower.add(cc_lower)
+    merged.append(cc)
+  return merged
+
+
+def _should_retry_invalid_gaia_accounts(issue, emails_to_skip):
+  """Returns whether retrying save without emails_to_skip is safe and useful."""
+  if not emails_to_skip:
+    return False
+  skip_lower = {email.lower() for email in emails_to_skip}
+  if issue._is_new:
+    accountable_ccs = list(issue._ccs)
+    non_accountable_ccs = list(issue._non_accountable_ccs)
+    if not any(cc.lower() in skip_lower
+               for cc in itertools.chain(accountable_ccs, non_accountable_ccs)):
+      return False
+    if accountable_ccs and not _filter_ccs_case_insensitive(
+        accountable_ccs, emails_to_skip):
+      return False
+    return True
+  return any(cc.lower() in skip_lower for cc in issue.ccs.added)
+
+
+def retry_on_invalid_gaia_accounts(func):
+  """Decorator to retry saving an issue, skipping CCs
+    without a GAIA account."""
+
+  @functools.wraps(func)
+  def wrapper(self, *args, **kwargs):
+    try:
+      return func(self, *args, **kwargs)
+    except IssueTrackerError as e:
+      if isinstance(e,
+                    (IssueTrackerNotFoundError, IssueTrackerPermissionError)):
+        raise
+      found_emails = re.findall(_EMAIL_REGEX, str(e))
+      if not found_emails:
+        raise
+      existing_skips = tuple(kwargs.get('skip_emails') or ())
+      emails_to_skip = _merge_ccs_case_insensitive(existing_skips, found_emails)
+      if not _should_retry_invalid_gaia_accounts(self, emails_to_skip):
+        raise
+      retry_kwargs = dict(kwargs)
+      retry_kwargs['skip_emails'] = emails_to_skip
+      return func(self, *args, **retry_kwargs)
+
+  return wrapper
 
 
 def _extract_all_labels(labels: issue_tracker.LabelStore,
@@ -223,6 +273,7 @@ class Issue(issue_tracker.Issue):
     ccs = data['issueState'].get('ccs', [])
     self._ccs = issue_tracker.LabelStore(
         [user['emailAddress'] for user in ccs if 'emailAddress' in user])
+    self._non_accountable_ccs = issue_tracker.LabelStore()
     collaborators = data['issueState'].get('collaborators', [])
     self._collaborators = issue_tracker.LabelStore([
         user['emailAddress'] for user in collaborators if 'emailAddress' in user
@@ -296,25 +347,27 @@ class Issue(issue_tracker.Issue):
         break
     return filtered_values
 
-  def _filter_labels(self):
+  def _filter_labels(self, labels=None):
     """Filters out and logs labels that are not hotlist IDs."""
-    logs.info(
-        'google_issue_tracker: Labels before filtering: %s' % list(self.labels))
+    target_labels = self.labels if labels is None else labels
+    logs.info('google_issue_tracker: Labels before filtering: %s' %
+              list(target_labels))
     labels_to_remove = []
-    for label in self.labels:
+    for label in target_labels:
       if not label.isnumeric():
         logs.warning('google_issue_tracker: Label %s was not a hotlist ID. '
                      'Removing it.' % label)
         labels_to_remove.append(label)
     for remove_label in labels_to_remove:
-      self.labels.remove(remove_label)
-    logs.info(
-        'google_issue_tracker: Labels after filtering: %s' % list(self.labels))
+      target_labels.remove(remove_label)
+    logs.info('google_issue_tracker: Labels after filtering: %s' %
+              list(target_labels))
 
   def _reset_tracking(self):
     """Resets diff tracking."""
     self._changed.clear()
     self._ccs.reset_tracking()
+    self._non_accountable_ccs.reset_tracking()
     self._collaborators.reset_tracking()
     self._labels.reset_tracking()
     self._component_tags.reset_tracking()
@@ -446,6 +499,11 @@ class Issue(issue_tracker.Issue):
     return self._ccs
 
   @property
+  def non_accountable_ccs(self):
+    """Non-accountable CCs kept separate during create to preserve retries."""
+    return self._non_accountable_ccs if self._is_new else self._ccs
+
+  @property
   def collaborators(self):
     """The issue collaborator list."""
     return self._collaborators
@@ -538,9 +596,6 @@ class Issue(issue_tracker.Issue):
     else:
       removed.append(api_field_name)
 
-  def _set_severity(self, severity: str):
-    self._data['issueState']['severity'] = severity
-
   def _add_update_collection(self,
                              update_body,
                              added,
@@ -599,9 +654,10 @@ class Issue(issue_tracker.Issue):
     # Custom fields are modified by providing the complete value of the
     # customFieldId.
     custom_field_entries = []
+    labels = copy.deepcopy(self._labels)
 
     # Special case OS custom field.
-    added_oses = _get_labels(self.labels.added, 'OS-')
+    added_oses = _get_labels(labels.added, 'OS-')
     if added_oses:
       oses = set(self._os_custom_field_values)
       new_oses = oses.union(_sanitize_oses(added_oses))
@@ -614,10 +670,10 @@ class Issue(issue_tracker.Issue):
         })
     # Remove all OS labels or they will be attempted to be added as
     # hotlist IDs.
-    self.labels.remove_by_prefix('OS-')
+    labels.remove_by_prefix('OS-')
 
     # Special case: OSS-Fuzz "Reported" custom field.
-    added_reported = _get_oss_fuzz_reported_value(self.labels)
+    added_reported = _get_oss_fuzz_reported_value(labels)
     if added_reported:
       custom_field_entries.append({
           'customFieldId': _OSS_FUZZ_REPORTED_CUSTOM_FIELD_ID,
@@ -625,7 +681,7 @@ class Issue(issue_tracker.Issue):
       })
 
     # Special case: OSS-Fuzz "Project" custom field.
-    added_project = _extract_label(self.labels, 'Proj-')
+    added_project = _extract_label(labels, 'Proj-')
     if added_project:
       # Assume there is only one.
       custom_field_entries.append({
@@ -657,22 +713,21 @@ class Issue(issue_tracker.Issue):
       update_body['add']['customFields'] = custom_field_entries
 
     # Special case FoundIn versions.
-    added_foundins = _get_labels(self.labels.added, 'FoundIn-')
+    added_foundins = _get_labels(labels.added, 'FoundIn-')
     if added_foundins:
-      foundins = self._foundin_versions
+      foundins = list(self._foundin_versions)
       foundins.extend(added_foundins)
       added.append('foundInVersions')
       update_body['add']['foundInVersions'] = foundins
     # Remove FoundIn labels or they will be attempted to be added as
     # hotlist IDs.
-    self.labels.remove_by_prefix('FoundIn-')
+    labels.remove_by_prefix('FoundIn-')
 
-    severity = _get_severity_from_labels(self.labels.added)
+    severity = _get_severity_from_labels(labels.added)
     if severity is not None:
-      self._set_severity(severity)
       added.append('severity')
       update_body['add']['severity'] = severity
-      self.labels.remove_by_prefix(_SEVERITY_LABEL_PREFIX)
+      labels.remove_by_prefix(_SEVERITY_LABEL_PREFIX)
 
     update_body['addMask'] = ','.join(added)
     update_body['removeMask'] = ','.join(removed)
@@ -696,6 +751,7 @@ class Issue(issue_tracker.Issue):
       result = self.issue_tracker._execute(
           self.issue_tracker.client.issues().move(
               issueId=str(self.id), body=move_body))
+      self._changed.discard('component_id')
       logs.info('google_issue_tracker: move result: %s' % result)
     if added or removed or new_comment:
       logs.info('google_issue_tracker: modify update_body: %s' % update_body)
@@ -709,6 +765,7 @@ class Issue(issue_tracker.Issue):
           self.issue_tracker.client.issues().get(issueId=str(self.id)))
       logs.info('google_issue_tracker: get after modify result: %s' % result)
 
+    self._labels = labels
     # Make sure self.labels contains only hotlist IDs.
     self._filter_labels()
 
@@ -733,110 +790,120 @@ class Issue(issue_tracker.Issue):
                                       issueId=str(self.id)))
     return result
 
-  @retry_on_invalid_gaia_accounts
-  def save(self, new_comment=None, notify=True, skip_emails=[]):  # pylint: disable=dangerous-default-value
+  def _build_new_issue_payload(self, skip_emails):
+    """Builds a create payload without mutating self._data or self._labels."""
+    payload = copy.deepcopy(self._data)
+    labels = issue_tracker.LabelStore(self.labels)
+    priority = _extract_label(labels, 'Pri-') or _DEFAULT_PRIORITY
+    issue_type = _extract_label(labels, 'Type-') or 'BUG'
+    payload['issueState']['type'] = issue_type
+    payload['issueState']['priority'] = priority
+
+    custom_field_entries = []
+    oses = _sanitize_oses(_extract_all_labels(labels, 'OS-'))
+    if oses:
+      oses.sort()
+      custom_field_entries.append({
+          'customFieldId': _CHROMIUM_OS_CUSTOM_FIELD_ID,
+          'repeatedEnumValue': {
+              'values': oses,
+          },
+      })
+
+    added_reported = _get_oss_fuzz_reported_value(labels)
+    if added_reported:
+      custom_field_entries.append({
+          'customFieldId': _OSS_FUZZ_REPORTED_CUSTOM_FIELD_ID,
+          'dateValue': added_reported,
+      })
+
+    added_project = _extract_label(labels, 'Proj-')
+    if added_project:
+      custom_field_entries.append({
+          'customFieldId': _OSS_FUZZ_PROJECT_CUSTOM_FIELD_ID,
+          'textValue': added_project
+      })
+
+    if list(self.components):
+      component_paths = self._get_component_paths(self.components)
+      logs.info(
+          'google_issue_tracker: In save. Going to add these components to '
+          'component tags: %s' % component_paths)
+      custom_field_entries.append({
+          'customFieldId': _CHROMIUM_COMPONENT_TAGS_CUSTOM_FIELD_ID,
+          'repeatedEnumValue': {
+              'values': component_paths
+          },
+      })
+    if custom_field_entries:
+      payload['issueState']['customFields'] = custom_field_entries
+
+    foundin_values = _extract_all_labels(labels, 'FoundIn-')
+    if foundin_values:
+      payload['issueState']['foundInVersions'] = foundin_values
+
+    severity = _get_severity_from_labels(labels) or _DEFAULT_SEVERITY
+    payload['issueState']['severity'] = severity
+    labels.remove_by_prefix(_SEVERITY_LABEL_PREFIX)
+
+    access_limit_from_labels = _get_access_limit_from_labels(labels)
+    self._filter_labels(labels)
+
+    if self.component_id:
+      payload['issueState']['componentId'] = int(self.component_id)
+    surviving_accountable = _filter_ccs_case_insensitive(self._ccs, skip_emails)
+    surviving_non_accountable = _filter_ccs_case_insensitive(
+        self._non_accountable_ccs, skip_emails)
+    ccs = _merge_ccs_case_insensitive(surviving_accountable,
+                                      surviving_non_accountable)
+    payload['issueState']['ccs'] = _make_users(ccs)
+    collaborators = list(self._collaborators)
+    if collaborators:
+      payload['issueState']['collaborators'] = _make_users(collaborators)
+    access_limit = self._issue_access_limit
+    if access_limit:
+      payload['issueState']['accessLimit'] = {'accessLevel': access_limit}
+    if (access_limit == IssueAccessLevel.LIMIT_NONE and
+        access_limit_from_labels):
+      payload['issueState']['accessLimit'] = {
+          'accessLevel': access_limit_from_labels.value
+      }
+
+    payload['issueState']['hotlistIds'] = [int(label) for label in labels]
+    if self._body is not None:
+      payload['issueComment'] = {
+          'comment': self._body,
+      }
+    return payload, labels, ccs
+
+  def save(self, new_comment=None, notify=True):
     """Saves the issue."""
-    logs.info(f'Skipping supposed non gaia emails emails: {skip_emails}.')
+    self._save(new_comment=new_comment, notify=notify)
+
+  @retry_on_invalid_gaia_accounts
+  def _save(self, new_comment=None, notify=True, skip_emails=()):
+    """Persists issue creation or updates, retrying without invalid-GAIA CCs."""
+    if skip_emails:
+      logs.info(f'Skipping supposed non-GAIA emails: {skip_emails}.')
     if self._is_new:
       logs.info('google_issue_tracker: Creating new issue..')
-      priority = _extract_label(self.labels, 'Pri-') or _DEFAULT_PRIORITY
-      issue_type = _extract_label(self.labels, 'Type-') or 'BUG'
-      self._data['issueState']['type'] = issue_type
-      self._data['issueState']['priority'] = priority
-
-      custom_field_entries = []
-      oses = _sanitize_oses(_extract_all_labels(self.labels, 'OS-'))
-      if oses:
-        oses.sort()
-        custom_field_entries.append({
-            'customFieldId': _CHROMIUM_OS_CUSTOM_FIELD_ID,
-            'repeatedEnumValue': {
-                'values': oses,
-            },
-        })
-
-      # Special case: OSS-Fuzz "Reported" custom field.
-      added_reported = _get_oss_fuzz_reported_value(self.labels)
-      if added_reported:
-        custom_field_entries.append({
-            'customFieldId': _OSS_FUZZ_REPORTED_CUSTOM_FIELD_ID,
-            'dateValue': added_reported,
-        })
-
-      # Special case: OSS-Fuzz "Project" custom field.
-      added_project = _extract_label(self.labels, 'Proj-')
-      if added_project:
-        # Assume there is only one.
-        custom_field_entries.append({
-            'customFieldId': _OSS_FUZZ_PROJECT_CUSTOM_FIELD_ID,
-            'textValue': added_project
-        })
-
-      if list(self.components):
-        component_paths = self._get_component_paths(self.components)
-        logs.info(
-            'google_issue_tracker: In save. Going to add these components to '
-            'component tags: %s' % component_paths)
-        custom_field_entries.append({
-            'customFieldId': _CHROMIUM_COMPONENT_TAGS_CUSTOM_FIELD_ID,
-            'repeatedEnumValue': {
-                'values': component_paths
-            },
-        })
-      if custom_field_entries:
-        self._data['issueState']['customFields'] = custom_field_entries
-
-      foundin_values = _extract_all_labels(self.labels, 'FoundIn-')
-      if foundin_values:
-        self._data['issueState']['foundInVersions'] = foundin_values
-
-      severity = _get_severity_from_labels(self.labels) or _DEFAULT_SEVERITY
-      self._set_severity(severity)
-      self.labels.remove_by_prefix(_SEVERITY_LABEL_PREFIX)
-
-      # Check for an access_limit label before filtering
-      access_limit_from_labels = _get_access_limit_from_labels(self.labels)
-      # Make sure self.labels contains only hotlist IDs.
-      self._filter_labels()
-
-      if self.component_id:
-        self._data['issueState']['componentId'] = int(self.component_id)
-      # TODO(vitorguidi): delete this hack once we have a solution for GAIA.
-      # Skip CCd users w/o a GAIA account
-      ccs = list(set(self._ccs) - set(skip_emails))
-      if ccs:
-        self._data['issueState']['ccs'] = _make_users(ccs)
-      collaborators = list(self._collaborators)
-      if collaborators:
-        self._data['issueState']['collaborators'] = _make_users(collaborators)
-      access_limit = self._issue_access_limit
-      if access_limit:
-        self._data['issueState']['accessLimit'] = {'accessLevel': access_limit}
-      if (access_limit == IssueAccessLevel.LIMIT_NONE and
-          access_limit_from_labels):
-        self._data['issueState']['accessLimit'] = {
-            'accessLevel': access_limit_from_labels.value
-        }
-
-      self._data['issueState']['hotlistIds'] = [
-          int(label) for label in self.labels
-      ]
-      if self._body is not None:
-        self._data['issueComment'] = {
-            'comment': self._body,
-        }
-      logs.info(f'google_issue_tracker: issue body before create: {self._data}')
+      payload, labels, persisted_ccs = self._build_new_issue_payload(
+          skip_emails)
+      logs.info(f'google_issue_tracker: issue body before create: {payload}')
       result = self.issue_tracker._execute(
           self.issue_tracker.client.issues().create(
-              body=self._data, templateOptions_applyTemplate=True))
+              body=payload, templateOptions_applyTemplate=True))
       logs.info(f'google_issue_tracker: result of create: {result}')
       self._is_new = False
+      self._labels = labels
+      self._ccs = issue_tracker.LabelStore(persisted_ccs)
+      self._non_accountable_ccs = issue_tracker.LabelStore()
     else:
       logs.info('google_issue_tracker: Updating issue..')
-      # TODO(vitorguidi): remove this once we have a fix for GAIA.
-      # Remove all CCd users w/o GAIA accounts
-      for email in skip_emails:
-        self.ccs.remove(email)
+      skip_lower = {email.lower() for email in skip_emails}
+      for email in list(self.ccs.added):
+        if email.lower() in skip_lower:
+          self.ccs.remove(email)
       result = self._update_issue(new_comment=new_comment, notify=notify)
     self._reset_tracking()
     self._data = result

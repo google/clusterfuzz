@@ -17,6 +17,7 @@ import collections
 import contextlib
 import copy
 import os
+import posixpath
 import random
 import re
 import shutil
@@ -585,12 +586,30 @@ class MinijailLibFuzzerRunner(new_process.UnicodeProcessRunnerMixin,
     if not path:
       return path
 
-    for binding in self.chroot.bindings:
-      if path.startswith(binding.dest_path):
-        return os.path.join(binding.src_path,
-                            os.path.relpath(path, binding.dest_path))
+    if '\x00' in path or '\\' in path:
+      logs.error('Invalid testcase path ' + repr(path))
+      return None
 
-    raise LibFuzzerError('Invalid testcase path ' + path)
+    normalized = posixpath.normpath(path)
+    if not normalized.startswith('/') or normalized.startswith('//'):
+      logs.error('Invalid testcase path ' + path)
+      return None
+
+    # Iterate in reverse bind order to match Linux mount(2) / minijail0 -b
+    # shadowing semantics where later mounts win.
+    for binding in reversed(self.chroot.bindings):
+      dest_path = posixpath.normpath(binding.dest_path)
+      if normalized == dest_path:
+        break
+      dest_prefix = '/' if dest_path == '/' else dest_path + '/'
+      if normalized.startswith(dest_prefix):
+        if not binding.writeable:
+          break
+        rel_path = normalized[len(dest_prefix):]
+        return os.path.join(binding.src_path, *rel_path.split('/'))
+
+    logs.error('Invalid testcase path ' + path)
+    return None
 
   def _get_chroot_corpus_paths(self, corpus_directories):
     """Return chroot relative paths for the given corpus directories.
@@ -824,14 +843,7 @@ class AndroidLibFuzzerRunner(new_process.UnicodeProcessRunner, LibFuzzerCommon):
 
   def _get_local_path(self, device_path):
     """Return local path for the given device path."""
-    if not device_path.startswith(android.constants.DEVICE_FUZZING_DIR + '/'):
-      logs.error('Bad device path: ' + device_path)
-      return None
-
-    root_directory = environment.get_root_directory()
-    return os.path.join(
-        root_directory,
-        os.path.relpath(device_path, android.constants.DEVICE_FUZZING_DIR))
+    return android.util.get_local_path(device_path)
 
   def _copy_local_directories_to_device(self, local_directories):
     """Copies local directories to device."""

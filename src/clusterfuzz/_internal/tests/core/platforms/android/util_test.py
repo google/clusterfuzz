@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests process exit info parsing and activity crash utilities."""
 
+import os
 import unittest
 
 from clusterfuzz._internal.platforms.android import constants
@@ -280,3 +281,94 @@ class ActivityCrashedByPackageTest(unittest.TestCase):
   def test_empty_package(self):
     """Checks that activity_crashed_by_package returns False when app_package is empty."""
     self.assertFalse(util.activity_crashed_by_package(''))
+
+
+class IsPackageRunningTest(unittest.TestCase):
+  """Tests strict package liveness checks against `ps -A` output."""
+
+  def setUp(self):
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.adb.get_ps_output',
+    ])
+
+  def test_returns_true_when_main_process_running(self):
+    """Verifies a package is reported as running when its main process appears
+    in `ps -A`."""
+    self.mock.get_ps_output.return_value = (
+        'USER   PID PPID   VSZ  RSS WCHAN ADDR S NAME\n'
+        'root     1    0  1000  100     0    0 S init\n'
+        'u0_a2  100   50  1000  100     0    0 S com.example.app\n')
+
+    self.assertTrue(util.is_package_running('com.example.app'))
+    self.mock.get_ps_output.assert_called_once_with()
+
+  def test_returns_true_when_only_service_process_running(self):
+    """Verifies a `<package>:*` service process still counts as the package
+    running even when the main process is absent."""
+    self.mock.get_ps_output.return_value = (
+        'USER   PID PPID   VSZ  RSS WCHAN ADDR S NAME\n'
+        'u0_a2  101   50  1000  100     0    0 S com.example.app:sandboxed0\n')
+
+    self.assertTrue(util.is_package_running('com.example.app'))
+
+  def test_returns_false_for_prefix_sharing_and_monkey_processes(self):
+    """Verifies dead packages return False even when a lingering app zygote
+    (`<package>_zygote_native`) or monkey process is still running."""
+    self.mock.get_ps_output.return_value = (
+        'USER   PID PPID   VSZ  RSS WCHAN ADDR S NAME\n'
+        'root     1    0  1000  100     0    0 S init\n'
+        'u0_a2  200   50  1000  100     0    0 S com.example.app_zygote_native\n'
+        'shell  300    1  1000  100     0    0 S com.android.commands.monkey\n')
+
+    self.assertFalse(util.is_package_running('com.example.app'))
+
+  def test_raises_when_ps_output_empty_or_none(self):
+    """Verifies empty or None `ps -A` output raises RuntimeError instead of
+    reporting the package as dead."""
+    self.mock.get_ps_output.return_value = ''
+    with self.assertRaises(RuntimeError):
+      util.is_package_running('com.example.app')
+
+    self.mock.get_ps_output.return_value = None
+    with self.assertRaises(RuntimeError):
+      util.is_package_running('com.example.app')
+
+
+class GetLocalPathTest(unittest.TestCase):
+  """Tests for get_local_path."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    os.environ['ROOT_DIR'] = '/home/clusterfuzz/clusterfuzz'
+
+  def test_valid_paths(self):
+    """Maps valid device paths inside /data/fuzz/ to ROOT_DIR."""
+    self.assertEqual(
+        util.get_local_path(
+            '/data/fuzz/bot/inputs/fuzzer-testcases/crash-1234'),
+        '/home/clusterfuzz/clusterfuzz/bot/inputs/fuzzer-testcases/crash-1234')
+    self.assertEqual(
+        util.get_local_path('/data/fuzz/a/../bot/inputs/crash-1234'),
+        '/home/clusterfuzz/clusterfuzz/bot/inputs/crash-1234')
+
+  def test_invalid_and_traversal_paths_rejected(self):
+    """Rejects path traversal and malformed device paths."""
+    invalid_paths = [
+        '',
+        None,
+        '/data/fuzz',
+        '/data/fuzz/',
+        '/data/fuzz/.',
+        '/data/fuzz/a/..',
+        '/data/fuzz/../.config/gcloud/access_tokens.db',
+        '/data/fuzz/crash-/../../.config/gcloud/access_tokens.db',
+        '/data/fuzz/../../../etc/passwd',
+        '/data/fuzz2/crash-1234',
+        '//data/fuzz/crash-1234',
+        'data/fuzz/crash-1234',
+        '/data/fuzz/crash-\x00evil',
+        r'/data/fuzz/..\..\secret',
+    ]
+    for path in invalid_paths:
+      self.assertIsNone(
+          util.get_local_path(path), msg=f'Expected None for {path!r}')

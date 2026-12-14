@@ -13,14 +13,21 @@
 # limitations under the License.
 """Tests for setup."""
 
+import io
 import os
+import shutil
+import tarfile
+import tempfile
 import unittest
+from unittest import mock
+import zipfile
 
 from pyfakefs import fake_filesystem_unittest
 
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.tasks import setup
+from clusterfuzz._internal.bot.tasks.utasks import fuzz_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.protos import uworker_msg_pb2
@@ -559,9 +566,11 @@ class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
     helpers.patch_environ(self)
     helpers.patch(self, [
         'clusterfuzz._internal.metrics.logs.error',
+        'clusterfuzz._internal.system.environment.platform',
         'clusterfuzz._internal.system.environment.'
         'reset_current_memory_tool_options',
     ])
+    self.mock.platform.return_value = 'LINUX'
     self.testcase = data_types.Testcase()
 
   def test_no_env(self):
@@ -694,6 +703,68 @@ class SetupMemoryToolsEnvironmentTest(unittest.TestCase):
     self.mock.error.assert_not_called()
     self.mock.reset_current_memory_tool_options.assert_not_called()
 
+  def test_windows_pins_required_asan_options(self):
+    """Test that Windows fills in missing handle_sigill=1 and symbolize=0 when
+    loading stored ASAN_OPTIONS on an ASan job while preserving explicit
+    overrides."""
+    cases = [
+        ({}, 'handle_sigill=1:symbolize=0'),
+        ({
+            'redzone': 64
+        }, 'handle_sigill=1:redzone=64:symbolize=0'),
+        ({
+            'redzone': 64,
+            'symbolize': 1
+        }, 'handle_sigill=1:redzone=64:symbolize=1'),
+        ({
+            'redzone': 64,
+            'symbolize': 1,
+            'handle_sigill': 0
+        }, 'handle_sigill=0:redzone=64:symbolize=1'),
+    ]
+    self.mock.platform.return_value = 'WINDOWS'
+    environment.set_value('JOB_NAME', 'libfuzzer_chrome_asan')
+    for stored_options, expected in cases:
+      with self.subTest(stored_options=stored_options):
+        os.environ.pop('ASAN_OPTIONS', None)
+        self.testcase.set_metadata(
+            'env', {'ASAN_OPTIONS': stored_options}, update_testcase=False)
+        setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+        self.assertEqual(expected, os.environ['ASAN_OPTIONS'])
+        self.mock.error.assert_not_called()
+        self.mock.reset_current_memory_tool_options.assert_not_called()
+
+  def test_windows_pins_asan_options_when_missing_from_env(self):
+    """Test that Windows fills in missing required ASAN_OPTIONS when env
+    metadata omits ASAN_OPTIONS on an ASan job, without affecting non-ASan
+    jobs."""
+    self.mock.platform.return_value = 'WINDOWS'
+    environment.set_value('JOB_NAME', 'libfuzzer_chrome_asan')
+    self.testcase.set_metadata(
+        'env', {'UBSAN_OPTIONS': {
+            'halt_on_error': 1
+        }}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('halt_on_error=1', os.environ['UBSAN_OPTIONS'])
+    self.assertEqual('handle_sigill=1:symbolize=0', os.environ['ASAN_OPTIONS'])
+
+    os.environ['ASAN_OPTIONS'] = 'symbolize=1'
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertEqual('handle_sigill=1:symbolize=1', os.environ['ASAN_OPTIONS'])
+
+    os.environ.pop('ASAN_OPTIONS', None)
+    environment.set_value('JOB_NAME', 'windows_ubsan_chrome')
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+
+    # A non-ASan Windows job (e.g. a UBSan variant task) replaying an ASan
+    # testcase with empty stored ASAN_OPTIONS should unset ASAN_OPTIONS.
+    os.environ['ASAN_OPTIONS'] = 'redzone=64'
+    self.testcase.set_metadata(
+        'env', {'ASAN_OPTIONS': {}}, update_testcase=False)
+    setup._setup_memory_tools_environment(self.testcase)  # pylint: disable=protected-access
+    self.assertNotIn('ASAN_OPTIONS', os.environ)
+
 
 @test_utils.with_cloud_emulators('datastore')
 class SetupLeakBlacklistTest(unittest.TestCase):
@@ -746,3 +817,519 @@ class SetupLeakBlacklistTest(unittest.TestCase):
     setup.setup_testcase(self.testcase, 'libfuzzer_asan_a', setup_input)
     self.mock.copy_global_to_local_blacklist.assert_not_called()
     self.mock.create_empty_local_blacklist.assert_called_once_with()
+
+
+class UnpackTestcaseFlagsFilteringTest(unittest.TestCase):
+  """Tests that unpack_testcase skips sibling flags-<suffix> archive members."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.setup.download_testcase',
+        'clusterfuzz._internal.metrics.logs.warning',
+        'clusterfuzz._internal.metrics.logs.error',
+    ])
+    self.temp_dir = tempfile.mkdtemp(prefix='unpack-flags-test-')
+    self.addCleanup(shutil.rmtree, self.temp_dir, ignore_errors=True)
+    self.fuzz_inputs = os.path.join(self.temp_dir, 'fuzz-inputs')
+    os.makedirs(self.fuzz_inputs)
+    os.environ['FUZZ_INPUTS'] = self.fuzz_inputs
+    os.environ['ROOT_DIR'] = self.temp_dir
+    os.environ['TASK_NAME'] = 'fuzz'
+
+  def _make_testcase(self, absolute_path, archive_filename):
+    testcase = data_types.Testcase(
+        fuzzed_keys='blob-key',
+        archive_state=data_types.ArchiveStatus.FUZZED,
+        archive_filename=archive_filename,
+        absolute_path=absolute_path)
+    return testcase
+
+  def _install_archive_download(self, archive_bytes):
+
+    def _download(unused_url, dst):
+      with open(dst, 'wb') as f:
+        f.write(archive_bytes)
+      return True
+
+    self.mock.download_testcase.side_effect = _download
+
+  def _make_zip_bytes(self, entries):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as zf:
+      for name, content in entries:
+        zf.writestr(name, content)
+    return buf.getvalue()
+
+  def test_skips_matching_flags_file_in_zip(self):
+    """Tests that flags-x is skipped while fuzz-x and other files unpack."""
+    archive_bytes = self._make_zip_bytes([
+        ('fuzz-x', b'A'),
+        ('flags-x', b'; id > /tmp/pwned #'),
+        ('helper.js', b'1;'),
+    ])
+    self._install_archive_download(archive_bytes)
+    testcase = self._make_testcase('fuzz-x', 'payload.zip')
+
+    file_list, testcase_path = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertEqual(os.path.join(self.fuzz_inputs, 'fuzz-x'), testcase_path)
+    self.assertEqual(['fuzz-x', 'helper.js'], file_list)
+    self.assertTrue(os.path.exists(os.path.join(self.fuzz_inputs, 'fuzz-x')))
+    self.assertTrue(os.path.exists(os.path.join(self.fuzz_inputs, 'helper.js')))
+    self.assertFalse(os.path.lexists(os.path.join(self.fuzz_inputs, 'flags-x')))
+    self.assertEqual(
+        '', testcase_manager.get_additional_command_line_flags(testcase_path))
+
+  def test_skips_case_and_subdir_flags_variants(self):
+    """Tests that case and trailing-dot/space variants are skipped."""
+    archive_bytes = self._make_zip_bytes([
+        ('sub/fuzz-x', b'A'),
+        ('sub/FLAGS-X', b'--bad'),
+        ('sub/flags-x.', b'--bad2'),
+    ])
+    self._install_archive_download(archive_bytes)
+    testcase = self._make_testcase('sub/fuzz-x', 'payload.zip')
+
+    file_list, _ = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertEqual(['sub/fuzz-x'], file_list)
+    self.assertTrue(
+        os.path.exists(os.path.join(self.fuzz_inputs, 'sub', 'fuzz-x')))
+    self.assertEqual(['fuzz-x'],
+                     os.listdir(os.path.join(self.fuzz_inputs, 'sub')))
+
+  def test_archive_with_only_flags_file_extracts_nothing(self):
+    """Tests that filtering out every member does not trigger extract_all."""
+    archive_bytes = self._make_zip_bytes([
+        ('flags-x', b'; id #'),
+    ])
+    self._install_archive_download(archive_bytes)
+    testcase = self._make_testcase('fuzz-x', 'only_flags.zip')
+
+    file_list, _ = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertIsNone(file_list)
+    self.assertEqual([], os.listdir(self.fuzz_inputs))
+
+  def test_tar_symlink_overwrite_cannot_create_flags_file(self):
+    """Tests that a tar symlink targeting flags-x cannot create flags-x."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+      fuzz = tarfile.TarInfo('fuzz-x')
+      fuzz.size = 1
+      tf.addfile(fuzz, io.BytesIO(b'A'))
+
+      link = tarfile.TarInfo('evil')
+      link.type = tarfile.SYMTYPE
+      link.linkname = 'flags-x'
+      tf.addfile(link)
+
+      payload = b'; id #'
+      regular = tarfile.TarInfo('evil')
+      regular.size = len(payload)
+      tf.addfile(regular, io.BytesIO(payload))
+
+      dir_link = tarfile.TarInfo('sub')
+      dir_link.type = tarfile.SYMTYPE
+      dir_link.linkname = '.'
+      tf.addfile(dir_link)
+
+      nested_flags = tarfile.TarInfo('sub/flags-x')
+      nested_flags.size = len(payload)
+      tf.addfile(nested_flags, io.BytesIO(payload))
+
+    self._install_archive_download(buf.getvalue())
+    testcase = self._make_testcase('fuzz-x', 'payload.tar')
+
+    file_list, testcase_path = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertEqual(['fuzz-x', 'sub'], file_list)
+    self.assertTrue(os.path.exists(testcase_path))
+    self.assertFalse(os.path.lexists(os.path.join(self.fuzz_inputs, 'flags-x')))
+
+  def test_preserves_unrelated_flags_files(self):
+    """Tests that unrelated flags-* files are preserved."""
+    archive_bytes = self._make_zip_bytes([
+        ('index.html', b'<html></html>'),
+        ('flags-helper.js', b'1;'),
+    ])
+    self._install_archive_download(archive_bytes)
+    testcase = self._make_testcase('index.html', 'web.zip')
+
+    file_list, _ = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertEqual(['index.html', 'flags-helper.js'], file_list)
+    self.assertTrue(
+        os.path.exists(os.path.join(self.fuzz_inputs, 'flags-helper.js')))
+
+  def test_skips_zip_dotdot_and_windows_variants(self):
+    """Tests that zip 'flags-x/..' (even read-only) and drive/ADS variants
+    are skipped before extraction."""
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, 'w') as zf:
+      zf.writestr('fuzz-x', b'A')
+      readonly = zipfile.ZipInfo('flags-x/..')
+      readonly.create_system = 3
+      readonly.external_attr = 0o100400 << 16
+      zf.writestr(readonly, b'--gpu-launcher=probe')
+      zf.writestr('c:flags-x', b'--gpu-launcher=probe')
+      zf.writestr('flags-x::$DATA', b'--gpu-launcher=probe')
+    self._install_archive_download(buf.getvalue())
+    testcase = self._make_testcase('fuzz-x', 'bypass.zip')
+
+    file_list, testcase_path = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertEqual(['fuzz-x'], file_list)
+    self.assertEqual(['fuzz-x'], os.listdir(self.fuzz_inputs))
+    self.assertEqual(
+        '', testcase_manager.get_additional_command_line_flags(testcase_path))
+
+  def test_remove_matching_flags_file_clears_readonly_and_fails_closed(self):
+    """Tests post-unpack cleanup handles read-only files and fails closed if
+    removal fails."""
+    testcase_path = os.path.join(self.fuzz_inputs, 'fuzz-x')
+    flags_path = os.path.join(self.fuzz_inputs, 'flags-x')
+    with open(testcase_path, 'wb') as f:
+      f.write(b'A')
+    with open(flags_path, 'wb') as f:
+      f.write(b'--bad')
+    os.chmod(flags_path, 0o440)
+
+    safe, removed = setup._remove_matching_flags_file(testcase_path)
+    self.assertTrue(safe)
+    self.assertTrue(removed)
+    self.assertFalse(os.path.lexists(flags_path))
+
+    # If removal raises OSError and the file remains, fail closed.
+    with open(flags_path, 'wb') as f:
+      f.write(b'--bad')
+    with mock.patch('os.remove', side_effect=PermissionError('ro')):
+      safe, removed = setup._remove_matching_flags_file(testcase_path)
+    self.assertFalse(safe)
+    self.assertFalse(removed)
+
+  def test_tar_flags_directory_skipped_before_extraction(self):
+    """Tests that nested flags-* directory members (including shell
+    metacharacters) are skipped before extraction."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+      for name, data in [
+          ('fuzz-a$(id)', b'A'),
+          ('flags-a$(id)/dummy', b'B'),
+      ]:
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    self._install_archive_download(buf.getvalue())
+    testcase = self._make_testcase('fuzz-a$(id)', 'flags_dir.tar')
+
+    file_list, _ = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertEqual(['fuzz-a$(id)'], file_list)
+    self.assertFalse(
+        os.path.lexists(os.path.join(self.fuzz_inputs, 'flags-a$(id)')))
+
+  def test_remove_matching_flags_dir_no_shell_and_handles_readonly(self):
+    """Tests post-unpack directory removal uses shutil.rmtree (no os.system /
+    shell) and clears read-only/000 permissions safely."""
+    suffix = 'a$(touch SHELL_RAN)'
+    testcase_path = os.path.join(self.fuzz_inputs, f'fuzz-{suffix}')
+    flags_dir = os.path.join(self.fuzz_inputs, f'flags-{suffix}')
+    nested_dir = os.path.join(flags_dir, 'nested')
+    nested_file = os.path.join(nested_dir, 'dummy')
+    with open(testcase_path, 'wb') as f:
+      f.write(b'A')
+    os.makedirs(nested_dir)
+    with open(nested_file, 'wb') as f:
+      f.write(b'B')
+    os.chmod(nested_file, 0o400)
+    os.chmod(nested_dir, 0o000)
+    os.chmod(flags_dir, 0o500)
+
+    with mock.patch('os.system') as mock_os_system:
+      with mock.patch('clusterfuzz._internal.system.shell.remove_directory'
+                     ) as mock_shell_rm:
+        safe, removed = setup._remove_matching_flags_file(
+            testcase_path, input_directory=self.fuzz_inputs)
+
+    self.assertTrue(safe)
+    self.assertTrue(removed)
+    self.assertFalse(os.path.lexists(flags_dir))
+    mock_os_system.assert_not_called()
+    mock_shell_rm.assert_not_called()
+
+  def test_tar_symlink_parent_dir_cannot_delete_outside_flags(self):
+    """Tests that a tar symlink parent_dir cannot delete flags-* outside
+    input_directory."""
+    outside_dir = tempfile.mkdtemp(prefix='outside-victim-')
+    self.addCleanup(shutil.rmtree, outside_dir, ignore_errors=True)
+    outside_flags_dir = os.path.join(outside_dir, 'flags-dir')
+    os.makedirs(outside_flags_dir)
+    precious = os.path.join(outside_flags_dir, 'precious')
+    with open(precious, 'wb') as f:
+      f.write(b'keep')
+
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode='w') as tf:
+      sym = tarfile.TarInfo('sub')
+      sym.type = tarfile.SYMTYPE
+      sym.linkname = outside_dir
+      tf.addfile(sym)
+      fuzz = tarfile.TarInfo('sub/fuzz-dir')
+      fuzz.size = 1
+      tf.addfile(fuzz, io.BytesIO(b'A'))
+    self._install_archive_download(buf.getvalue())
+    testcase = self._make_testcase('sub/fuzz-dir', 'escape.tar')
+
+    file_list, _ = setup.unpack_testcase(testcase, 'https://signed')
+
+    self.assertIsNone(file_list)
+    self.assertTrue(os.path.exists(precious))
+
+  def test_rmtree_onerror_non_unlink_func_fails_closed(self):
+    """Tests _handle_rmtree_error handles os.open without raising TypeError."""
+    testcase_path = os.path.join(self.fuzz_inputs, 'fuzz-x')
+    flags_dir = os.path.join(self.fuzz_inputs, 'flags-x')
+    with open(testcase_path, 'wb') as f:
+      f.write(b'A')
+    os.makedirs(flags_dir)
+
+    def _fake_rmtree(path, onerror=None):
+      onerror(os.open, path, (PermissionError, PermissionError('denied'), None))
+
+    with mock.patch('shutil.rmtree', side_effect=_fake_rmtree):
+      safe, removed = setup._remove_matching_flags_file(
+          testcase_path, input_directory=self.fuzz_inputs)
+
+    self.assertFalse(safe)
+    self.assertFalse(removed)
+
+  def test_readonly_parent_dir_0400_still_removes_flags_file(self):
+    """Tests that a 0o400 parent dir does not make _remove_matching_flags_file
+    fail open via os.path.lexists."""
+    sub_dir = os.path.join(self.fuzz_inputs, 'sub')
+    os.makedirs(sub_dir)
+    testcase_path = os.path.join(sub_dir, 'fuzz-x')
+    flags_path = os.path.join(sub_dir, 'flags-x')
+    with open(testcase_path, 'wb') as f:
+      f.write(b'A')
+    with open(flags_path, 'wb') as f:
+      f.write(b'--bad')
+    os.chmod(sub_dir, 0o400)
+    self.addCleanup(lambda: os.chmod(sub_dir, 0o700))
+
+    safe, removed = setup._remove_matching_flags_file(
+        testcase_path, input_directory=self.fuzz_inputs)
+
+    self.assertTrue(safe)
+    self.assertTrue(removed)
+    self.assertFalse(os.path.lexists(flags_path))
+
+  def test_out_of_input_dir_testcase_path_does_not_fail_or_delete(self):
+    """Tests legacy paths outside FUZZ_INPUTS (e.g. data bundles or
+    FUZZ_INPUTS_DISK) are not broken and never touched by cleanup."""
+    other_dir = tempfile.mkdtemp(prefix='other-bundle-')
+    self.addCleanup(shutil.rmtree, other_dir, ignore_errors=True)
+    testcase_path = os.path.join(other_dir, 'fuzz-1.html')
+    flags_path = os.path.join(other_dir, 'flags-1.html')
+    with open(flags_path, 'wb') as f:
+      f.write(b'untouched')
+
+    safe, removed = setup._remove_matching_flags_file(
+        testcase_path, input_directory=self.fuzz_inputs)
+
+    self.assertTrue(safe)
+    self.assertFalse(removed)
+    self.assertTrue(os.path.exists(flags_path))
+
+
+class ArchiveTestcaseAndDependenciesSecurityTest(unittest.TestCase):
+  """Tests archive-time symlink and containment checks."""
+
+  SECRET = b'HOST-SECRET-DO-NOT-UPLOAD'
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    self.base_dir = tempfile.mkdtemp(prefix='cf-archive-sec-')
+    self.root_dir = os.path.join(self.base_dir, 'clusterfuzz')
+    self.input_dir = os.path.join(self.root_dir, 'bot', 'inputs')
+    self.fuzz_inputs = os.path.join(self.input_dir, 'fuzzer-testcases')
+    self.data_bundles = os.path.join(self.input_dir, 'data-bundles')
+    os.makedirs(self.fuzz_inputs)
+    os.makedirs(self.data_bundles)
+
+    self.secret_path = os.path.join(self.base_dir, 'access_tokens.db')
+    with open(self.secret_path, 'wb') as f:
+      f.write(self.SECRET)
+
+    os.environ['ROOT_DIR'] = self.root_dir
+    os.environ['INPUT_DIR'] = self.input_dir
+    os.environ['FUZZ_INPUTS'] = self.fuzz_inputs
+    os.environ['DATA_BUNDLES_DIR'] = self.data_bundles
+
+  def tearDown(self):
+    shutil.rmtree(self.base_dir, ignore_errors=True)
+
+  def _archive(self, testcase_path, resource_list=None):
+    """Run archive_testcase_and_dependencies_in_gcs and capture uploads."""
+    uploaded = []
+
+    def fake_upload(data, url):
+      del url
+      uploaded.append(data.read() if hasattr(data, 'read') else data)
+      return True
+
+    with mock.patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        side_effect=fake_upload):
+      result = setup.archive_testcase_and_dependencies_in_gcs(
+          resource_list=resource_list or [],
+          testcase_path=testcase_path,
+          upload_url='https://storage.googleapis.com/fake-upload')
+    return result, uploaded
+
+  def test_valid_testcase_archived(self):
+    """Regular file inside FUZZ_INPUTS uploads cleanly."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-1234')
+    with open(crash_path, 'wb') as f:
+      f.write(b'REAL-CRASH')
+
+    (archived, abs_path, zip_name), uploaded = self._archive(crash_path)
+    self.assertFalse(archived)
+    self.assertEqual(abs_path, crash_path)
+    self.assertIsNone(zip_name)
+    self.assertEqual(uploaded, [b'REAL-CRASH'])
+
+  def test_symlink_swapped_testcase_rejected(self):
+    """Multi-round TOCTOU symlink swap of crash-* is rejected at archive time."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-1234')
+    os.symlink(self.secret_path, crash_path)
+
+    result, uploaded = self._archive(crash_path)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_symlinked_subdir_escaping_fuzz_inputs_rejected(self):
+    """Testcase inside a symlinked subdir escaping FUZZ_INPUTS is rejected."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    escape_dir = os.path.join(self.fuzz_inputs, 'sub')
+    os.symlink(self.base_dir, escape_dir)
+    escape_path = os.path.join(escape_dir, 'access_tokens.db')
+
+    result, uploaded = self._archive(escape_path)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_engine_job_skips_blackbox_symlink_dependencies(self):
+    """Engine jobs never archive cfdependency-* or fuzz-extension-* symlinks."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-fuzz-extension-1')
+    with open(crash_path, 'wb') as f:
+      f.write(b'cfdependency-1 cfdependency-2')
+    os.symlink(self.secret_path, os.path.join(self.fuzz_inputs,
+                                              'cfdependency-1'))
+    os.symlink(self.secret_path, os.path.join(self.fuzz_inputs,
+                                              'cfdependency-2'))
+
+    (archived, _, zip_name), uploaded = self._archive(crash_path)
+    self.assertFalse(archived)
+    self.assertIsNone(zip_name)
+    self.assertEqual(uploaded, [b'cfdependency-1 cfdependency-2'])
+    self.assertNotIn(self.SECRET, b''.join(uploaded))
+
+  def test_blackbox_job_filters_escaping_and_symlink_dependencies(self):
+    """Blackbox jobs archive safe sibling resources and drop escaping ones."""
+    os.environ['JOB_NAME'] = 'linux_asan_chrome'
+    tc_path = os.path.join(self.fuzz_inputs, 'fuzz-1.html')
+    good_dep = os.path.join(self.fuzz_inputs, 'helper.js')
+    with open(tc_path, 'wb') as f:
+      f.write(b'<script src="helper.js"></script>')
+    with open(good_dep, 'wb') as f:
+      f.write(b'console.log(1);')
+    os.symlink(self.secret_path, os.path.join(self.fuzz_inputs,
+                                              'cfdependency-s'))
+    with open(
+        os.path.join(self.fuzz_inputs, 'resources-1.html'),
+        'w',
+        encoding='utf-8') as f:
+      f.write('fuzz-1.html\nhelper.js\n../../../access_tokens.db\n')
+
+    (archived, _, _), uploaded = self._archive(tc_path)
+    self.assertTrue(archived)
+    self.assertEqual(len(uploaded), 1)
+    with zipfile.ZipFile(io.BytesIO(uploaded[0])) as zf:
+      names = set(zf.namelist())
+      self.assertEqual(names, {'fuzz-1.html', 'helper.js'})
+      for name in names:
+        self.assertNotIn(self.SECRET, zf.read(name))
+
+  def test_blackbox_data_bundle_testcase_archived(self):
+    """Blackbox testcases inside DATA_BUNDLES_DIR archive cleanly."""
+    os.environ['JOB_NAME'] = 'linux_asan_chrome'
+    bundle_tc = os.path.join(self.data_bundles, 'bundle', 'fuzz-1.html')
+    os.makedirs(os.path.dirname(bundle_tc))
+    with open(bundle_tc, 'wb') as f:
+      f.write(b'<html>bundle</html>')
+
+    (archived, abs_path, zip_name), uploaded = self._archive(bundle_tc)
+    self.assertFalse(archived)
+    self.assertEqual(abs_path, bundle_tc)
+    self.assertIsNone(zip_name)
+    self.assertEqual(uploaded, [b'<html>bundle</html>'])
+
+  def test_engine_job_rejects_testcase_outside_fuzz_inputs(self):
+    """Engine jobs reject testcases outside FUZZ_INPUTS/FUZZ_INPUTS_DISK."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    bundle_tc = os.path.join(self.data_bundles, 'crash-1234')
+    with open(bundle_tc, 'wb') as f:
+      f.write(b'not-in-fuzz-inputs')
+
+    result, uploaded = self._archive(bundle_tc)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_unset_allowed_dirs_fails_closed(self):
+    """Refuses to archive when no allowed input directories are configured."""
+    for var in ('FUZZ_INPUTS', 'FUZZ_INPUTS_DISK', 'DATA_BUNDLES_DIR',
+                'FUZZ_DATA'):
+      os.environ.pop(var, None)
+
+    result, uploaded = self._archive(self.secret_path)
+    self.assertEqual(result, (None, None, None))
+    self.assertEqual(uploaded, [])
+
+  def test_crash_to_proto_survives_rejected_archive(self):
+    """Rejected archive marks crash invalid and does not crash to_proto."""
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_linux'
+    crash_path = os.path.join(self.fuzz_inputs, 'crash-swapped')
+    os.symlink(self.secret_path, crash_path)
+
+    crash = fuzz_task.Crash(
+        file_path=crash_path,
+        crash_time=1.0,
+        return_code=1,
+        resource_list=[],
+        gestures=[],
+        unsymbolized_crash_stacktrace='ERROR: AddressSanitizer',
+        arguments='',
+        application_command_line='',
+        fuzzing_strategies=[])
+    upload_url = uworker_msg_pb2.BlobUploadUrl(
+        key='blob-key-1', url='https://storage.googleapis.com/fake-upload')
+
+    with mock.patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        return_value=True):
+      crash.archive_testcase_in_blobstore(upload_url)
+
+    self.assertFalse(crash.archived)
+    self.assertEqual(crash.fuzzed_key, '')
+    self.assertFalse(crash.is_valid())
+    self.assertIn('Unable to store testcase in blobstore', crash.get_error())
+    proto = crash.to_proto()
+    self.assertFalse(proto.is_valid)
+    self.assertFalse(proto.archived)
+    self.assertEqual(proto.fuzzed_key, '')

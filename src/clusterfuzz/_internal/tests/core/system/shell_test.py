@@ -15,6 +15,7 @@
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -286,3 +287,125 @@ class GetInterpreter:
     """Test that None is returned for a file that doesn't need one. We don't
     want empty string since this is easier to than None. """
     self.assertIsNone(shell.get_interpreter('executable'))
+
+
+class IsPathInsideDirectoryTest(unittest.TestCase):
+  """Tests for is_path_inside_directory."""
+
+  def setUp(self):
+    self.base_dir = tempfile.mkdtemp()
+    self.target_dir = os.path.join(self.base_dir, 'reproducers')
+    os.makedirs(self.target_dir)
+    self.outside_file = os.path.join(self.base_dir, 'secret.txt')
+    with open(self.outside_file, 'wb') as f:
+      f.write(b'secret')
+
+  def tearDown(self):
+    shutil.rmtree(self.base_dir, ignore_errors=True)
+
+  def test_valid_files(self):
+    """Allows regular files directly or nested inside directory."""
+    crash_file = os.path.join(self.target_dir, 'crash-1')
+    with open(crash_file, 'wb') as f:
+      f.write(b'data')
+    nested_dir = os.path.join(self.target_dir, 'sub')
+    os.makedirs(nested_dir)
+    nested_file = os.path.join(nested_dir, 'crash-2')
+    with open(nested_file, 'wb') as f:
+      f.write(b'data')
+
+    self.assertTrue(shell.is_path_inside_directory(crash_file, self.target_dir))
+    self.assertTrue(
+        shell.is_path_inside_directory(nested_file, self.target_dir))
+
+  def test_symlinked_base_directory(self):
+    """Allows regular files when the base directory itself is a symlink."""
+    link_dir = os.path.join(self.base_dir, 'repro_link')
+    os.symlink(self.target_dir, link_dir)
+    crash_file = os.path.join(link_dir, 'crash-1')
+    with open(os.path.join(self.target_dir, 'crash-1'), 'wb') as f:
+      f.write(b'data')
+
+    self.assertTrue(shell.is_path_inside_directory(crash_file, link_dir))
+
+  def test_traversal_and_boundary_cases_rejected(self):
+    """Rejects traversal, sibling prefixes, directories, and malformed paths."""
+    sibling_dir = self.target_dir + '-evil'
+    os.makedirs(sibling_dir)
+    sibling_file = os.path.join(sibling_dir, 'crash-1')
+    with open(sibling_file, 'wb') as f:
+      f.write(b'data')
+
+    subdir = os.path.join(self.target_dir, 'subdir')
+    os.makedirs(subdir)
+
+    invalid_paths = [
+        '',
+        None,
+        self.target_dir,
+        self.target_dir + os.sep,
+        os.path.join(self.target_dir, '.'),
+        os.path.join(self.target_dir, '..'),
+        os.path.join(self.target_dir, '..', 'secret.txt'),
+        sibling_file,
+        subdir,
+        os.path.join(self.target_dir, 'crash-\x00evil'),
+        os.path.join(self.target_dir, 'a' * 10000),
+    ]
+    for path in invalid_paths:
+      self.assertFalse(
+          shell.is_path_inside_directory(
+              path, self.target_dir, allow_missing=True),
+          msg=f'Expected rejection for {path!r}')
+
+  def test_symlinks_and_special_files_rejected(self):
+    """Rejects escaping, dangling, circular symlinks and FIFOs."""
+    escaping_link = os.path.join(self.target_dir, 'crash-escape')
+    os.symlink(self.outside_file, escaping_link)
+
+    dangling_link = os.path.join(self.target_dir, 'crash-dangling')
+    os.symlink(os.path.join(self.base_dir, 'missing'), dangling_link)
+
+    dangling_inside = os.path.join(self.target_dir, 'crash-dangling-in')
+    os.symlink(os.path.join(self.target_dir, 'missing'), dangling_inside)
+
+    loop_a = os.path.join(self.target_dir, 'crash-loop-a')
+    loop_b = os.path.join(self.target_dir, 'crash-loop-b')
+    os.symlink(loop_b, loop_a)
+    os.symlink(loop_a, loop_b)
+
+    fifo_path = os.path.join(self.target_dir, 'crash-fifo')
+    os.mkfifo(fifo_path)
+
+    for path in (escaping_link, dangling_link, dangling_inside, loop_a,
+                 os.path.join(loop_a, 'crash-1'), fifo_path):
+      self.assertFalse(
+          shell.is_path_inside_directory(
+              path, self.target_dir, allow_missing=True),
+          msg=f'Expected rejection for {path!r}')
+    self.assertFalse(
+        shell.is_path_inside_directory(
+            os.path.join(self.outside_file, 'crash-1'),
+            self.outside_file,
+            allow_missing=True))
+
+  def test_allow_missing(self):
+    """Checks allow_missing behavior for missing paths inside and outside."""
+    missing_inside = os.path.join(self.target_dir, 'crash-missing')
+    missing_outside = os.path.join(self.target_dir, '..', 'crash-missing')
+    link_subdir = os.path.join(self.target_dir, 'link_out')
+    os.symlink(self.base_dir, link_subdir)
+    missing_via_link = os.path.join(link_subdir, 'crash-missing')
+
+    self.assertFalse(
+        shell.is_path_inside_directory(
+            missing_inside, self.target_dir, allow_missing=False))
+    self.assertTrue(
+        shell.is_path_inside_directory(
+            missing_inside, self.target_dir, allow_missing=True))
+    self.assertFalse(
+        shell.is_path_inside_directory(
+            missing_outside, self.target_dir, allow_missing=True))
+    self.assertFalse(
+        shell.is_path_inside_directory(
+            missing_via_link, self.target_dir, allow_missing=True))

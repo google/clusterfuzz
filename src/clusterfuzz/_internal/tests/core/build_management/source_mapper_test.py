@@ -13,6 +13,7 @@
 # limitations under the License.
 """source_mapper tests."""
 import unittest
+from unittest import mock
 
 from clusterfuzz._internal.build_management import source_mapper
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
@@ -74,6 +75,35 @@ class LinkifyStackFrameTest(unittest.TestCase):
          r'main/+/main:system/media/audio_utils/fifo_index.cpp;drc='
          r'0114464eea67acc94a32a335914cd8dc6aeeea2c;l=100">system/media/'
          r'audio_utils/fifo_index.cpp:100</a>'))
+
+  def test_untrusted_revisions_dict(self):
+    """Tests that the repo url and revision, which are set by the build, can't
+    inject html into an (already html escaped) stack frame."""
+    revisions_dict = {
+        'evil': {
+            'url': ('https://github.com/x"><img src=1 onerror=alert(1)>'
+                    r'\042\076\074img src=1 onerror=alert(2)\076'),
+            'rev':
+                '"><script>alert(3)</script>',
+        }
+    }
+    linkifier = source_mapper.StackFrameLinkifier(revisions_dict)
+    result = linkifier.linkify_stack_frame('in f evil/a&amp;b.c:1')
+
+    self.assertEqual(
+        result, 'in f <a href="https://github.com/x&quot;&gt;&lt;img src=1 '
+        r'onerror=alert(1)&gt;\042\076\074img src=1 onerror=alert(2)\076'
+        '/blob/&quot;&gt;&lt;script&gt;alert(3)&lt;/script&gt;/a&amp;b.c#L1">'
+        'evil/a&amp;b.c:1</a>')
+
+  def test_no_source_url(self):
+    """Tests that a stack frame is left as is when the vcs viewer has no source
+    url for it."""
+    frame = 'in f quickjs/quickjs.c:1'
+    linkifier = source_mapper.StackFrameLinkifier(self.revisions_dict)
+    with mock.patch.object(source_mapper.GitHubVCS,
+                           'VCS_REVISION_PATH_LINE_SUB', None):
+      self.assertEqual(linkifier.linkify_stack_frame(frame), frame)
 
 
 class GetComponentSourceAndRelativePathTest(unittest.TestCase):

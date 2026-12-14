@@ -207,13 +207,32 @@ def fields_match(string_1,
   return True
 
 
+def quote_url_path(path):
+  """Percent-encodes a URL path in UTF-8 without failing on surrogates."""
+  try:
+    return urllib.parse.quote(
+        path, safe='/', encoding='utf-8', errors='surrogateescape')
+  except UnicodeEncodeError:
+    return urllib.parse.quote(
+        path, safe='/', encoding='utf-8', errors='surrogatepass')
+
+
 def file_path_to_file_url(path):
   """Return a path as a file scheme url."""
   if not path:
     return ''
 
   path = path.lstrip(WINDOWS_PREFIX_PATH)
-  return urllib.parse.urljoin('file:', urllib.request.pathname2url(path))
+  try:
+    url_path = urllib.request.pathname2url(path)
+  except UnicodeEncodeError:
+    normalized = path.replace('\\', '/')
+    if (os.name == 'nt' and len(normalized) >= 2 and normalized[1] == ':' and
+        normalized[0].isalpha()):
+      url_path = '///' + normalized[:2] + quote_url_path(normalized[2:])
+    else:
+      url_path = quote_url_path(normalized)
+  return urllib.parse.urljoin('file:', url_path)
 
 
 def filter_file_list(file_list):

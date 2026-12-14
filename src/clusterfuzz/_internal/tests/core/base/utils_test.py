@@ -165,6 +165,13 @@ class FilePathToFileUrlTest(unittest.TestCase):
             'file:///c%3A%5Ctest%5Ctest2.html',  # On Posix.
         ])
 
+  def test_surrogateescape_and_unpaired_surrogate(self):
+    """Tests surrogateescape and unpaired surrogate paths do not raise."""
+    self.assertEqual('file:///input/fuzz-%FF.html',
+                     utils.file_path_to_file_url('/input/fuzz-\udcff.html'))
+    self.assertEqual('file:///input/fuzz-%ED%A0%80.html',
+                     utils.file_path_to_file_url('/input/fuzz-\ud800.html'))
+
 
 class NormalizePathTest(unittest.TestCase):
   """Tests normalize_path."""
