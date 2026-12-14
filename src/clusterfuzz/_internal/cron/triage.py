@@ -446,7 +446,7 @@ PENDING_PROGRESSION = 'pending_progression'
 PENDING_GROUPING = 'pending_grouping'
 PENDING_FILING = 'pending_filing'
 STALE_UNVERIFIED = 'stale_unverified'
-STUCK_UNTRIAGED_STEPS = (
+UNTRIAGED_STEPS = (
     PENDING_ANALYZE,
     PENDING_CRITICAL_TASKS,
     PENDING_PROGRESSION,
@@ -479,6 +479,9 @@ def _get_issue_tracker(testcase: data_types.Testcase):
 
 def _is_stuck_untriaged_testcase(testcase: data_types.Testcase) -> bool:
   """Returns whether a blocked testcase is stuck past the liveness deadline."""
+  # Triage only scans status='Processed' (via get_open_testcase_id_iterator);
+  # normal 'Pending' uploads are unconfirmed and skipped, while external
+  # uploads with crash_data start 'Processed' with analyze_pending=True.
   if (not testcase.open or testcase.status != 'Processed' or
       testcase.one_time_crasher_flag or testcase.fixed):
     return False
@@ -784,7 +787,7 @@ def main():
 
   throttler = Throttler()
   stuck_counts = {(security, step): 0 for security in (False, True)
-                  for step in STUCK_UNTRIAGED_STEPS}
+                  for step in UNTRIAGED_STEPS}
 
   for testcase_id in data_handler.get_open_testcase_id_iterator():
     try:

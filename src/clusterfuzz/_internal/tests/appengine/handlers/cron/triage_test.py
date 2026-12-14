@@ -1019,7 +1019,7 @@ class StuckUntriagedTestcaseMetricTest(unittest.TestCase):
             'security': security,
             'step': step,
         }).value for security in (False, True)
-            for step in triage.STUCK_UNTRIAGED_STEPS}
+            for step in triage.UNTRIAGED_STEPS}
 
   def test_is_stuck_untriaged_testcase_filters(self):
     """Tests deadline boundary and eligibility exclusions for stuck testcases."""
@@ -1063,6 +1063,8 @@ class StuckUntriagedTestcaseMetricTest(unittest.TestCase):
         ('one_time_crasher', self._make_testcase(one_time_crasher_flag=True)),
         ('fixed', self._make_testcase(fixed='10:20')),
         ('duplicate_status', self._make_testcase(status='Duplicate')),
+        ('pending_upload',
+         self._make_testcase(status='Pending', analyze_pending=True)),
         ('closed', self._make_testcase(open=False)),
         ('experimental_crash',
          self._make_testcase(
@@ -1139,6 +1141,8 @@ class StuckUntriagedTestcaseMetricTest(unittest.TestCase):
         created_days_ago=12, security_flag=False, regression='')
     stuck_sec = self._make_testcase(created_days_ago=20, security_flag=True)
     self._make_testcase(created_days_ago=5, security_flag=False, regression='')
+    self._make_testcase(
+        created_days_ago=15, status='Pending', analyze_pending=True)
     filed_in_prog = self._make_testcase(
         created_days_ago=15, bug_information='999')
     filed_in_prog.set_metadata('progression_pending', True)
@@ -1146,7 +1150,7 @@ class StuckUntriagedTestcaseMetricTest(unittest.TestCase):
     self.assertTrue(triage.main())
 
     expected = {(security, step): 0 for security in (False, True)
-                for step in triage.STUCK_UNTRIAGED_STEPS}
+                for step in triage.UNTRIAGED_STEPS}
     expected[(False, triage.PENDING_CRITICAL_TASKS)] = 1
     expected[(True, triage.STALE_UNVERIFIED)] = 1
     self.assertEqual(self._get_stuck_counts(), expected)
