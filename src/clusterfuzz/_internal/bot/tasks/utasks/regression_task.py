@@ -20,6 +20,7 @@ from typing import Dict
 from typing import List
 from typing import Optional
 from typing import Sequence
+from typing import Tuple
 
 from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.bot import testcase_manager
@@ -51,6 +52,12 @@ EARLIER_REVISIONS_TO_CONSIDER_FOR_VALIDATION = 10
 # Attempts before treating a timeout with no progress as a bad build error.
 MIN_BISECT_ATTEMPTS_FOR_NO_PROGRESS = 3
 
+# Maximum zero-progress timeout retries since last progress before marking NA.
+MAX_TIMEOUT_ATTEMPTS = 3
+
+# Base wait time (in seconds) for exponential backoff on zero-progress timeouts.
+REGRESSION_TIMEOUT_RETRY_WAIT_BASE = 30 * 60
+
 
 def write_to_big_query(testcase, regression_range_start, regression_range_end):
   """Write the regression range to BigQuery."""
@@ -62,16 +69,31 @@ def write_to_big_query(testcase, regression_range_start, regression_range_end):
       end=regression_range_end)
 
 
+def _get_last_regression_bounds(
+    task_output: uworker_msg_pb2.RegressionTaskOutput,  # pylint: disable=no-member
+) -> Tuple[Optional[int], Optional[int]]:
+  """Extracts saved regression min/max bounds from a task output proto.
+
+  Args:
+    task_output: The RegressionTaskOutput proto message.
+
+  Returns:
+    A tuple of (last_regression_min, last_regression_max), each None if unset.
+  """
+  last_regression_min = (
+      task_output.last_regression_min
+      if task_output.HasField('last_regression_min') else None)
+  last_regression_max = (
+      task_output.last_regression_max
+      if task_output.HasField('last_regression_max') else None)
+  return last_regression_min, last_regression_max
+
+
 def _save_current_regression_range_indices(
     task_output: uworker_msg_pb2.RegressionTaskOutput, testcase_id: str):  # pylint: disable=no-member
   """Save current regression range indices in case we die in middle of task."""
-  last_regression_min = None
-  if task_output.HasField('last_regression_min'):
-    last_regression_min = task_output.last_regression_min
-
-  last_regression_max = None
-  if task_output.HasField('last_regression_max'):
-    last_regression_max = task_output.last_regression_max
+  last_regression_min, last_regression_max = _get_last_regression_bounds(
+      task_output)
 
   if last_regression_min is None and last_regression_max is None:
     return  # Optimization to avoid useless load/put.
@@ -93,6 +115,8 @@ def save_regression_range(output: uworker_msg_pb2.Output):  # pylint: disable=no
   regression_range_start = output.regression_task_output.regression_range_start
   regression_range_end = output.regression_task_output.regression_range_end
   testcase.regression = '%d:%d' % (regression_range_start, regression_range_end)
+  testcase.delete_metadata(
+      tasks.REGRESSION_TIMEOUT_ATTEMPTS_KEY, update_testcase=False)
   data_handler.update_testcase_comment(
       testcase, data_types.TaskState.FINISHED,
       'regressed in range %s' % testcase.regression)
@@ -597,8 +621,8 @@ def find_regression_range(
         error_type=uworker_msg_pb2.REGRESSION_BAD_BUILD_ERROR,  # pylint: disable=no-member
         error_message='No progress during bisect.')
 
-  # Because we made progress, the timeout error handler will trigger another
-  # regression task and pick up from this point.
+  # handle_regression_timeout reschedules (with backoff/cap when no progress
+  # was made) and resumes from these bounds.
   # TODO: Error handling should be moved to postprocess.
   error_message = 'Timed out, current range r%d:r%d' % (
       revision_list[min_index], revision_list[max_index])
@@ -714,12 +738,74 @@ def handle_regression_no_crash(output: uworker_msg_pb2.Output):  # pylint: disab
   task_creation.mark_unreproducible_if_flaky(testcase, 'regression', True)
 
 
+def _save_regression_indices_and_check_progress(
+    testcase: data_types.Testcase,
+    output: uworker_msg_pb2.Output,  # pylint: disable=no-member
+) -> bool:
+  """Updates saved regression bounds and returns True if bounds changed.
+
+  Args:
+    testcase: The testcase entity being updated.
+    output: The regression uworker output proto.
+
+  Returns:
+    True if non-empty bounds were returned and differ from the saved bounds.
+  """
+  prev_min = testcase.get_metadata('last_regression_min')
+  prev_max = testcase.get_metadata('last_regression_max')
+
+  if output.HasField('regression_task_output'):
+    new_min, new_max = _get_last_regression_bounds(
+        output.regression_task_output)
+  else:
+    new_min, new_max = None, None
+
+  made_progress = ((new_min is not None or new_max is not None) and
+                   (new_min, new_max) != (prev_min, prev_max))
+  if new_min is not None or new_max is not None:
+    testcase.set_metadata('last_regression_min', new_min, update_testcase=False)
+    testcase.set_metadata('last_regression_max', new_max, update_testcase=False)
+  return made_progress
+
+
 def handle_regression_timeout(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
+  """Handles regression timeout with backoff and cap for zero-progress runs."""
   testcase = data_handler.get_testcase_by_id(output.uworker_input.testcase_id)
+  if _save_regression_indices_and_check_progress(testcase, output):
+    testcase.delete_metadata(
+        tasks.REGRESSION_TIMEOUT_ATTEMPTS_KEY, update_testcase=False)
+    data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
+                                         output.error_message)
+    tasks.add_task('regression', output.uworker_input.testcase_id,
+                   output.uworker_input.job_type)
+    return
+
+  attempts = testcase.get_metadata(
+      tasks.REGRESSION_TIMEOUT_ATTEMPTS_KEY, default=0)
+  if attempts >= MAX_TIMEOUT_ATTEMPTS:
+    testcase.regression = 'NA'
+    testcase.delete_metadata(
+        tasks.REGRESSION_TIMEOUT_ATTEMPTS_KEY, update_testcase=False)
+    error_message = '%s Exceeded regression timeout attempts.' % (
+        output.error_message)
+    data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
+                                         error_message)
+    return
+
+  wait_time = REGRESSION_TIMEOUT_RETRY_WAIT_BASE * (2**attempts)
+  testcase.set_metadata(
+      tasks.REGRESSION_TIMEOUT_ATTEMPTS_KEY,
+      attempts + 1,
+      update_testcase=False)
+  error_message = '%s Retrying (attempt #%d).' % (output.error_message,
+                                                  attempts + 1)
   data_handler.update_testcase_comment(testcase, data_types.TaskState.ERROR,
-                                       output.error_message)
-  tasks.add_task('regression', output.uworker_input.testcase_id,
-                 output.uworker_input.job_type)
+                                       error_message)
+  tasks.add_task(
+      'regression',
+      output.uworker_input.testcase_id,
+      output.uworker_input.job_type,
+      wait_time=wait_time)
 
 
 def handle_low_confidence_in_regression_range(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
@@ -764,7 +850,11 @@ def utask_postprocess(output: uworker_msg_pb2.Output) -> None:  # pylint: disabl
       task_output = output.regression_task_output
       _update_build_metadata(output.uworker_input.job_type,
                              task_output.build_data_list)
-      _save_current_regression_range_indices(task_output, testcase_id)
+      # handle_regression_timeout compares against pre-run bounds and persists
+      # them itself.
+      if (output.error_type !=
+          uworker_msg_pb2.ErrorType.REGRESSION_TIMEOUT_ERROR):  # pylint: disable=no-member
+        _save_current_regression_range_indices(task_output, testcase_id)
       if task_output.is_testcase_reproducible:
         # Clear metadata from previous runs had it been marked as potentially
         # flaky.

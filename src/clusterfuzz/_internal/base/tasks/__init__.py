@@ -59,6 +59,7 @@ PROGRESSION_RETRY_METADATA_KEYS = (
     f'{PROGRESSION_RETRY_TASK_NAME}_retry',
     f'{PROGRESSION_BAD_MIN_BUILD_RETRY_TASK_NAME}_retry',
 )
+REGRESSION_TIMEOUT_ATTEMPTS_KEY = 'regression_timeout_attempts'
 
 # Default task queue names for various job types. These will be different for
 # different platforms with the platform name added as suffix later.
@@ -1293,7 +1294,11 @@ def redo_testcase(testcase, tasks, user_email):
   if regression:
     task_list.append('regression')
     testcase.regression = ''
-    metadata_keys_to_clear += ['last_regression_min', 'last_regression_max']
+    metadata_keys_to_clear += [
+        'last_regression_min',
+        'last_regression_max',
+        REGRESSION_TIMEOUT_ATTEMPTS_KEY,
+    ]
 
   if progression:
     task_list.append('progression')
