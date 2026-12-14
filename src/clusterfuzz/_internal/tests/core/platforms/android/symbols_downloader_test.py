@@ -81,8 +81,6 @@ class FilterBinaryPathSafetyTest(unittest.TestCase):
     for path in invalid_paths:
       with self.subTest(path=path):
         self.assertEqual('', symbols_downloader.filter_binary_path(path))
-        self.assertIsNone(
-            symbols_downloader._get_binary_from_build_or_device(path))  # pylint: disable=protected-access
 
     self.mock.execute_command.assert_not_called()
 
@@ -713,7 +711,7 @@ class ArchiveMemberPathResolutionTest(unittest.TestCase):
 
   def test_rejects_malformed_and_unsafe_archive_member_paths(self):
     """Rejects traversal, option-like, hidden, multi-bang, empty-container, and
-    empty-member bang paths in both filter_binary_path and device pull."""
+    empty-member bang paths in filter_binary_path."""
     unsafe_paths = [
         '!libchrome.so',
         '/data/app/x/base.apk!..',
@@ -728,8 +726,6 @@ class ArchiveMemberPathResolutionTest(unittest.TestCase):
     for path in unsafe_paths:
       with self.subTest(path=path):
         self.assertEqual('', symbols_downloader.filter_binary_path(path))
-        self.assertIsNone(
-            symbols_downloader._get_binary_from_build_or_device(path))  # pylint: disable=protected-access
 
     self.mock.run_command.assert_not_called()
     self.mock.fetch_artifact_get.assert_not_called()
