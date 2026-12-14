@@ -59,6 +59,15 @@ PROGRESSION_RETRY_METADATA_KEYS = (
     f'{PROGRESSION_RETRY_TASK_NAME}_retry',
     f'{PROGRESSION_BAD_MIN_BUILD_RETRY_TASK_NAME}_retry',
 )
+STUCK_RETRY_STAGE_KEY = 'retry_stuck_task_stage'
+STUCK_RETRY_ATTEMPT_COUNT_KEY = 'retry_stuck_task_attempt_count'
+STUCK_RETRY_LAST_ATTEMPT_TIME_KEY = 'retry_stuck_task_last_attempt_time'
+LAST_ANALYSIS_REDO_TIME_KEY = 'last_analysis_redo_time'
+STUCK_RETRY_METADATA_KEYS = (
+    STUCK_RETRY_STAGE_KEY,
+    STUCK_RETRY_ATTEMPT_COUNT_KEY,
+    STUCK_RETRY_LAST_ATTEMPT_TIME_KEY,
+)
 
 # Default task queue names for various job types. These will be different for
 # different platforms with the platform name added as suffix later.
@@ -1276,6 +1285,9 @@ def redo_testcase(testcase, tasks, user_email):
   task_list = []
   testcase_id = testcase.key.id()
 
+  # Capture closure state before progression redo reopens the testcase.
+  was_closed = not testcase.open or bool(testcase.fixed)
+
   # Metadata keys to clear based on which redo tasks were selected.
   metadata_keys_to_clear = ['potentially_flaky']
 
@@ -1317,6 +1329,15 @@ def redo_testcase(testcase, tasks, user_email):
     task_list.append('blame')
     testcase.set_metadata('blame_pending', True, update_testcase=False)
     testcase.set_metadata('predator_result', None, update_testcase=False)
+
+  if minimize or regression:
+    metadata_keys_to_clear += list(STUCK_RETRY_METADATA_KEYS)
+    # Record redo time so retry_stuck_tasks gives manual redos a full stage
+    # deadline instead of retrying old testcases in parallel.
+    testcase.set_metadata(
+        LAST_ANALYSIS_REDO_TIME_KEY, utils.utcnow(), update_testcase=False)
+  elif progression and was_closed:
+    metadata_keys_to_clear += list(STUCK_RETRY_METADATA_KEYS)
 
   for key in metadata_keys_to_clear:
     testcase.delete_metadata(key, update_testcase=False)
