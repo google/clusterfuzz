@@ -277,15 +277,15 @@ def _is_valid_device_binary_path(binary_path):
   return bool(basename) and not basename.startswith(('-', '.'))
 
 
-def _parse_archive_member_path(binary_path: str) -> tuple[str, str] | None:
+def _parse_archive_member_path(binary_path: str) -> str | None:
   """Parses and validates an Android ``<container_path>!<member_path>`` path.
 
   Args:
     binary_path: Device binary path containing ``!``.
 
   Returns:
-    ``(container_path, member_subpath)`` with any single leading ``/`` stripped
-    from ``member_subpath`` if both sides are safe paths; otherwise ``None``.
+    Validated ``member_subpath`` with any single leading ``/`` stripped if both
+    sides of ``!`` are safe paths; otherwise ``None``.
   """
   if '!' not in binary_path:
     return None
@@ -297,7 +297,7 @@ def _parse_archive_member_path(binary_path: str) -> tuple[str, str] | None:
   member_subpath = member_path.removeprefix('/')
   if not _is_valid_device_binary_path('/%s' % member_subpath):
     return None
-  return container_path, member_subpath
+  return member_subpath
 
 
 def _find_unstripped_binary_in_build_dir(build_directory: str,
@@ -356,7 +356,53 @@ def _find_binary_in_build_dir(build_directory: str, lookup_subpath: str,
   return None
 
 
-def _get_binary_from_build_or_device(binary_path):
+def _get_binary_from_downloaded_symbols(symbols_directory: str,
+                                        lookup_subpath: str) -> str | None:
+  """Looks up a binary in the local downloaded system symbols cache.
+
+  Args:
+    symbols_directory: Local ``SYMBOLS_DIR`` root directory.
+    lookup_subpath: Relative path or filename of the binary to locate.
+
+  Returns:
+    Path to the matching symbol file if found, otherwise ``None``.
+  """
+  downloaded_symbols_directory = os.path.join(symbols_directory,
+                                              _DOWNLOADED_SYMBOLS_SUBDIR)
+  if (ensure_system_symbols(downloaded_symbols_directory) and
+      (local_binary_path := utils.find_binary_path(downloaded_symbols_directory,
+                                                   lookup_subpath)) and
+      os.path.isfile(local_binary_path)):
+    return local_binary_path
+  return None
+
+
+def _pull_binary_from_device(symbols_directory: str,
+                             binary_path: str) -> str | None:
+  """Pulls a device binary via adb into the mirrored device cache subdir.
+
+  Args:
+    symbols_directory: Local ``SYMBOLS_DIR`` root directory.
+    binary_path: Validated absolute device path (with leading ``/``).
+
+  Returns:
+    Local path to the cached or pulled binary file if present, otherwise
+    ``None``.
+  """
+  # Mirror the device path under a separate subdir so pulled files don't
+  # collide with each other or with downloaded symbols lookups.
+  local_binary_path = os.path.join(symbols_directory, _DEVICE_FILES_SUBDIR,
+                                   binary_path.lstrip('/'))
+  if not os.path.exists(local_binary_path):
+    shell.create_directory(
+        os.path.dirname(local_binary_path), create_intermediates=True)
+    adb.run_command(['pull', binary_path, local_binary_path])
+  if os.path.isfile(local_binary_path):
+    return local_binary_path
+  return None
+
+
+def _get_binary_from_build_or_device(binary_path: str) -> str | None:
   """Look for binary on build server or on device."""
   if not _is_valid_device_binary_path(binary_path):
     logs.warning('Skipping invalid Android binary path: %s.' % binary_path)
@@ -365,58 +411,32 @@ def _get_binary_from_build_or_device(binary_path):
   symbols_directory = environment.get_value('SYMBOLS_DIR')
   if not symbols_directory:
     return None
-  relative_binary_path = binary_path.lstrip('/')
 
-  # We didn't find the library locally in the build directory.
-  # Try finding the library in the local system library cache.
-  downloaded_symbols_directory = os.path.join(symbols_directory,
-                                              _DOWNLOADED_SYMBOLS_SUBDIR)
-  if (ensure_system_symbols(downloaded_symbols_directory) and
-      (local_binary_path := utils.find_binary_path(downloaded_symbols_directory,
-                                                   relative_binary_path)) and
-      os.path.isfile(local_binary_path)):
-    return local_binary_path
-
-  # Mirror the device path under a separate subdir so pulled files don't
-  # collide with each other or with downloaded symbols lookups.
-  local_binary_path = os.path.join(symbols_directory, _DEVICE_FILES_SUBDIR,
-                                   relative_binary_path)
-  if not os.path.exists(local_binary_path):
-    shell.create_directory(
-        os.path.dirname(local_binary_path), create_intermediates=True)
-    adb.run_command(['pull', binary_path, local_binary_path])
-  if os.path.isfile(local_binary_path):
-    return local_binary_path
-
-  return None
+  return (_get_binary_from_downloaded_symbols(symbols_directory,
+                                              binary_path.lstrip('/')) or
+          _pull_binary_from_device(symbols_directory, binary_path))
 
 
 def filter_binary_path(binary_path: str) -> str:
   """Filter binary path to provide local copy."""
   # LKL fuzzer name is not full path.
   is_android = environment.is_android()
-  build_directory = environment.get_value('BUILD_DIR')
+  is_archive_member = is_android and '!' in binary_path
 
-  if is_android and '!' in binary_path:
-    parsed = _parse_archive_member_path(binary_path)
-    if not parsed:
+  if is_archive_member:
+    lookup_subpath = _parse_archive_member_path(binary_path)
+    if not lookup_subpath:
       return ''
-    _, member_subpath = parsed
-    if build_directory:
-      local_binary_path = _find_binary_in_build_dir(
-          build_directory, member_subpath, prefer_unstripped=True)
-      if local_binary_path:
-        return local_binary_path
-    logs.error(f'Unable to find library {binary_path} for symbolization.')
-    return ''
-
-  if is_android:
+  elif is_android:
     # Skip symbolization when running it on bad entries like [stack:XYZ].
     if not _is_valid_device_binary_path(binary_path):
       return ''
+    lookup_subpath = binary_path.lstrip('/')
+  else:
+    lookup_subpath = binary_path
 
   # Try to find the library in the build directory first.
-  lookup_subpath = binary_path.lstrip('/') if is_android else binary_path
+  build_directory = environment.get_value('BUILD_DIR')
   if build_directory:
     local_binary_path = _find_binary_in_build_dir(
         build_directory, lookup_subpath, prefer_unstripped=is_android)
@@ -425,9 +445,15 @@ def filter_binary_path(binary_path: str) -> str:
 
   # We should only download from the build server if we are Android.
   if is_android:
-    local_binary_path = _get_binary_from_build_or_device(binary_path)
-    if local_binary_path:
-      return local_binary_path
+    symbols_directory = environment.get_value('SYMBOLS_DIR')
+    if symbols_directory:
+      local_binary_path = _get_binary_from_downloaded_symbols(
+          symbols_directory, lookup_subpath)
+      if not local_binary_path and not is_archive_member:
+        local_binary_path = _pull_binary_from_device(symbols_directory,
+                                                     binary_path)
+      if local_binary_path:
+        return local_binary_path
 
   logs.error(f'Unable to find library {binary_path} for symbolization.')
   return ''

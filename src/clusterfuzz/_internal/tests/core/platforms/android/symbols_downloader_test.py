@@ -668,6 +668,49 @@ class ArchiveMemberPathResolutionTest(unittest.TestCase):
     self.mock.run_command.assert_not_called()
     self.mock.fetch_artifact_get.assert_not_called()
 
+  def test_archive_member_resolves_from_downloaded_symbols_on_regular_bot(self):
+    """On a regular bot, an archive member path that misses BUILD_DIR resolves
+    from SYMBOLS_DIR/downloaded/ without invoking adb pull."""
+    os.environ.pop('UWORKER', None)
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    self.mock.ensure_system_symbols.return_value = True
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    symbol_path = os.path.join(
+        downloaded_symbols_dir,
+        'symbols/system/priv-app/PrebuiltGmsCore/lib/arm64/libconscrypt_jni.so')
+    os.makedirs(os.path.dirname(symbol_path), exist_ok=True)
+    with open(symbol_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/system/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk!/lib/arm64/'
+        'libconscrypt_jni.so')
+
+    self.assertEqual(symbol_path, actual_path)
+    self.mock.ensure_system_symbols.assert_called_once_with(
+        downloaded_symbols_dir)
+    self.mock.run_command.assert_not_called()
+
+  def test_missing_archive_member_returns_empty_on_regular_bot(self):
+    """On a regular bot, an archive member path that misses both BUILD_DIR and
+    SYMBOLS_DIR/downloaded/ returns '' without invoking adb pull."""
+    os.environ.pop('UWORKER', None)
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    self.mock.ensure_system_symbols.return_value = True
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    os.makedirs(downloaded_symbols_dir, exist_ok=True)
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/system/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk!/lib/arm64/'
+        'libmissing.so')
+
+    self.assertEqual('', actual_path)
+    self.mock.ensure_system_symbols.assert_called_once_with(
+        downloaded_symbols_dir)
+    self.mock.run_command.assert_not_called()
+
   def test_rejects_malformed_and_unsafe_archive_member_paths(self):
     """Rejects traversal, option-like, hidden, multi-bang, empty-container, and
     empty-member bang paths in both filter_binary_path and device pull."""
