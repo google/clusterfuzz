@@ -32,6 +32,7 @@ from clusterfuzz._internal.base import dates
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base import utils
+from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.datastore import ndb_utils
@@ -157,7 +158,8 @@ def _get_task_completion_window(task_name: str) -> datetime.timedelta:
   """Returns the effective task completion window (lease minus buffer)."""
   min_task_seconds = max(
       0,
-      tasks.get_task_duration(task_name) - tasks.TASK_COMPLETION_BUFFER)
+      task_utils.get_task_duration(task_name) -
+      task_utils.TASK_COMPLETION_BUFFER)
   return datetime.timedelta(seconds=min_task_seconds)
 
 

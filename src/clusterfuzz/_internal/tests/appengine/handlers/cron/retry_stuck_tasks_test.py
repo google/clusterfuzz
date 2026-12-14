@@ -758,7 +758,7 @@ class RetryStuckTasksTest(unittest.TestCase):
     self.mock.utcnow.return_value = self.now - datetime.timedelta(hours=16)
     tasks.redo_testcase(tc_min_recent, ['minimize'], 'sheriff@example.com')
 
-    # 28h ago: past 22.5h cooldown after minimize finished, within 48h
+    # 28h ago: past 22.5h cooldown after minimize finished, within 46.5h
     # regression stuck deadline.
     self.mock.utcnow.return_value = self.now - datetime.timedelta(hours=28)
     tasks.redo_testcase(tc_both_in_reg, ['minimize', 'regression'],
