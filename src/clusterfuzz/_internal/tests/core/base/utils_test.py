@@ -854,3 +854,39 @@ class FindBinaryByRelativePathTest(unittest.TestCase):
         utils.find_binary_by_relative_path(self.root_dir, subpath))
     self.assertEqual(root_binary, utils.find_binary_path(
         self.root_dir, subpath))
+
+  def test_skips_directory_at_root_and_finds_nested_file(self):
+    """When <root>/<subpath> is a directory and a nested file matches
+    <subpath>, skips the directory and returns the nested file."""
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.join(self.root_dir, subpath), exist_ok=True)
+    expected = os.path.join(self.root_dir, 'wrapper', subpath)
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(self.root_dir, subpath)
+    self.assertEqual(expected, actual)
+
+  def test_strips_leading_sep_and_does_not_probe_host_filesystem(self):
+    """When binary_file_subpath starts with os.sep, strips it so an absolute
+    host path outside app_directory is not returned, while a matching file
+    inside app_directory is found."""
+    outside_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(outside_dir.cleanup)
+    outside_file = os.path.join(
+        os.path.realpath(outside_dir.name), 'libhost.so')
+    with open(outside_file, 'wb'):
+      pass
+
+    self.assertIsNone(
+        utils.find_binary_by_relative_path(self.root_dir, outside_file))
+
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    expected = os.path.join(self.root_dir, subpath)
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(self.root_dir, os.sep + subpath)
+    self.assertEqual(expected, actual)

@@ -257,15 +257,14 @@ def find_binary_by_relative_path(app_directory: str,
   Returns:
     Path to the matching binary if found, otherwise ``None``.
   """
+  binary_file_subpath = binary_file_subpath.lstrip(os.sep)
   binary_path = os.path.join(app_directory, binary_file_subpath)
-  if os.path.exists(binary_path):
+  if os.path.isfile(binary_path):
     # Common case: the binary exists in the root directory.
     return binary_path
 
   # Match the longest file sub-path suffix.
-  binary_file_subpath_with_sep = binary_file_subpath
-  if not binary_file_subpath_with_sep.startswith(os.sep):
-    binary_file_subpath_with_sep = os.sep + binary_file_subpath_with_sep
+  binary_file_subpath_with_sep = os.sep + binary_file_subpath
   for root, _, filenames in os.walk(app_directory):
     for filename in filenames:
       file_path = os.path.join(root, filename)

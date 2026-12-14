@@ -503,6 +503,69 @@ class UnstrippedBuildBinaryResolutionTest(unittest.TestCase):
     self.assertEqual(unstripped_path, actual_path)
     self.mock.run_command.assert_not_called()
 
+  def test_prefers_depth0_exe_unstripped_over_depth1_toolchain_lib_unstripped(
+      self):
+    """When depth-0 exe.unstripped/<name> and depth-1
+    android_clang_arm/lib.unstripped/<name> both exist, returns depth-0
+    exe.unstripped/<name> instead of the nested secondary toolchain binary."""
+    depth0_exe_path = os.path.join(self.build_dir, 'exe.unstripped',
+                                   'crashpad_handler')
+    depth1_toolchain_path = os.path.join(self.build_dir, 'android_clang_arm',
+                                         'lib.unstripped', 'crashpad_handler')
+    os.makedirs(os.path.dirname(depth0_exe_path), exist_ok=True)
+    os.makedirs(os.path.dirname(depth1_toolchain_path), exist_ok=True)
+    with open(depth0_exe_path, 'wb'):
+      pass
+    with open(depth1_toolchain_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/local/tmp/crashpad_handler')
+
+    self.assertEqual(depth0_exe_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_prefers_depth1_wrapper_lib_unstripped_over_depth2_toolchain(self):
+    """When a wrapped archive has both <wrapper>/lib.unstripped/<name> and
+    <wrapper>/android_clang_arm/lib.unstripped/<name>, returns the depth-1
+    <wrapper>/lib.unstripped/<name>."""
+    wrapper_dir = os.path.join(self.build_dir, 'asan-android-release-1757332')
+    depth1_path = os.path.join(wrapper_dir, 'lib.unstripped', 'libchrome.so')
+    depth2_toolchain_path = os.path.join(wrapper_dir, 'android_clang_arm',
+                                         'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(depth1_path), exist_ok=True)
+    os.makedirs(os.path.dirname(depth2_toolchain_path), exist_ok=True)
+    with open(depth1_path, 'wb'):
+      pass
+    with open(depth2_toolchain_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/libchrome.so')
+
+    self.assertEqual(depth1_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_ignores_depth2_unstripped_when_stripped_copy_exists_at_root(self):
+    """When an unstripped copy only exists at depth >= 2 (e.g.
+    <wrapper>/android_clang_arm/lib.unstripped/<name>), unstripped preference
+    does not pick it and falls back to the stripped copy in BUILD_DIR."""
+    stripped_path = os.path.join(self.build_dir, 'libchrome.so')
+    depth2_unstripped_path = os.path.join(
+        self.build_dir, 'asan-android-release-1757332', 'android_clang_arm',
+        'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(depth2_unstripped_path), exist_ok=True)
+    with open(stripped_path, 'wb'):
+      pass
+    with open(depth2_unstripped_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/libchrome.so')
+
+    self.assertEqual(stripped_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
   def test_falls_back_to_build_dir_when_absent_from_unstripped_dirs(self):
     """When a binary is absent from lib.unstripped and exe.unstripped, falls
     back to devil_util_dist/<name> inside BUILD_DIR without invoking adb."""

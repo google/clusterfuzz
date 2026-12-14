@@ -277,6 +277,37 @@ def _is_valid_device_binary_path(binary_path):
   return bool(basename) and not basename.startswith(('-', '.'))
 
 
+def _find_unstripped_binary_in_build_dir(build_directory: str,
+                                         binary_filename: str) -> str | None:
+  """Locates an unstripped binary at depth 0 or 1 inside ``build_directory``.
+
+  Checks ``lib.unstripped/`` and ``exe.unstripped/`` directly under
+  ``build_directory`` first, then under each immediate subdirectory in sorted
+  order.
+
+  Args:
+    build_directory: Root build directory to search.
+    binary_filename: Basename of the binary to locate.
+
+  Returns:
+    Path to the matching unstripped binary file if found, otherwise ``None``.
+  """
+  candidate_roots = [build_directory]
+  try:
+    with os.scandir(build_directory) as entries:
+      candidate_roots.extend(
+          sorted(entry.path for entry in entries if entry.is_dir()))
+  except OSError:
+    return None
+
+  for root in candidate_roots:
+    for subdir in _UNSTRIPPED_BUILD_SUBDIRS:
+      candidate = os.path.join(root, subdir, binary_filename)
+      if os.path.isfile(candidate):
+        return candidate
+  return None
+
+
 def _find_binary_in_build_dir(build_directory: str, lookup_subpath: str,
                               prefer_unstripped: bool) -> str | None:
   """Locates a binary file inside ``build_directory``.
@@ -291,13 +322,10 @@ def _find_binary_in_build_dir(build_directory: str, lookup_subpath: str,
     Path to the matching binary file if found, otherwise ``None``.
   """
   if prefer_unstripped:
-    binary_filename = os.path.basename(lookup_subpath)
-    if binary_filename:
-      for subdir in _UNSTRIPPED_BUILD_SUBDIRS:
-        unstripped_path = utils.find_binary_by_relative_path(
-            build_directory, os.path.join(subdir, binary_filename))
-        if unstripped_path and os.path.isfile(unstripped_path):
-          return unstripped_path
+    unstripped_path = _find_unstripped_binary_in_build_dir(
+        build_directory, os.path.basename(lookup_subpath))
+    if unstripped_path:
+      return unstripped_path
 
   local_binary_path = utils.find_binary_path(build_directory, lookup_subpath)
   if local_binary_path and os.path.isfile(local_binary_path):
