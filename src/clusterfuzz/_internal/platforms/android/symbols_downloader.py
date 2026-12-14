@@ -431,7 +431,6 @@ def filter_binary_path(binary_path: str) -> str:
     if not lookup_subpath:
       return ''
   else:
-    # LKL fuzzer name is not full path.
     lookup_subpath = binary_path
 
   # Try to find the library in the build directory first.
