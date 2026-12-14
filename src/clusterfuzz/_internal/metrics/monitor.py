@@ -62,7 +62,7 @@ MAX_TIME_SERIES_PER_CALL = 200
 # Cloud Monitoring uses closed intervals and requires >= 1ms between
 # prev_end_time and a reset's new start_time. Use 2ms to account for float64 to
 # nanosecond truncation in _time_to_timestamp.
-MIN_RESET_GAP_SECONDS = 0.002
+MIN_RESET_GAP_SECONDS = 2e-3
 # Cloud Monitoring requires time intervals to be at least 1 microsecond long.
 MIN_INTERVAL_GAP_SECONDS = 1e-6
 
