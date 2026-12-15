@@ -23,6 +23,7 @@ RUN dpkg --add-architecture i386 && \
         autofs \
         dbus-x11 \
         blackbox \
+        libcups2t64:i386 \
         libdconf1 \
         libdconf1:i386 \
         libgbm1:i386 \
