@@ -13,10 +13,11 @@
 # limitations under the License.
 """Cron job to recover or expire testcases stuck in analysis.
 
-Identifies open reproducible Processed testcases whose minimize or regression
-task stalled, re-enqueues the missing stage onto the testcase's platform queue
-with stage-scoped retry limits and cooldowns, and expires permanently stuck
-unfiled non-security Chromium testcases once retries exhaust past deadline.
+Identifies open reproducible Processed testcases stalled in enabled analysis
+stages (currently minimize), re-enqueues the missing stage onto the
+testcase's platform queue with stage-scoped retry limits and cooldowns, and
+expires permanently stuck unfiled non-security Chromium testcases once retries
+exhaust past deadline.
 """
 
 import argparse
@@ -45,6 +46,11 @@ RETRY_LAST_ATTEMPT_TIME_KEY = tasks.STUCK_RETRY_LAST_ATTEMPT_TIME_KEY
 LAST_ANALYSIS_REDO_TIME_KEY = tasks.LAST_ANALYSIS_REDO_TIME_KEY
 
 EXPIRY_DEADLINE_DAYS = 7
+
+# TODO(b/594913902): Add 'regression' once infinite regression loops are
+# bounded and retry_stuck_tasks bridges active loops and exhausted
+# regression-only testcases.
+ENABLED_STAGES = frozenset({'minimize'})
 
 
 class ScriptConfig(NamedTuple):
@@ -128,14 +134,16 @@ def _get_testcase_id(testcase: data_types.Testcase) -> str:
 
 
 def get_task_to_retry(testcase: data_types.Testcase) -> str | None:
-  """Returns the missing analysis stage needing retry, or None."""
+  """Returns the missing enabled analysis stage needing retry, or None."""
   if testcase.analyze_pending:
     return None
   if not testcase.minimized_keys:
-    return 'minimize'
-  if not testcase.regression:
-    return 'regression'
-  return None
+    stage = 'minimize'
+  elif not testcase.regression:
+    stage = 'regression'
+  else:
+    return None
+  return stage if stage in ENABLED_STAGES else None
 
 
 def _get_stage_attempt_count(testcase: data_types.Testcase,
@@ -300,7 +308,7 @@ def _get_actionable_target(
 def restart_analysis_for_testcases(
     testcases_to_restart: list[data_types.Testcase],
     config: ScriptConfig) -> int:
-  """Enqueues the missing minimize/regression task for stuck testcases.
+  """Enqueues the missing enabled analysis stage for stuck testcases.
 
   In non-dry-run mode, re-fetches each testcase before mutating so concurrent
   progress or closure is not overwritten, enqueues the task onto the testcase's
@@ -516,7 +524,8 @@ def main(args: list[str] | None = None):
   parsed_args = parse_script_args(args or [])
   config = get_script_config(parsed_args)
 
-  logs.info('Stuck testcase recovery cron started.')
+  logs.info('Stuck testcase recovery cron started '
+            f'(stages: {sorted(ENABLED_STAGES)}).')
 
   valid_jobs = set(data_handler.get_all_job_type_names())
   categorized_results = filter_and_categorize_candidates(
