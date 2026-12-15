@@ -105,10 +105,27 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
       return remote_tasks
 
     logs.info(f'[Swarming] Pushing {len(remote_tasks)} tasks trough service.')
-    full_platforms = set()
     base_max_pending_tasks = None
     limits_by_command = {}
+    max_full_limit = None
     for task in remote_tasks:
+      if base_max_pending_tasks is None:
+        base_max_pending_tasks = get_max_size_for_queue(
+            SWARMING_MAIN_QUEUE_LIMIT_DEFAULT,
+            FeatureFlags.SWARMING_MAX_PENDING_TASKS)
+      max_pending_tasks = limits_by_command.get(task.command)
+      if max_pending_tasks is None:
+        max_pending_tasks = get_swarming_queue_limit(base_max_pending_tasks,
+                                                     task.command)
+        limits_by_command[task.command] = max_pending_tasks
+
+      # Per-platform queues keep each batch on one OS. Skip tasks at or below a
+      # limit already seen full before checking job eligibility or building a
+      # request, while still scanning for higher-limit (non-fuzz) tasks.
+      if max_full_limit is not None and max_pending_tasks <= max_full_limit:
+        unscheduled_tasks.append(task)
+        continue
+
       if not swarming.is_swarming_job(task.job_type):
         unscheduled_tasks.append(task)
         logs.debug(
@@ -132,24 +149,6 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
             job_name=task.job_type)
         continue
 
-      if base_max_pending_tasks is None:
-        base_max_pending_tasks = get_max_size_for_queue(
-            SWARMING_MAIN_QUEUE_LIMIT_DEFAULT,
-            FeatureFlags.SWARMING_MAX_PENDING_TASKS)
-      max_pending_tasks = limits_by_command.get(task.command)
-      if max_pending_tasks is None:
-        max_pending_tasks = get_swarming_queue_limit(base_max_pending_tasks,
-                                                     task.command)
-        limits_by_command[task.command] = max_pending_tasks
-
-      # Apply backpressure per (os, max_pending_tasks) within this batch so a
-      # full fuzz platform does not block non-fuzz triage tasks (which have
-      # extra headroom) or other platforms.
-      platform_key = (os_val, max_pending_tasks)
-      if platform_key in full_platforms:
-        unscheduled_tasks.append(task)
-        continue
-
       # Since there are multiple concurrent scheduling sessions/bots, it is
       # important to always check the queue size with Swarming to account for
       # the possibility that the queue was empty in the first iteration but
@@ -160,7 +159,7 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
 
       # TODO(b/524280052): Memoize queue state check.
       if self._is_queue_full(count_request, max_pending_tasks):
-        full_platforms.add(platform_key)
+        max_full_limit = max_pending_tasks
         unscheduled_tasks.append(task)
         continue
 
