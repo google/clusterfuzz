@@ -78,6 +78,7 @@ class RejectionReason:
   PROGRESSION_BUILD_NOT_FOUND = 'progression_build_not_found'
   PROGRESSION_BAD_STATE_MIN_MAX = 'progression_bad_state_min_max'
   PROGRESSION_MIN_REVISION_BAD_BUILD = 'progression_min_revision_bad_build'
+  STUCK_NO_ISSUE = 'stuck_no_issue'
 
 
 class TaskStage:

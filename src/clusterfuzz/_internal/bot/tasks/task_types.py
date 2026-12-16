@@ -22,6 +22,7 @@ from clusterfuzz._internal.base.tasks import pub_sub_task_queue
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.batch import service as batch_service
 from clusterfuzz._internal.bot.tasks import utasks
+from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.system import environment
@@ -104,6 +105,35 @@ def is_no_privilege_workload(command, job):
   return batch_service.is_remote_task(command, job)
 
 
+def _get_remote_utask_main_queue(
+    command: str, job: str) -> pub_sub_task_queue.PubSubTaskQueue | None:
+  """Returns the utask_main Pub/Sub queue for a remote backend, or None.
+
+  Preserves Swarming-over-Batch/K8s precedence so Swarming jobs skip the
+  Batch config lookup.
+  """
+  # TODO(b/564999007): Consolidate remote backend resolution across
+  # task_types, utasks, and remote_task into a single source of truth.
+  swarming_platform = swarming.get_swarming_job_platform(job)
+  if swarming_platform is not None:
+    # TODO(b/591905081): Replace dict lookup with a dynamic
+    # pub_sub_task_queue helper backed by tasks.swarming_queue_for_platform().
+    return pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES_BY_PLATFORM.get(
+        swarming_platform, pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT)
+  if batch_service.is_remote_task(command, job):
+    return pub_sub_task_queue.UTASK_MAIN_QUEUE
+  return None
+
+
+def _get_job_platform(job_type: str) -> str | None:
+  """Best-effort lookup of a job's platform for error diagnostics."""
+  try:
+    job = data_types.Job.query(data_types.Job.name == job_type).get()
+    return job.platform if job else None
+  except Exception:  # pylint: disable=broad-except
+    return None
+
+
 def is_remote_utask(command, job):
   """Returns True if the task execution is meant to happen remotely.
 
@@ -125,8 +155,7 @@ def is_remote_utask(command, job):
   if not is_remote:
     return False
 
-  return batch_service.is_remote_task(command,
-                                      job) or swarming.is_swarming_job(job)
+  return _get_remote_utask_main_queue(command, job) is not None
 
 
 def task_main_runs_on_uworker():
@@ -169,18 +198,37 @@ class UTask(BaseUTask):
     command = task_utils.get_command_from_module(self.module.__name__)
     # TODO(metzman): This is really complicated because of the need to test
     # remote execution. This is no longer a need, so simplify this.
-    if not (environment.is_tworker() or is_remote_utask(command, job_type)):
-      self.execute_locally(task_argument, job_type, uworker_env)
-      return
+    is_tworker = environment.is_tworker()
+    # Resolve the remote backend once (instead of calling is_remote_utask()
+    # first) before inspecting queue depth or running preprocess, so unroutable
+    # tasks fail fast without uploading orphaned uworker_input blobs to GCS
+    # (b/594527968, b/564999007).
+    queue = None
+    if is_tworker or self.is_execution_remote(command):
+      queue = _get_remote_utask_main_queue(command, job_type)
 
-    queue = pub_sub_task_queue.UTASK_MAIN_QUEUE
-    swarming_platform = swarming.get_swarming_job_platform(job_type)
-    if swarming_platform is not None:
-      # TODO(b/591905081): Replace dict lookup with a dynamic
-      # pub_sub_task_queue helper backed by tasks.swarming_queue_for_platform().
-      queue = pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES_BY_PLATFORM.get(
-          swarming_platform,
-          pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUE_DEFAULT)
+    if queue is None:
+      if not is_tworker:
+        self.execute_locally(task_argument, job_type, uworker_env)
+        return
+      job_platform = _get_job_platform(job_type)
+      error_message = (
+          'No remote execution backend (Batch, K8s, or Swarming) configured '
+          f'for command {command!r}, job {job_type!r} '
+          f'(platform {job_platform!r}).')
+      if task_utils.is_stateless_task(command):
+        # Log an error explicitly because commands.run_command() only logs a
+        # warning before acking NonRetryableError, so without this platform
+        # drift would silently drop tasks without firing LOG_ERROR_COUNT.
+        logs.error(
+            error_message,
+            command=command,
+            job_type=job_type,
+            job_platform=job_platform)
+        # Stateless tasks are periodically re-scheduled; drop stale messages
+        # instead of looping on Pub/Sub redelivery when job config drifts.
+        raise errors.NonRetryableError(error_message)
+      raise errors.Error(error_message)
 
     utask_main_queue_size = tasks.get_utask_main_queue_size(queue.name)
     utask_main_queue_limit = queue.get_max_target_size()
@@ -194,10 +242,6 @@ class UTask(BaseUTask):
     download_url = self.preprocess(task_argument, job_type, uworker_env)
     if download_url is None:
       return
-
-    # TODO(crfuzz/infra): Refactor so we check against a single source of truth.
-    assert (batch_service.is_remote_task(command, job_type) or
-            swarming_platform is not None)
 
     logs.info(
         f'Queueing task for remote execution in {queue.name}',

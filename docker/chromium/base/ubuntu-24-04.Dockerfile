@@ -17,12 +17,17 @@ RUN ln -s /usr/local/bin/python3.11 /usr/local/bin/python3
 RUN apt-get update && echo ttf-mscorefonts-installer msttcorefonts/accepted-mscorefonts-eula select true | debconf-set-selections &&     sed -i s/snapcraft/doesnotexist/ /tmp/install-build-deps.py &&     sed -i "s/if requires_pinned_linux_libc():/if False:/" /tmp/install-build-deps.py &&     chmod u+x /tmp/install-build-deps.py &&     /tmp/install-build-deps.py --backwards-compatible --no-prompt --no-chromeos-fonts --syms --lib32
 
 
+# libcups2t64:i386 (Ubuntu 24.04 t64 name) is required by 32-bit Chrome builds
+# (https://crbug.com/595696236). install-build-deps.py doesn't list 32-bit
+# libcups and skips libgtk-3-0:i386 before applying t64 renames. Re-check on
+# OS upgrades and drop once install-build-deps.py installs 32-bit libcups.
 RUN dpkg --add-architecture i386 && \
     apt-get update && \
     apt-get install -y \
         autofs \
         dbus-x11 \
         blackbox \
+        libcups2t64:i386 \
         libdconf1 \
         libdconf1:i386 \
         libgbm1:i386 \
