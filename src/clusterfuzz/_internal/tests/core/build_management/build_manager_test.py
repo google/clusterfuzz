@@ -32,6 +32,7 @@ from clusterfuzz._internal.bot.tasks.utasks import \
     fuzz_task  # pylint: disable=unused-import
 from clusterfuzz._internal.build_management import build_manager
 from clusterfuzz._internal.datastore import data_types
+from clusterfuzz._internal.platforms.fuchsia import undercoat
 from clusterfuzz._internal.system import environment
 from clusterfuzz._internal.system import shell
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
@@ -2049,6 +2050,49 @@ class BuildPropertyTest(unittest.TestCase):
     build = build_manager.FuchsiaBuild(
         '/base', 1, 'https://example.com/fuchsia-1.zip', fuzz_target=None)
     self.assertFalse(build.is_discovery)
+
+
+class FuchsiaBuildSetupTest(unittest.TestCase):
+  """Tests for FuchsiaBuild.setup error handling."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    environment.set_value('UNPACK_ALL_FUZZ_TARGETS_AND_FILES', True)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.build_management.build_manager.RegularBuild.setup',
+        'clusterfuzz._internal.platforms.fuchsia.undercoat.validate_api_version',
+        'clusterfuzz._internal.platforms.fuchsia.undercoat.stop_all',
+        'clusterfuzz._internal.platforms.fuchsia.undercoat.start_instance',
+        'clusterfuzz._internal.platforms.fuchsia.undercoat.list_fuzzers',
+    ])
+    self.mock.setup.return_value = True
+    self.mock.start_instance.return_value = 'handle-1'
+    self.mock.list_fuzzers.return_value = ['pkg/fuzzer-a', 'pkg/fuzzer-b']
+
+  def _make_build(self):
+    return build_manager.FuchsiaBuild('/base', 1, 'https://example.com/b.zip')
+
+  def test_setup_success(self):
+    """Test setup records the instance handle and fuzz targets on success."""
+    build = self._make_build()
+    self.assertTrue(build.setup())
+    handle = environment.get_value('FUCHSIA_INSTANCE_HANDLE')
+    self.assertEqual(handle, 'handle-1')
+    self.assertEqual(build.fuzz_targets, ['pkg/fuzzer-a', 'pkg/fuzzer-b'])
+
+  @parameterized.parameterized.expand([
+      'validate_api_version',
+      'start_instance',
+      'list_fuzzers',
+  ])
+  def test_setup_returns_false_on_undercoat_error(self, failing_call):
+    """Test UndercoatError returns False and clears any stale handle."""
+    environment.set_value('FUCHSIA_INSTANCE_HANDLE', 'stale-handle')
+    failing_mock = getattr(self.mock, failing_call)
+    failing_mock.side_effect = undercoat.UndercoatError('boot failed')
+    build = self._make_build()
+    self.assertFalse(build.setup())
+    self.assertIsNone(environment.get_value('FUCHSIA_INSTANCE_HANDLE'))
 
 
 class ReadSchemaVersionFromManifestTest(fake_filesystem_unittest.TestCase):
