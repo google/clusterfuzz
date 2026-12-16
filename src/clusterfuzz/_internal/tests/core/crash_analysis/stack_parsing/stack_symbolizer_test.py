@@ -998,3 +998,113 @@ class DarwinMixedArchSymbolizerReuseTest(unittest.TestCase):
         '0x100001000', '/build/universal.dylib', '0x1000')
     sym_arm64e.symbolize.assert_called_once_with(
         '0x100002000', '/build/universal.dylib', '0x2000')
+
+
+class ApkFrameResolverLoopTest(unittest.TestCase):
+  """Tests Android APK frame resolution in SymbolizationLoop."""
+
+  @mock.patch.object(
+      stack_symbolizer.environment, 'is_android', return_value=True)
+  @mock.patch.object(
+      stack_symbolizer.symbols_downloader,
+      'resolve_apk_frame',
+      autospec=True,
+      return_value='/build/libapp.so')
+  def test_apk_frame_with_offset_resolves_on_android(self, mock_resolve, _):
+    """Parses hex (offset 0x...) and calls resolve_apk_frame on Android."""
+    path_filter = mock.Mock()
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x00000050 in Foo::Bar() foo.cc:42']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in Foo::Bar() foo.cc:42\n', output)
+    path_filter.assert_not_called()
+    mock_resolve.assert_called_once_with('/data/app/com.example.app-1/base.apk',
+                                         0x1100)
+    mock_symbolize.assert_called_once_with('0x00000050', '/build/libapp.so',
+                                           '0x00000050', mock.ANY)
+
+  @mock.patch.object(
+      stack_symbolizer.environment, 'is_android', return_value=True)
+  @mock.patch.object(
+      stack_symbolizer.symbols_downloader, 'resolve_apk_frame', autospec=True)
+  def test_apk_frame_without_offset_preserves_frame_on_android(
+      self, mock_resolve, _):
+    """APK frames without (offset ...) bypass both resolver and path filter."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    path_filter = mock.Mock()
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x2246a64a (/data/app/com.example.app-1/base.apk+0x2246a64a)\n')
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x2246a64a in base.apk']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x2246a64a in base.apk\n', output)
+    path_filter.assert_not_called()
+    mock_resolve.assert_not_called()
+    mock_symbolize.assert_called_once_with('0x2246a64a', device_apk,
+                                           '0x2246a64a', mock.ANY)
+
+  @mock.patch.object(
+      stack_symbolizer.environment, 'is_android', return_value=True)
+  @mock.patch.object(
+      stack_symbolizer.symbols_downloader, 'resolve_apk_frame', autospec=True)
+  def test_non_apk_frame_uses_binary_path_filter_on_android(
+      self, mock_resolve, _):
+    """Non-APK frames on Android still go through binary_path_filter."""
+    path_filter = mock.Mock(return_value='/symbols/libc.so')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = '    #0 0x00000050 (/system/lib64/libc.so+0x00000050)\n'
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x00000050 in abort libc.c:10']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in abort libc.c:10\n', output)
+    mock_resolve.assert_not_called()
+    path_filter.assert_called_once_with('/system/lib64/libc.so')
+    mock_symbolize.assert_called_once_with('0x00000050', '/symbols/libc.so',
+                                           '0x00000050', mock.ANY)
+
+  @mock.patch.object(
+      stack_symbolizer.environment, 'is_android', return_value=False)
+  @mock.patch.object(
+      stack_symbolizer.symbols_downloader, 'resolve_apk_frame', autospec=True)
+  def test_apk_frame_uses_binary_path_filter_on_non_android(
+      self, mock_resolve, _):
+    """Non-Android platforms bypass APK resolution and use binary_path_filter."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    path_filter = mock.Mock(return_value=device_apk)
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x00000050 in base.apk']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in base.apk\n', output)
+    mock_resolve.assert_not_called()
+    path_filter.assert_called_once_with(device_apk)
+    mock_symbolize.assert_called_once_with('0x00000050', device_apk,
+                                           '0x00000050', mock.ANY)

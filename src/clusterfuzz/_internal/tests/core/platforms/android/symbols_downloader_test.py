@@ -20,6 +20,7 @@ from unittest import mock
 
 from clusterfuzz._internal.crash_analysis.stack_parsing import stack_symbolizer
 from clusterfuzz._internal.platforms.android import adb
+from clusterfuzz._internal.platforms.android import apk_symbol_resolver
 from clusterfuzz._internal.platforms.android import symbols_downloader
 from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 
@@ -415,3 +416,129 @@ class GetBinaryFromBuildOrDeviceTest(unittest.TestCase):
     self.assertEqual('', actual_path)
     self.mock.fetch_artifact_get.assert_called_once()
     self.mock.run_command.assert_called_once()
+
+
+class ResolveApkFrameTest(unittest.TestCase):
+  """Tests offline APK frame resolution in symbols_downloader."""
+
+  def setUp(self):
+    super().setUp()
+    test_helpers.patch_environ(self)
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.temp_dir = os.path.realpath(temp_dir.name)
+    self.build_dir = os.path.join(self.temp_dir, 'build')
+    os.makedirs(self.build_dir)
+    os.environ['BUILD_DIR'] = self.build_dir
+
+  def test_resolves_base_apk_to_local_so_in_build_dir(self):
+    """Resolves a matching base.apk offset to its local binary in BUILD_DIR."""
+    apk_path = os.path.join(self.build_dir, 'apks', 'app.apk')
+    local_so = os.path.join(self.build_dir, 'lib', 'x86_64', 'libapp.so')
+    os.makedirs(os.path.dirname(local_so), exist_ok=True)
+    with open(local_so, 'wb'):
+      pass
+
+    os.environ['APP_PATH'] = apk_path
+    os.environ['PKG_NAME'] = 'com.example.app'
+    device_apk = '/data/app/~~abc==/com.example.app-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'find_library_at_offset',
+        autospec=True,
+        return_value='lib/x86_64/libapp.so') as mock_find:
+      result = symbols_downloader.resolve_apk_frame(device_apk, 0x5000)
+
+    self.assertEqual(local_so, result)
+    mock_find.assert_called_once_with(apk_path, 0x5000)
+
+  def test_skips_when_pkg_name_is_unset(self):
+    """Skips APK resolution when PKG_NAME is unset."""
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'app.apk')
+    os.environ.pop('PKG_NAME', None)
+    device_apk = '/data/app/~~abc==/com.example.app-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver, 'find_library_at_offset',
+        autospec=True) as mock_find:
+      result = symbols_downloader.resolve_apk_frame(device_apk, 0x5000)
+
+    self.assertEqual(device_apk, result)
+    mock_find.assert_not_called()
+
+  def test_skips_foreign_package_apk(self):
+    """A base.apk for a different PKG_NAME returns the original binary path."""
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'app.apk')
+    os.environ['PKG_NAME'] = 'com.example.app'
+    other_apk = '/data/app/~~abc==/com.other.app-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver, 'find_library_at_offset',
+        autospec=True) as mock_find:
+      result = symbols_downloader.resolve_apk_frame(other_apk, 0x1000)
+
+    self.assertEqual(other_apk, result)
+    mock_find.assert_not_called()
+
+  def test_skips_sibling_package_with_shared_prefix(self):
+    """Package matching requires a '-' boundary after PKG_NAME."""
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'app.apk')
+    os.environ['PKG_NAME'] = 'com.example.app'
+    sibling_apk = '/data/app/~~abc==/com.example.app.beta-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver, 'find_library_at_offset',
+        autospec=True) as mock_find:
+      result = symbols_downloader.resolve_apk_frame(sibling_apk, 0x1000)
+
+    self.assertEqual(sibling_apk, result)
+    mock_find.assert_not_called()
+
+  def test_returns_original_frame_when_app_path_is_unset(self):
+    """Returns binary_path unchanged when APP_PATH is not set."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    os.environ['PKG_NAME'] = 'com.example.app'
+    os.environ.pop('APP_PATH', None)
+
+    self.assertEqual(device_apk,
+                     symbols_downloader.resolve_apk_frame(device_apk, 0x1000))
+
+  def test_returns_original_frame_when_app_path_is_not_apk(self):
+    """Returns binary_path unchanged when APP_PATH is not an APK."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    os.environ['PKG_NAME'] = 'com.example.app'
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'native_fuzzer')
+
+    self.assertEqual(device_apk,
+                     symbols_downloader.resolve_apk_frame(device_apk, 0x1000))
+
+  def test_returns_original_frame_when_offset_is_unmapped(self):
+    """Returns binary_path unchanged when find_library_at_offset returns None."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    os.environ['PKG_NAME'] = 'com.example.app'
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'app.apk')
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'find_library_at_offset',
+        autospec=True,
+        return_value=None):
+      result = symbols_downloader.resolve_apk_frame(device_apk, 0x1000)
+
+    self.assertEqual(device_apk, result)
+
+  def test_returns_original_frame_when_local_so_is_missing(self):
+    """Returns binary_path unchanged when the resolved binary is missing."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    os.environ['PKG_NAME'] = 'com.example.app'
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'app.apk')
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'find_library_at_offset',
+        autospec=True,
+        return_value='lib/x86_64/libmissing.so'):
+      result = symbols_downloader.resolve_apk_frame(device_apk, 0x1000)
+
+    self.assertEqual(device_apk, result)
