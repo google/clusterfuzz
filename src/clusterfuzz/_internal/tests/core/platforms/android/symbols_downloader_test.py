@@ -82,8 +82,6 @@ class FilterBinaryPathSafetyTest(unittest.TestCase):
     for path in invalid_paths:
       with self.subTest(path=path):
         self.assertEqual('', symbols_downloader.filter_binary_path(path))
-        self.assertIsNone(
-            symbols_downloader._get_binary_from_build_or_device(path))  # pylint: disable=protected-access
 
     self.mock.execute_command.assert_not_called()
 
@@ -542,3 +540,319 @@ class ResolveApkFrameTest(unittest.TestCase):
       result = symbols_downloader.resolve_apk_frame(device_apk, 0x1000)
 
     self.assertEqual(device_apk, result)
+
+
+class UnstrippedBuildBinaryResolutionTest(unittest.TestCase):
+  """Tests unstripped build binary preference on Android."""
+
+  def setUp(self):
+    super().setUp()
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.adb.run_command',
+        ('fetch_artifact_get',
+         'clusterfuzz._internal.platforms.android.fetch_artifact.get'),
+        'clusterfuzz._internal.platforms.android.symbols_downloader.'
+        'ensure_system_symbols',
+    ])
+    self.mock.ensure_system_symbols.return_value = False
+
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.temp_dir = os.path.realpath(temp_dir.name)
+    self.build_dir = os.path.join(self.temp_dir, 'build')
+    self.symbols_dir = os.path.join(self.temp_dir, 'symbols')
+    os.makedirs(self.build_dir)
+    os.makedirs(self.symbols_dir)
+
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['SYMBOLS_DIR'] = self.symbols_dir
+    os.environ['UWORKER'] = 'True'
+
+  def test_prefers_lib_unstripped_over_stripped_root_binary(self):
+    """When both root libchrome.so and lib.unstripped/libchrome.so exist in
+    BUILD_DIR on Android, returns lib.unstripped/libchrome.so without adb."""
+    stripped_path = os.path.join(self.build_dir, 'libchrome.so')
+    unstripped_path = os.path.join(self.build_dir, 'lib.unstripped',
+                                   'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_path), exist_ok=True)
+    with open(stripped_path, 'wb'):
+      pass
+    with open(unstripped_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/libchrome.so')
+
+    self.assertEqual(unstripped_path, actual_path)
+    self.mock.run_command.assert_not_called()
+    self.mock.fetch_artifact_get.assert_not_called()
+
+  def test_prefers_exe_unstripped_when_absent_from_lib_unstripped(self):
+    """When root binary and exe.unstripped copy exist (and lib.unstripped does
+    not), returns exe.unstripped/<name> without being masked by root binary."""
+    stripped_path = os.path.join(self.build_dir,
+                                 'libcrashpad_handler_trampoline.so')
+    unstripped_path = os.path.join(self.build_dir, 'exe.unstripped',
+                                   'libcrashpad_handler_trampoline.so')
+    os.makedirs(os.path.join(self.build_dir, 'lib.unstripped'), exist_ok=True)
+    os.makedirs(os.path.dirname(unstripped_path), exist_ok=True)
+    with open(stripped_path, 'wb'):
+      pass
+    with open(unstripped_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/'
+        'libcrashpad_handler_trampoline.so')
+
+    self.assertEqual(unstripped_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_prefers_nested_wrapper_lib_unstripped(self):
+    """When BUILD_DIR wraps the archive in a top-level revision subdir, returns
+    <BUILD_DIR>/<rev_dir>/lib.unstripped/libchrome.so over the stripped copy."""
+    rev_dir = os.path.join(self.build_dir, 'asan-android-release-1757332')
+    stripped_path = os.path.join(rev_dir, 'libchrome.so')
+    unstripped_path = os.path.join(rev_dir, 'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_path), exist_ok=True)
+    with open(stripped_path, 'wb'):
+      pass
+    with open(unstripped_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/libchrome.so')
+
+    self.assertEqual(unstripped_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_prefers_depth0_exe_unstripped_over_depth1_toolchain_lib_unstripped(
+      self):
+    """When depth-0 exe.unstripped/<name> and depth-1
+    android_clang_arm/lib.unstripped/<name> both exist, returns depth-0
+    exe.unstripped/<name> instead of the nested secondary toolchain binary."""
+    depth0_exe_path = os.path.join(self.build_dir, 'exe.unstripped',
+                                   'crashpad_handler')
+    depth1_toolchain_path = os.path.join(self.build_dir, 'android_clang_arm',
+                                         'lib.unstripped', 'crashpad_handler')
+    os.makedirs(os.path.dirname(depth0_exe_path), exist_ok=True)
+    os.makedirs(os.path.dirname(depth1_toolchain_path), exist_ok=True)
+    with open(depth0_exe_path, 'wb'):
+      pass
+    with open(depth1_toolchain_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/local/tmp/crashpad_handler')
+
+    self.assertEqual(depth0_exe_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_prefers_depth1_wrapper_lib_unstripped_over_depth2_toolchain(self):
+    """When a wrapped archive has both <wrapper>/lib.unstripped/<name> and
+    <wrapper>/android_clang_arm/lib.unstripped/<name>, returns the depth-1
+    <wrapper>/lib.unstripped/<name>."""
+    wrapper_dir = os.path.join(self.build_dir, 'asan-android-release-1757332')
+    depth1_path = os.path.join(wrapper_dir, 'lib.unstripped', 'libchrome.so')
+    depth2_toolchain_path = os.path.join(wrapper_dir, 'android_clang_arm',
+                                         'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(depth1_path), exist_ok=True)
+    os.makedirs(os.path.dirname(depth2_toolchain_path), exist_ok=True)
+    with open(depth1_path, 'wb'):
+      pass
+    with open(depth2_toolchain_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/libchrome.so')
+
+    self.assertEqual(depth1_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_ignores_depth2_unstripped_when_stripped_copy_exists_at_root(self):
+    """When an unstripped copy only exists at depth >= 2 (e.g.
+    <wrapper>/android_clang_arm/lib.unstripped/<name>), unstripped preference
+    does not pick it and falls back to the stripped copy in BUILD_DIR."""
+    stripped_path = os.path.join(self.build_dir, 'libchrome.so')
+    depth2_unstripped_path = os.path.join(
+        self.build_dir, 'asan-android-release-1757332', 'android_clang_arm',
+        'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(depth2_unstripped_path), exist_ok=True)
+    with open(stripped_path, 'wb'):
+      pass
+    with open(depth2_unstripped_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/libchrome.so')
+
+    self.assertEqual(stripped_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_falls_back_to_build_dir_when_absent_from_unstripped_dirs(self):
+    """When a binary is absent from lib.unstripped and exe.unstripped, falls
+    back to devil_util_dist/<name> inside BUILD_DIR without invoking adb."""
+    os.makedirs(os.path.join(self.build_dir, 'lib.unstripped'), exist_ok=True)
+    os.makedirs(os.path.join(self.build_dir, 'exe.unstripped'), exist_ok=True)
+    asan_rt_path = os.path.join(self.build_dir, 'devil_util_dist',
+                                'libclang_rt.asan-x86_64-android.so')
+    os.makedirs(os.path.dirname(asan_rt_path), exist_ok=True)
+    with open(asan_rt_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/org.chromium.chrome/lib/x86_64/'
+        'libclang_rt.asan-x86_64-android.so')
+
+    self.assertEqual(asan_rt_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+  def test_non_android_does_not_prefer_unstripped_subdir(self):
+    """On non-Android (LKL) platforms, filter_binary_path preserves standard
+    BUILD_DIR lookup without preferring lib.unstripped/."""
+    os.environ['OS_OVERRIDE'] = 'LINUX'
+    root_path = os.path.join(self.build_dir, 'vmlinux')
+    unstripped_path = os.path.join(self.build_dir, 'lib.unstripped', 'vmlinux')
+    os.makedirs(os.path.dirname(unstripped_path), exist_ok=True)
+    with open(root_path, 'wb'):
+      pass
+    with open(unstripped_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path('vmlinux')
+
+    self.assertEqual(root_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+
+class ArchiveMemberPathResolutionTest(unittest.TestCase):
+  """Tests Android <container_path>!<member_path> validation and resolution."""
+
+  def setUp(self):
+    super().setUp()
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.adb.run_command',
+        ('fetch_artifact_get',
+         'clusterfuzz._internal.platforms.android.fetch_artifact.get'),
+        'clusterfuzz._internal.platforms.android.symbols_downloader.'
+        'ensure_system_symbols',
+    ])
+    self.mock.ensure_system_symbols.return_value = False
+
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.temp_dir = os.path.realpath(temp_dir.name)
+    self.build_dir = os.path.join(self.temp_dir, 'build')
+    self.symbols_dir = os.path.join(self.temp_dir, 'symbols')
+    os.makedirs(self.build_dir)
+    os.makedirs(self.symbols_dir)
+
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['SYMBOLS_DIR'] = self.symbols_dir
+    os.environ['UWORKER'] = 'True'
+
+  def test_resolves_archive_member_with_and_without_leading_slash(self):
+    """Resolves APK and non-APK <container>!<member> paths (with and without a
+    leading slash) to lib.unstripped/libchrome.so in BUILD_DIR without adb."""
+    stripped_path = os.path.join(self.build_dir, 'libchrome.so')
+    unstripped_path = os.path.join(self.build_dir, 'lib.unstripped',
+                                   'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_path), exist_ok=True)
+    with open(stripped_path, 'wb'):
+      pass
+    with open(unstripped_path, 'wb'):
+      pass
+
+    with_slash = (
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!/lib/x86_64/'
+        'libchrome.so')
+    without_slash = (
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!libchrome.so')
+    zip_container = '/data/local/tmp/bundle.zip!/lib/x86_64/libchrome.so'
+
+    self.assertEqual(unstripped_path,
+                     symbols_downloader.filter_binary_path(with_slash))
+    self.assertEqual(unstripped_path,
+                     symbols_downloader.filter_binary_path(without_slash))
+    self.assertEqual(unstripped_path,
+                     symbols_downloader.filter_binary_path(zip_container))
+    self.mock.run_command.assert_not_called()
+
+  def test_missing_apk_member_returns_empty_without_adb_pull(self):
+    """When an APK member binary is absent from BUILD_DIR, returns '' without
+    invoking adb pull on the virtual apk!member path."""
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!/lib/x86_64/'
+        'libmissing.so')
+
+    self.assertEqual('', actual_path)
+    self.mock.run_command.assert_not_called()
+    self.mock.fetch_artifact_get.assert_not_called()
+
+  def test_archive_member_resolves_from_downloaded_symbols_on_regular_bot(self):
+    """On a regular bot, an archive member path that misses BUILD_DIR resolves
+    from SYMBOLS_DIR/downloaded/ without invoking adb pull."""
+    os.environ.pop('UWORKER', None)
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    self.mock.ensure_system_symbols.return_value = True
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    symbol_path = os.path.join(
+        downloaded_symbols_dir,
+        'symbols/system/priv-app/PrebuiltGmsCore/lib/arm64/libconscrypt_jni.so')
+    os.makedirs(os.path.dirname(symbol_path), exist_ok=True)
+    with open(symbol_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/system/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk!/lib/arm64/'
+        'libconscrypt_jni.so')
+
+    self.assertEqual(symbol_path, actual_path)
+    self.mock.ensure_system_symbols.assert_called_once_with(
+        downloaded_symbols_dir)
+    self.mock.run_command.assert_not_called()
+
+  def test_missing_archive_member_returns_empty_on_regular_bot(self):
+    """On a regular bot, an archive member path that misses both BUILD_DIR and
+    SYMBOLS_DIR/downloaded/ returns '' without invoking adb pull."""
+    os.environ.pop('UWORKER', None)
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    self.mock.ensure_system_symbols.return_value = True
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    os.makedirs(downloaded_symbols_dir, exist_ok=True)
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/system/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk!/lib/arm64/'
+        'libmissing.so')
+
+    self.assertEqual('', actual_path)
+    self.mock.ensure_system_symbols.assert_called_once_with(
+        downloaded_symbols_dir)
+    self.mock.run_command.assert_not_called()
+
+  def test_rejects_malformed_and_unsafe_archive_member_paths(self):
+    """Rejects traversal, option-like, hidden, multi-bang, empty-container, and
+    empty-member bang paths in filter_binary_path."""
+    unsafe_paths = [
+        '!libchrome.so',
+        '/data/app/x/base.apk!..',
+        '/data/app/x/base.apk!-flag',
+        '/data/app/x/base.apk!.hidden',
+        '/data/app/x/base.apk!a!b',
+        '/data/app/x/base.apk!',
+        '/data/app/x/base.apk!/',
+        '/data/app/x/base.apk!//lib/x86_64/libchrome.so',
+        '/data/app/../base.apk!libchrome.so',
+    ]
+    for path in unsafe_paths:
+      with self.subTest(path=path):
+        self.assertEqual('', symbols_downloader.filter_binary_path(path))
+
+    self.mock.run_command.assert_not_called()
+    self.mock.fetch_artifact_get.assert_not_called()

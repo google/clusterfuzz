@@ -815,3 +815,85 @@ class GetInstanceNameTest(unittest.TestCase):
   def test_empty_when_unset(self):
     """Returns empty string when no environment identity is set."""
     self.assertEqual(utils.get_instance_name(), '')
+
+
+class FindBinaryByRelativePathTest(unittest.TestCase):
+  """Tests find_binary_by_relative_path and find_binary_path fallback."""
+
+  def setUp(self):
+    super().setUp()
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.root_dir = os.path.realpath(temp_dir.name)
+
+  def test_finds_direct_relative_path(self):
+    """Returns <root>/<relative_path> when present directly under root."""
+    expected = os.path.join(self.root_dir, 'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(
+        self.root_dir, os.path.join('lib.unstripped', 'libchrome.so'))
+    self.assertEqual(expected, actual)
+
+  def test_finds_nested_relative_path_suffix(self):
+    """Returns nested <root>/<wrapper>/<relative_path> when wrapped in a dir."""
+    expected = os.path.join(self.root_dir, 'asan-android-release-1757332',
+                            'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(
+        self.root_dir, os.path.join('lib.unstripped', 'libchrome.so'))
+    self.assertEqual(expected, actual)
+
+  def test_does_not_fall_back_to_bare_filename(self):
+    """Returns None when only a bare root filename exists, while
+    find_binary_path falls back to matching by filename."""
+    root_binary = os.path.join(self.root_dir, 'libchrome.so')
+    with open(root_binary, 'wb'):
+      pass
+
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    self.assertIsNone(
+        utils.find_binary_by_relative_path(self.root_dir, subpath))
+    self.assertEqual(root_binary, utils.find_binary_path(
+        self.root_dir, subpath))
+
+  def test_skips_directory_at_root_and_finds_nested_file(self):
+    """When <root>/<subpath> is a directory and a nested file matches
+    <subpath>, skips the directory and returns the nested file."""
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.join(self.root_dir, subpath), exist_ok=True)
+    expected = os.path.join(self.root_dir, 'wrapper', subpath)
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(self.root_dir, subpath)
+    self.assertEqual(expected, actual)
+
+  def test_strips_leading_sep_and_does_not_probe_host_filesystem(self):
+    """When binary_file_subpath starts with os.sep, strips it so an absolute
+    host path outside app_directory is not returned, while a matching file
+    inside app_directory is found."""
+    outside_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(outside_dir.cleanup)
+    outside_file = os.path.join(
+        os.path.realpath(outside_dir.name), 'libhost.so')
+    with open(outside_file, 'wb'):
+      pass
+
+    self.assertIsNone(
+        utils.find_binary_by_relative_path(self.root_dir, outside_file))
+
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    expected = os.path.join(self.root_dir, subpath)
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(self.root_dir, os.sep + subpath)
+    self.assertEqual(expected, actual)
