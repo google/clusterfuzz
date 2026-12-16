@@ -541,6 +541,79 @@ class ResolveApkFrameTest(unittest.TestCase):
 
     self.assertEqual(device_apk, result)
 
+  def test_prefers_lib_unstripped_over_stripped_copies_in_build_dir(self):
+    """When lib.unstripped/libapp.so, root libapp.so, and lib/x86_64/libapp.so
+    all exist in BUILD_DIR, resolves the APK frame to
+    lib.unstripped/libapp.so."""
+    apk_path = os.path.join(self.build_dir, 'apks', 'app.apk')
+    unstripped_so = os.path.join(self.build_dir, 'lib.unstripped', 'libapp.so')
+    root_stripped_so = os.path.join(self.build_dir, 'libapp.so')
+    abi_stripped_so = os.path.join(self.build_dir, 'lib', 'x86_64', 'libapp.so')
+    os.makedirs(os.path.dirname(unstripped_so), exist_ok=True)
+    os.makedirs(os.path.dirname(abi_stripped_so), exist_ok=True)
+    with open(unstripped_so, 'wb'):
+      pass
+    with open(root_stripped_so, 'wb'):
+      pass
+    with open(abi_stripped_so, 'wb'):
+      pass
+
+    os.environ['APP_PATH'] = apk_path
+    os.environ['PKG_NAME'] = 'com.example.app'
+    device_apk = '/data/app/~~abc==/com.example.app-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'find_library_at_offset',
+        autospec=True,
+        return_value='lib/x86_64/libapp.so') as mock_find:
+      result = symbols_downloader.resolve_apk_frame(device_apk, 0x5000)
+
+    self.assertEqual(unstripped_so, result)
+    mock_find.assert_called_once_with(apk_path, 0x5000)
+
+  def test_falls_back_to_abi_subdir_when_unstripped_copy_is_absent(self):
+    """When lib.unstripped/ and exe.unstripped/ exist in BUILD_DIR without
+    libapp.so, falls back to lib/x86_64/libapp.so."""
+    apk_path = os.path.join(self.build_dir, 'apks', 'app.apk')
+    os.makedirs(os.path.join(self.build_dir, 'lib.unstripped'), exist_ok=True)
+    os.makedirs(os.path.join(self.build_dir, 'exe.unstripped'), exist_ok=True)
+    abi_so = os.path.join(self.build_dir, 'lib', 'x86_64', 'libapp.so')
+    os.makedirs(os.path.dirname(abi_so), exist_ok=True)
+    with open(abi_so, 'wb'):
+      pass
+
+    os.environ['APP_PATH'] = apk_path
+    os.environ['PKG_NAME'] = 'com.example.app'
+    device_apk = '/data/app/~~abc==/com.example.app-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'find_library_at_offset',
+        autospec=True,
+        return_value='lib/x86_64/libapp.so') as mock_find:
+      result = symbols_downloader.resolve_apk_frame(device_apk, 0x5000)
+
+    self.assertEqual(abi_so, result)
+    mock_find.assert_called_once_with(apk_path, 0x5000)
+
+  def test_returns_original_frame_when_build_dir_is_unset(self):
+    """When BUILD_DIR is unset, returns binary_path unchanged without raising
+    TypeError."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    os.environ['PKG_NAME'] = 'com.example.app'
+    os.environ['APP_PATH'] = os.path.join(self.build_dir, 'app.apk')
+    os.environ.pop('BUILD_DIR', None)
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'find_library_at_offset',
+        autospec=True,
+        return_value='lib/x86_64/libapp.so'):
+      result = symbols_downloader.resolve_apk_frame(device_apk, 0x1000)
+
+    self.assertEqual(device_apk, result)
+
 
 class UnstrippedBuildBinaryResolutionTest(unittest.TestCase):
   """Tests unstripped build binary preference on Android."""
