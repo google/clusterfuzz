@@ -872,12 +872,12 @@ class GrouperRejectionEventsTest(unittest.TestCase):
     """Test that failed get_original_issue lookups are cached for the run."""
     tc1 = test_utils.create_generic_testcase()
     tc1.bug_information = '1234'
-    tc1.crash_state = 'state_a'
+    tc1.crash_state = 'foo_func\nbar_func'
     tc1.put()
 
     tc2 = test_utils.create_generic_testcase()
     tc2.bug_information = '1234'
-    tc2.crash_state = 'state_b'
+    tc2.crash_state = 'baz_other\nqux_other'
     tc2.put()
 
     mock_tracker = mock.MagicMock()

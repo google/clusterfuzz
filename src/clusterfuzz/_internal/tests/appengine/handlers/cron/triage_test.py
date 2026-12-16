@@ -979,18 +979,19 @@ class ReproducibleCrashFreshnessGateTest(unittest.TestCase):
     self.mock._file_issue.assert_not_called()
 
   def test_similar_issue_read_error_delays_without_clearing_stuck(self):
-    """Tests IssueTrackerError skips filing and preserves stuck_in_triage."""
+    """Tests IssueTrackerError skips filing, preserves stuck, and re-raises."""
     testcase = self._make_ready_testcase(created_days_ago=1)
     testcase.stuck_in_triage = True
     testcase.put()
     self.mock._check_and_update_similar_bug.side_effect = (
         issue_tracker_lib.IssueTrackerError('HTTP 429'))
 
-    triage._triage_testcase(
-        testcase,
-        excluded_jobs=[],
-        all_jobs=[testcase.job_type],
-        throttler=triage.Throttler())
+    with self.assertRaises(issue_tracker_lib.IssueTrackerError):
+      triage._triage_testcase(
+          testcase,
+          excluded_jobs=[],
+          all_jobs=[testcase.job_type],
+          throttler=triage.Throttler())
 
     self.mock._file_issue.assert_not_called()
     refreshed = data_handler.get_testcase_by_id(testcase.key.id())

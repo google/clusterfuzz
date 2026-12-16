@@ -713,7 +713,7 @@ def _triage_testcase(testcase, excluded_jobs, all_jobs, throttler):
   except issue_tracker_lib.IssueTrackerError:
     _emit_untriaged_testcase_age_metric(testcase, PENDING_FILING)
     _increment_untriaged_testcase_count(testcase.job_type, PENDING_FILING)
-    return
+    raise
 
   if _skip_stale_reproducible_testcase(testcase, issue_tracker.project,
                                        throttler):

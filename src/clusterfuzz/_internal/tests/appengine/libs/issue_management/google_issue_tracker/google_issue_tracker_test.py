@@ -1844,18 +1844,27 @@ class GoogleIssueTrackerTest(unittest.TestCase):
         mock.call(num_retries=3, http=rebuilt_http),
         request.execute.call_args_list[1])
 
-  def test_execute_raises_issue_tracker_error_after_get_retry_fails(self):
-    """Test _execute raises IssueTrackerError if GET retry also fails."""
+  def test_execute_reraises_broken_pipe_after_get_retry_fails(self):
+    """Test _execute re-raises BrokenPipeError if GET retry also fails."""
     request = mock.MagicMock()
     request.method = 'GET'
     request.execute.side_effect = BrokenPipeError(32, 'Broken pipe')
     with mock.patch.object(
         client, 'build_http', return_value=mock.MagicMock()) as mock_build_http:
-      with self.assertRaises(issue_tracker.IssueTrackerError):
+      with self.assertRaises(BrokenPipeError):
         self.issue_tracker._execute(request)  # pylint: disable=protected-access
 
     mock_build_http.assert_called_once_with()
     self.assertEqual(2, request.execute.call_count)
+
+  def test_get_issue_does_not_swallow_broken_pipe(self):
+    """Test get_issue propagates persistent transport errors instead of None."""
+    get_request = self.client.issues().get()
+    get_request.method = 'GET'
+    get_request.execute.side_effect = BrokenPipeError(32, 'Broken pipe')
+    with mock.patch.object(client, 'build_http', return_value=mock.MagicMock()):
+      with self.assertRaises(BrokenPipeError):
+        self.issue_tracker.get_issue(68828938)
 
   def test_execute_does_not_retry_post_on_broken_pipe(self):
     """Test _execute does not replay non-GET requests on transport errors."""
@@ -1863,7 +1872,7 @@ class GoogleIssueTrackerTest(unittest.TestCase):
     request.method = 'POST'
     request.execute.side_effect = BrokenPipeError(32, 'Broken pipe')
     with mock.patch.object(client, 'build_http') as mock_build_http:
-      with self.assertRaises(issue_tracker.IssueTrackerError):
+      with self.assertRaises(BrokenPipeError):
         self.issue_tracker._execute(request)  # pylint: disable=protected-access
 
     mock_build_http.assert_not_called()
@@ -1882,20 +1891,20 @@ class GoogleIssueTrackerTest(unittest.TestCase):
       with self.assertRaises(issue_tracker.IssueTrackerNotFoundError):
         self.issue_tracker._execute(request)  # pylint: disable=protected-access
 
-  def test_execute_wraps_rebuild_error_as_issue_tracker_error(self):
-    """Test _execute wraps errors raised while rebuilding the HTTP client."""
+  def test_execute_propagates_rebuild_errors(self):
+    """Test _execute propagates errors raised while rebuilding HTTP client."""
     request = mock.MagicMock()
     request.method = 'GET'
     request.execute.side_effect = BrokenPipeError(32, 'Broken pipe')
     with mock.patch.object(
         client, 'build_http', side_effect=OSError('metadata unreachable')):
-      with self.assertRaises(issue_tracker.IssueTrackerError):
+      with self.assertRaises(OSError):
         self.issue_tracker._execute(request)  # pylint: disable=protected-access
 
     with mock.patch.object(
         client, 'build_http', return_value=mock.MagicMock()), mock.patch.object(
             client, 'build', side_effect=exceptions.RefreshError('no token')):
-      with self.assertRaises(issue_tracker.IssueTrackerError):
+      with self.assertRaises(exceptions.RefreshError):
         self.issue_tracker._execute(request)  # pylint: disable=protected-access
 
   def test_get_issue_or_raise_distinguishes_not_found_and_error(self):

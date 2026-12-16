@@ -1064,13 +1064,9 @@ class IssueTracker(issue_tracker.IssueTracker):
 
   def _rebuild_http(self):
     """Rebuilds the HTTP client and discovery client."""
-    try:
-      http = client.build_http()
-      self._client = client.build('issuetracker', http=http)
-      return http
-    except (exceptions.RefreshError, OSError, httplib2.HttpLib2Error,
-            exceptions.TransportError, client.HttpError) as e:
-      raise IssueTrackerError(str(e)) from e
+    http = client.build_http()
+    self._client = client.build('issuetracker', http=http)
+    return http
 
   def _execute(self, request):
     """Executes a request."""
@@ -1078,14 +1074,14 @@ class IssueTracker(issue_tracker.IssueTracker):
     for attempt in range(2):
       try:
         return request.execute(num_retries=_NUM_RETRIES, http=http)
-      except exceptions.RefreshError as e:
+      except exceptions.RefreshError:
         if attempt == 1:
-          raise IssueTrackerError(str(e)) from e
+          raise
         # Rebuild client and retry request once.
         http = self._rebuild_http()
-      except (OSError, httplib2.HttpLib2Error, exceptions.TransportError) as e:
+      except (OSError, httplib2.HttpLib2Error, exceptions.TransportError):
         if attempt == 1 or getattr(request, 'method', None) != 'GET':
-          raise IssueTrackerError(str(e)) from e
+          raise
         # Rebuild client and retry read-only GET requests once.
         http = self._rebuild_http()
       except client.HttpError as e:
