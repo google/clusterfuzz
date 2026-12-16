@@ -55,3 +55,25 @@ class IgnoreStacktraceTest(unittest.TestCase):
 
     crash_stacktrace = 'aaa\nbbbbbbb\nddd\n\n'
     self.assertFalse(crash_analyzer.ignore_stacktrace(crash_stacktrace))
+
+
+class IsSecurityIssueTest(unittest.TestCase):
+  """Tests is_security_issue."""
+
+  def test_v8_sandbox_violation_ignores_non_security_signals(self):
+    """V8 sandbox violations stay security bugs regardless of trailing signal."""
+    stacktraces = [
+        '==1==ERROR: AddressSanitizer: ILL on unknown address 0x1234',
+        '==1==ERROR: AddressSanitizer: ABRT on unknown address 0x0',
+        '==1==ERROR: AddressSanitizer: BUS on unknown address 0x1234',
+        '==1==ERROR: AddressSanitizer: FPE on unknown address 0x1234',
+        '==1==ERROR: AddressSanitizer: breakpoint on unknown address 0x1234',
+        '    #0 0x1234 in gsignal raise.c:56',
+    ]
+    for stacktrace in stacktraces:
+      with self.subTest(stacktrace=stacktrace):
+        self.assertTrue(
+            crash_analyzer.is_security_issue(stacktrace, 'V8 sandbox violation',
+                                             ''))
+        self.assertFalse(
+            crash_analyzer.is_security_issue(stacktrace, 'UNKNOWN', '0x1234'))
