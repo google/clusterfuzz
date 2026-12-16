@@ -403,12 +403,17 @@ def _pull_binary_from_device(symbols_directory: str,
 
   Args:
     symbols_directory: Local ``SYMBOLS_DIR`` root directory.
-    binary_path: Validated absolute device path (with leading ``/``).
+    binary_path: Device binary path to pull (must start with ``/`` and pass
+      validation).
 
   Returns:
     Local path to the cached or pulled binary file if present, otherwise
     ``None``.
   """
+  if not _is_valid_device_binary_path(binary_path):
+    logs.warning('Skipping invalid Android binary path: %s.' % binary_path)
+    return None
+
   # Mirror the device path under a separate subdir so pulled files don't
   # collide with each other or with downloaded symbols lookups.
   local_binary_path = os.path.join(symbols_directory, _DEVICE_FILES_SUBDIR,

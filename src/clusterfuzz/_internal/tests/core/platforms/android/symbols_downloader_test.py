@@ -81,6 +81,8 @@ class FilterBinaryPathSafetyTest(unittest.TestCase):
     for path in invalid_paths:
       with self.subTest(path=path):
         self.assertEqual('', symbols_downloader.filter_binary_path(path))
+        self.assertIsNone(
+            symbols_downloader._pull_binary_from_device(self.symbols_dir, path))  # pylint: disable=protected-access
 
     self.mock.execute_command.assert_not_called()
 
@@ -729,3 +731,13 @@ class ArchiveMemberPathResolutionTest(unittest.TestCase):
 
     self.mock.run_command.assert_not_called()
     self.mock.fetch_artifact_get.assert_not_called()
+
+  def test_pull_binary_from_device_rejects_archive_member_path(self):
+    """Rejects archive member paths containing '!' without calling adb."""
+    actual_path = symbols_downloader._pull_binary_from_device(  # pylint: disable=protected-access
+        self.symbols_dir,
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!/lib/x86_64/'
+        'libchrome.so')
+
+    self.assertIsNone(actual_path)
+    self.mock.run_command.assert_not_called()
