@@ -62,6 +62,11 @@ definition.
   testcase minimization if they aren't needed to reproduce a crash.
 * **TEST_TIMEOUT**: indicates how many seconds a target application can spend on
   processing an individual testcase.
+* **FUZZ_LOG_UPLOAD_THREADS**: maximum number of threads used during `fuzz` task
+  postprocess to upload deferred fuzzer run logs when **FUZZ_LOGS_BUCKET** is
+  set and more than 4 run outputs are uploaded (defaults to `8`). Set to `1`
+  (or `0`) to disable the thread pool and upload sequentially. Invalid
+  non-integer values log a warning and fall back to the default.
 
 ## Examples
 Below are some examples of job definitions used on a production instance of
