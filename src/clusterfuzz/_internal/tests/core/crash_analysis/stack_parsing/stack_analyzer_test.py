@@ -4510,16 +4510,15 @@ class StackAnalyzerTestcase(unittest.TestCase):
     self._validate_get_crash_data(vs_hbo, 'Heap-buffer-overflow\nWRITE 4',
                                   '0x603000000020', 'hbo_fn\n', vs_hbo, True)
 
-  def test_security_crash_beats_later_timeout_and_oom(self):
-    """Timeout and OOM cannot overwrite an earlier memory-safety crash."""
+  def test_security_crash_beats_later_timeout(self):
+    """A later timeout cannot overwrite an earlier memory-safety crash."""
     os.environ['REPORT_OOMS_AND_HANGS'] = 'True'
     data = ('==1==ERROR: AddressSanitizer: heap-use-after-free on address '
             '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
             'READ of size 8 at 0x602000000010 thread T0\n'
             '    #0 0x1 in uaf_fn() src/uaf.cc:1:1\n'
             '==1== ERROR: libFuzzer: timeout after 60 seconds\n'
-            '    #0 0x2 in hang_fn() src/h.cc:1:1\n'
-            '==1== ERROR: libFuzzer: out-of-memory (malloc(999999999))\n')
+            '    #0 0x2 in hang_fn() src/h.cc:1:1\n')
     self._validate_get_crash_data(data, 'Heap-use-after-free\nREAD 8',
                                   '0x602000000010', 'uaf_fn\n', data, True)
 
@@ -4574,6 +4573,33 @@ class StackAnalyzerTestcase(unittest.TestCase):
     self.assertEqual(parsed_before.crash_address, '0x414141414141')
     self.assertEqual(parsed_before.crash_state, 'v8_segv\n')
 
+    banner_before_asan = (
+        '## V8 sandbox violation detected!\n'
+        '==1==ERROR: AddressSanitizer: use-after-poison on address '
+        '0x621000012345 at pc 0x1 bp 0x2 sp 0x3\n'
+        'READ of size 8 at 0x621000012345 thread T0\n'
+        '    #0 0x1 in v8_uap() src/v8.cc:3:1\n' + trailing_segv)
+    parsed_before_asan = StackParser().parse(banner_before_asan)
+    self.assertEqual(parsed_before_asan.crash_type,
+                     'V8 sandbox violation\nREAD 8')
+    self.assertEqual(parsed_before_asan.crash_address, '0x621000012345')
+    self.assertEqual(parsed_before_asan.crash_state, 'v8_uap\n')
+
+    banner_before_unknown = (
+        '## V8 sandbox violation detected!\n'
+        '==1==ERROR: AddressSanitizer: unknown-crash on address '
+        '0x621000012345 at pc 0x1 bp 0x2 sp 0x3\n'
+        'READ of size 1 at 0x621000012345 thread T0\n'
+        '    #0 0x1 in v8_unknown() src/v8.cc:4:1\n')
+    parsed_before_unknown = StackParser().parse(banner_before_unknown)
+    self.assertEqual(parsed_before_unknown.crash_type,
+                     'V8 sandbox violation\nREAD 1')
+    self.assertEqual(parsed_before_unknown.crash_address, '0x621000012345')
+    self.assertEqual(parsed_before_unknown.crash_state, 'v8_unknown\n')
+
+    banner_only = StackParser().parse('## V8 sandbox violation detected!\n')
+    self.assertEqual(banner_only.crash_type, 'V8 sandbox violation')
+
   def test_v8_sandbox_banner_relabels_higher_ranked_segv(self):
     """A banner in the log relabels the winning V8 SEGV, not an earlier crash."""
     for earlier in (
@@ -4593,17 +4619,37 @@ class StackAnalyzerTestcase(unittest.TestCase):
       self.assertEqual(parsed.crash_address, '0x414141414141')
       self.assertEqual(parsed.crash_state, 'v8_fn\n')
 
-  def test_v8_dcheck_not_overwritten_by_later_oom(self):
-    """A follow-up OOM does not clobber an earlier V8 DCHECK failure."""
-    data = ('#\n'
-            '# Fatal error in ../../src/foo.cc, line 10\n'
-            '# Debug check failed: x > 0.\n'
-            '#\n'
-            '    #0 0x1 in v8_fn() src/foo.cc:10:1\n'
-            '==1== ERROR: libFuzzer: out-of-memory (malloc(999999999))\n')
-    parsed = StackParser().parse(data)
-    self.assertEqual(parsed.crash_type, 'DCHECK failure')
-    self.assertEqual(parsed.crash_state, 'x > 0 in foo.cc\nv8_fn\n')
+  def test_oom_refines_active_candidate_in_place(self):
+    """OOM markers refine TRAP and access-violation candidates in place."""
+    os.environ['REPORT_OOMS_AND_HANGS'] = 'True'
+    for sanitizer in ('UndefinedBehaviorSanitizer', 'AddressSanitizer'):
+      trap_oom = (
+          f'==1==ERROR: {sanitizer}: TRAP on unknown address '
+          '0x000000000000 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+          '    #0 0x1 in partition_alloc::internal::OnNoMemoryInternal(unsigned'
+          ' long) base/oom.cc:86:3\n'
+          '    #1 0x2 in caller() src/c.cc:10:1\n')
+      self._validate_get_crash_data(
+          trap_oom, 'Out-of-memory', '',
+          'partition_alloc::internal::OnNoMemoryInternal\ncaller\n', trap_oom,
+          False)
+
+    os.environ['FUZZ_TARGET'] = 'my_fuzzer'
+    win_asan_oom = (
+        '==1==ERROR: AddressSanitizer: access-violation on unknown address '
+        '0x042640806000 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+        '==1==The signal is caused by a WRITE memory access.\n'
+        '==1==FATAL: AddressSanitizer: internal allocator is out of memory '
+        'trying to allocate 0x70 bytes\n')
+    self._validate_get_crash_data(win_asan_oom, 'Out-of-memory', '',
+                                  'my_fuzzer\n', win_asan_oom, False)
+
+    timeout_then_oom = (
+        '==1== ERROR: libFuzzer: timeout after 33 seconds\n'
+        '==1==FATAL: AddressSanitizer: internal allocator is out of memory '
+        'trying to allocate 0x70 bytes\n')
+    self._validate_get_crash_data(timeout_then_oom, 'Timeout', '',
+                                  'my_fuzzer\n', timeout_then_oom, False)
 
   def test_dcheck_beaten_by_later_heap_use_after_free(self):
     """Concrete memory corruption outranks an earlier DCHECK failure."""

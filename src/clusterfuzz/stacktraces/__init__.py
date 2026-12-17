@@ -226,11 +226,10 @@ class StackParser:
     return CrashPriority.SECURITY
 
   def _select_best_candidate(self, candidates: list[_Candidate],
-                             fallback: CrashInfo,
-                             lines: list[str]) -> CrashInfo:
+                             lines: list[str]) -> _Candidate | None:
     """Return the highest-ranked candidate (first wins ties)."""
     if len(candidates) <= 1:
-      return candidates[0].info if candidates else fallback
+      return candidates[0] if candidates else None
 
     def score(candidate: _Candidate) -> tuple[int, bool, bool, bool]:
       info = candidate.info
@@ -244,10 +243,10 @@ class StackParser:
               bool(info.crash_state.strip() or info.process_name),
               not candidate.is_android_fatal)
 
-    return max(candidates, key=score).info
+    return max(candidates, key=score)
 
   def update_crash_type(self, state: CrashInfo, new_type):
-    # Ranking runs via get_rank (post-parse, and when checking OOM refinement).
+    # Ranking runs post-parse via get_rank.
     if new_type is not None:
       state.crash_type = new_type
 
@@ -533,7 +532,7 @@ class StackParser:
       split_crash_stacktrace = reverse_python_stacktrace(split_crash_stacktrace)
 
     candidates: list[_Candidate] = []
-    saw_v8_banner = False
+    first_v8_banner_line: int | None = None
     start_line: int | None = None
     is_android_fatal = False
     current_line = 0
@@ -1062,18 +1061,12 @@ class StackParser:
         for timeout_regex in [LIBFUZZER_TIMEOUT_REGEX, CENTIPEDE_TIMEOUT_REGEX]:
           match_header(timeout_regex, line, new_type='Timeout', reset=True)
         oom_match = OUT_OF_MEMORY_REGEX.match(line)
-        if oom_match and state.crash_type != 'Out-of-memory':
-          # Refine a non-security candidate in place (e.g. V8 fatal OOM or a
-          # CHECK/null-deref ending in OnNoMemory), but split higher-ranked
-          # candidates so OOM cannot overwrite a security crash or timeout.
-          slice_start = line_idx if start_line is None else start_line
-          if (state.crash_type and start_line != current_line and self.get_rank(
-              state.crash_type, state.crash_address, '\n'.join(
-                  split_crash_stacktrace[slice_start:line_idx])) >
-              CrashPriority.NON_SECURITY):
-            start_candidate()
-          else:
-            is_android_fatal = False
+        if oom_match and state.crash_type not in ('Out-of-memory', 'Timeout'):
+          # Refine the active candidate in place (e.g. PartitionAlloc TRAP
+          # ending in OnNoMemoryInternal or a sanitizer internal-allocator OOM
+          # after an access violation), matching the unconditional bailout when
+          # detect_ooms_and_hangs is disabled while keeping Timeout above OOM.
+          is_android_fatal = False
           self.update_state_on_match(
               OUT_OF_MEMORY_REGEX,
               line,
@@ -1090,7 +1083,8 @@ class StackParser:
       # banners carry no PID, the winning candidate is relabeled before
       # finalization below.
       if V8_SANDBOX_VIOLATION_REGEX.match(line):
-        saw_v8_banner = True
+        if first_v8_banner_line is None:
+          first_v8_banner_line = line_idx
         seal_candidate(line_idx)
         continue
 
@@ -1490,10 +1484,27 @@ class StackParser:
         continue
 
     seal_candidate(len(split_crash_stacktrace))
-    state = self._select_best_candidate(candidates, state,
-                                        split_crash_stacktrace)
-    if saw_v8_banner:
-      state.crash_type = 'V8 sandbox violation'
+    winner = self._select_best_candidate(candidates, split_crash_stacktrace)
+    if winner is not None:
+      state = winner.info
+    if first_v8_banner_line is not None:
+      suffix = ''
+      if winner is not None and first_v8_banner_line < winner.start_line:
+        _, sep, rest = state.crash_type.partition('\n')
+        suffix = sep + rest
+        # UNKNOWN skips appending READ/WRITE above during parsing, whereas a
+        # preceding V8 sandbox banner turns unknown-crash into a typed violation
+        # that retains its access suffix.
+        if (not suffix and not state.is_kasan and
+            state.crash_type.startswith('UNKNOWN')):
+          for candidate_line in split_crash_stacktrace[winner.start_line:
+                                                       winner.end_line]:
+            rw_match = SAN_CRASH_TYPE_ADDRESS_REGEX.match(candidate_line)
+            if rw_match:
+              suffix = '\n%s %s' % (rw_match.group(1).upper(),
+                                    rw_match.group(2))
+              break
+      state.crash_type = 'V8 sandbox violation' + suffix
 
     # Add label if majority of crash_state arises from fuzzing directories.
     if state.fuzzer_dir_frames >= state.frame_count / 2:
