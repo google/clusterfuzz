@@ -82,7 +82,7 @@ class FilterBinaryPathSafetyTest(unittest.TestCase):
       with self.subTest(path=path):
         self.assertEqual('', symbols_downloader.filter_binary_path(path))
         self.assertIsNone(
-            symbols_downloader._get_binary_from_build_or_device(path))  # pylint: disable=protected-access
+            symbols_downloader._pull_binary_from_device(self.symbols_dir, path))  # pylint: disable=protected-access
 
     self.mock.execute_command.assert_not_called()
 
@@ -599,4 +599,145 @@ class UnstrippedBuildBinaryResolutionTest(unittest.TestCase):
     actual_path = symbols_downloader.filter_binary_path('vmlinux')
 
     self.assertEqual(root_path, actual_path)
+    self.mock.run_command.assert_not_called()
+
+
+class ArchiveMemberPathResolutionTest(unittest.TestCase):
+  """Tests Android <container_path>!<member_path> validation and resolution."""
+
+  def setUp(self):
+    super().setUp()
+    test_helpers.patch_environ(self)
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.adb.run_command',
+        ('fetch_artifact_get',
+         'clusterfuzz._internal.platforms.android.fetch_artifact.get'),
+        'clusterfuzz._internal.platforms.android.symbols_downloader.'
+        'ensure_system_symbols',
+    ])
+    self.mock.ensure_system_symbols.return_value = False
+
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.temp_dir = os.path.realpath(temp_dir.name)
+    self.build_dir = os.path.join(self.temp_dir, 'build')
+    self.symbols_dir = os.path.join(self.temp_dir, 'symbols')
+    os.makedirs(self.build_dir)
+    os.makedirs(self.symbols_dir)
+
+    os.environ['OS_OVERRIDE'] = 'ANDROID'
+    os.environ['BUILD_DIR'] = self.build_dir
+    os.environ['SYMBOLS_DIR'] = self.symbols_dir
+    os.environ['UWORKER'] = 'True'
+
+  def test_resolves_archive_member_with_and_without_leading_slash(self):
+    """Resolves APK and non-APK <container>!<member> paths (with and without a
+    leading slash) to lib.unstripped/libchrome.so in BUILD_DIR without adb."""
+    stripped_path = os.path.join(self.build_dir, 'libchrome.so')
+    unstripped_path = os.path.join(self.build_dir, 'lib.unstripped',
+                                   'libchrome.so')
+    os.makedirs(os.path.dirname(unstripped_path), exist_ok=True)
+    with open(stripped_path, 'wb'):
+      pass
+    with open(unstripped_path, 'wb'):
+      pass
+
+    with_slash = (
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!/lib/x86_64/'
+        'libchrome.so')
+    without_slash = (
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!libchrome.so')
+    zip_container = '/data/local/tmp/bundle.zip!/lib/x86_64/libchrome.so'
+
+    self.assertEqual(unstripped_path,
+                     symbols_downloader.filter_binary_path(with_slash))
+    self.assertEqual(unstripped_path,
+                     symbols_downloader.filter_binary_path(without_slash))
+    self.assertEqual(unstripped_path,
+                     symbols_downloader.filter_binary_path(zip_container))
+    self.mock.run_command.assert_not_called()
+
+  def test_missing_apk_member_returns_empty_without_adb_pull(self):
+    """When an APK member binary is absent from BUILD_DIR, returns '' without
+    invoking adb pull on the virtual apk!member path."""
+    actual_path = symbols_downloader.filter_binary_path(
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!/lib/x86_64/'
+        'libmissing.so')
+
+    self.assertEqual('', actual_path)
+    self.mock.run_command.assert_not_called()
+    self.mock.fetch_artifact_get.assert_not_called()
+
+  def test_archive_member_resolves_from_downloaded_symbols_on_regular_bot(self):
+    """On a regular bot, an archive member path that misses BUILD_DIR resolves
+    from SYMBOLS_DIR/downloaded/ without invoking adb pull."""
+    os.environ.pop('UWORKER', None)
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    self.mock.ensure_system_symbols.return_value = True
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    symbol_path = os.path.join(
+        downloaded_symbols_dir,
+        'symbols/system/priv-app/PrebuiltGmsCore/lib/arm64/libconscrypt_jni.so')
+    os.makedirs(os.path.dirname(symbol_path), exist_ok=True)
+    with open(symbol_path, 'wb'):
+      pass
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/system/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk!/lib/arm64/'
+        'libconscrypt_jni.so')
+
+    self.assertEqual(symbol_path, actual_path)
+    self.mock.ensure_system_symbols.assert_called_once_with(
+        downloaded_symbols_dir)
+    self.mock.run_command.assert_not_called()
+
+  def test_missing_archive_member_returns_empty_on_regular_bot(self):
+    """On a regular bot, an archive member path that misses both BUILD_DIR and
+    SYMBOLS_DIR/downloaded/ returns '' without invoking adb pull."""
+    os.environ.pop('UWORKER', None)
+    os.environ.pop('LOCAL_DEVELOPMENT', None)
+    self.mock.ensure_system_symbols.return_value = True
+
+    downloaded_symbols_dir = os.path.join(self.symbols_dir, 'downloaded')
+    os.makedirs(downloaded_symbols_dir, exist_ok=True)
+
+    actual_path = symbols_downloader.filter_binary_path(
+        '/system/priv-app/PrebuiltGmsCore/PrebuiltGmsCore.apk!/lib/arm64/'
+        'libmissing.so')
+
+    self.assertEqual('', actual_path)
+    self.mock.ensure_system_symbols.assert_called_once_with(
+        downloaded_symbols_dir)
+    self.mock.run_command.assert_not_called()
+
+  def test_rejects_malformed_and_unsafe_archive_member_paths(self):
+    """Rejects traversal, option-like, hidden, multi-bang, empty-container, and
+    empty-member bang paths in filter_binary_path."""
+    unsafe_paths = [
+        '!libchrome.so',
+        '/data/app/x/base.apk!..',
+        '/data/app/x/base.apk!-flag',
+        '/data/app/x/base.apk!.hidden',
+        '/data/app/x/base.apk!a!b',
+        '/data/app/x/base.apk!',
+        '/data/app/x/base.apk!/',
+        '/data/app/x/base.apk!//lib/x86_64/libchrome.so',
+        '/data/app/../base.apk!libchrome.so',
+    ]
+    for path in unsafe_paths:
+      with self.subTest(path=path):
+        self.assertEqual('', symbols_downloader.filter_binary_path(path))
+
+    self.mock.run_command.assert_not_called()
+    self.mock.fetch_artifact_get.assert_not_called()
+
+  def test_pull_binary_from_device_rejects_archive_member_path(self):
+    """Rejects archive member paths containing '!' without calling adb."""
+    actual_path = symbols_downloader._pull_binary_from_device(  # pylint: disable=protected-access
+        self.symbols_dir,
+        '/data/app/~~abc==/org.chromium.chrome-1/base.apk!/lib/x86_64/'
+        'libchrome.so')
+
+    self.assertIsNone(actual_path)
     self.mock.run_command.assert_not_called()
