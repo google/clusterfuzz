@@ -104,10 +104,11 @@ class PubSubTaskQueueTest(unittest.TestCase):
         set(pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES))
 
   def test_get_swarming_queue_limit(self):
-    """Tests fuzz passthrough, non-fuzz default multiplier, feature flag
-    override, and >= 1.0 clamp."""
+    """Tests fuzz passthrough, default multiplier, emergency stop, flag
+    override/disabled fallback, >= 1.0 clamp, and non-finite fallback."""
     self.assertEqual(get_swarming_queue_limit(25, 'fuzz'), 25)
     self.assertEqual(get_swarming_queue_limit(25, 'analyze'), 50)
+    self.assertEqual(get_swarming_queue_limit(0, 'analyze'), 0)
 
     data_types.FeatureFlag(
         id=FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER.value,
@@ -118,6 +119,18 @@ class PubSubTaskQueueTest(unittest.TestCase):
 
     data_types.FeatureFlag(
         id=FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER.value,
+        enabled=False,
+        value=3.0).put()
+    self.assertEqual(get_swarming_queue_limit(25, 'analyze'), 50)
+
+    data_types.FeatureFlag(
+        id=FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER.value,
         enabled=True,
         value=0.5).put()
     self.assertEqual(get_swarming_queue_limit(25, 'analyze'), 25)
+
+    data_types.FeatureFlag(
+        id=FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER.value,
+        enabled=True,
+        value=float('inf')).put()
+    self.assertEqual(get_swarming_queue_limit(25, 'analyze'), 50)

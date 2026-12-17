@@ -72,8 +72,8 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
 
     count = response.count if response.count else 0
     if count >= max_pending_tasks:
-      logs.info(f'[Swarming] Backpressure applied. Queue size: {count}. '
-                'Stopping scheduling.')
+      logs.info(f'[Swarming] Backpressure applied. Queue size: {count}, '
+                f'limit: {max_pending_tasks}.')
       return True
 
     return False

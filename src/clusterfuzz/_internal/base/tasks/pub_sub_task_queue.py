@@ -14,6 +14,7 @@
 """Module for Pub/Sub task queue definitions."""
 
 from dataclasses import dataclass
+import math
 
 from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base.feature_flags import FeatureFlags
@@ -170,5 +171,7 @@ def get_swarming_queue_limit(base_limit: int, command: str) -> int:
   flag = FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER
   multiplier = SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER_DEFAULT
   if flag.enabled and flag.content is not None:
-    multiplier = max(1.0, float(flag.content))
+    value = float(flag.content)
+    if math.isfinite(value):
+      multiplier = max(1.0, value)
   return int(base_limit * multiplier)
