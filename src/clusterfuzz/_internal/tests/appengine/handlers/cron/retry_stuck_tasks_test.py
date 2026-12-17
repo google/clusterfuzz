@@ -236,7 +236,9 @@ class RetryStuckTasksTest(unittest.TestCase):
     tc_reg = self._create_testcase(
         job_type='linux_asan_job', age_hours=48, minimized_keys='MIN_KEY')
 
-    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+    with mock.patch.object(retry_stuck_tasks, 'ENABLED_STAGES',
+                           frozenset({'minimize', 'regression'})):
+      self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_any_call(
         'minimize', tc_min.key.id(), 'mac_asan_job', queue='jobs-mac')
@@ -286,7 +288,9 @@ class RetryStuckTasksTest(unittest.TestCase):
                 self.now - datetime.timedelta(hours=47),
         })
 
-    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+    with mock.patch.object(retry_stuck_tasks, 'ENABLED_STAGES',
+                           frozenset({'minimize', 'regression'})):
+      self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_called_once_with(
         'regression', tc_stuck.key.id(), 'mac_asan_job', queue='jobs-mac')
@@ -325,7 +329,9 @@ class RetryStuckTasksTest(unittest.TestCase):
                 self.now - datetime.timedelta(hours=23),
         })
 
-    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+    with mock.patch.object(retry_stuck_tasks, 'ENABLED_STAGES',
+                           frozenset({'minimize', 'regression'})):
+      self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_called_once_with(
         'regression', tc_ready.key.id(), 'mac_asan_job', queue='jobs-mac')
@@ -421,8 +427,10 @@ class RetryStuckTasksTest(unittest.TestCase):
 
     config = retry_stuck_tasks.get_script_config(
         retry_stuck_tasks.parse_script_args(['--non-dry-run']))
-    restarted = retry_stuck_tasks.restart_analysis_for_testcases([stale_tc],
-                                                                 config)
+    with mock.patch.object(retry_stuck_tasks, 'ENABLED_STAGES',
+                           frozenset({'minimize', 'regression'})):
+      restarted = retry_stuck_tasks.restart_analysis_for_testcases([stale_tc],
+                                                                   config)
 
     self.assertEqual(restarted, 0)
     self.mock.add_task.assert_not_called()
@@ -452,7 +460,9 @@ class RetryStuckTasksTest(unittest.TestCase):
                 self.now - datetime.timedelta(hours=47),
         })
 
-    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+    with mock.patch.object(retry_stuck_tasks, 'ENABLED_STAGES',
+                           frozenset({'minimize', 'regression'})):
+      self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_called_once_with(
         'regression', tc_stuck.key.id(), 'mac_asan_job', queue='jobs-mac')
@@ -721,7 +731,9 @@ class RetryStuckTasksTest(unittest.TestCase):
     tc_stuck_reg = self._create_testcase(
         age_hours=47, minimized_keys='MIN_KEY', regression='')
 
-    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+    with mock.patch.object(retry_stuck_tasks, 'ENABLED_STAGES',
+                           frozenset({'minimize', 'regression'})):
+      self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_called_once_with(
         'regression', tc_stuck_reg.key.id(), 'mac_asan_job', queue='jobs-mac')
@@ -775,7 +787,9 @@ class RetryStuckTasksTest(unittest.TestCase):
     self.mock.utcnow.return_value = self.now
     self.mock.add_task.reset_mock()
 
-    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+    with mock.patch.object(retry_stuck_tasks, 'ENABLED_STAGES',
+                           frozenset({'minimize', 'regression'})):
+      self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
 
     self.mock.add_task.assert_called_once_with(
         'minimize',
@@ -822,3 +836,46 @@ class RetryStuckTasksTest(unittest.TestCase):
     self.mock.add_task.assert_not_called()
     self.assertTrue(tc_expire.key.get().open)
     self.mock.emit.assert_not_called()
+
+  def test_default_stages_retry_minimize_and_skip_regression(self):
+    """Default stages retry/expire minimize while leaving regression untouched."""
+    tc_min_retry = self._create_testcase(age_hours=48)
+    tc_min_expire = self._create_testcase(
+        age_hours=8 * 24,
+        metadata={
+            retry_stuck_tasks.RETRY_STAGE_KEY:
+                'minimize',
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+                3,
+            retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+                self.now - datetime.timedelta(hours=24),
+        })
+    tc_reg_retry = self._create_testcase(
+        age_hours=48, minimized_keys='MIN_KEY', regression='')
+    tc_reg_expire = self._create_testcase(
+        age_hours=8 * 24,
+        minimized_keys='MIN_KEY',
+        regression='',
+        metadata={
+            retry_stuck_tasks.RETRY_STAGE_KEY:
+                'regression',
+            retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY:
+                3,
+            retry_stuck_tasks.RETRY_LAST_ATTEMPT_TIME_KEY:
+                self.now - datetime.timedelta(hours=24),
+        })
+
+    self.assertTrue(retry_stuck_tasks.main(['--non-dry-run']))
+
+    self.mock.add_task.assert_called_once_with(
+        'minimize', tc_min_retry.key.id(), 'mac_asan_job', queue='jobs-mac')
+    self.assertFalse(tc_min_expire.key.get().open)
+    self.assertEqual(tc_min_expire.key.get().fixed, 'NA')
+    self.assertIsNone(tc_reg_retry.key.get().get_metadata(
+        retry_stuck_tasks.RETRY_ATTEMPT_COUNT_KEY))
+    self.assertTrue(tc_reg_expire.key.get().open)
+    self.assertEqual(tc_reg_expire.key.get().fixed, '')
+    self.mock.emit.assert_called_once()
+    self.assertEqual(self.mock.emit.call_args[0][0].testcase_id,
+                     tc_min_expire.key.id())
+    self.mock.logs.error.assert_not_called()
