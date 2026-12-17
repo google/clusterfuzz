@@ -260,6 +260,7 @@ def download_trusty_symbols_if_needed(symbols_directory, app_name, bid):
 _VALID_DEVICE_BINARY_PATH_REGEX = re.compile(r'^/[A-Za-z0-9._+@~=/!-]+\Z')
 _DOWNLOADED_SYMBOLS_SUBDIR = 'downloaded'
 _DEVICE_FILES_SUBDIR = 'device'
+_UNSTRIPPED_BUILD_SUBDIRS = ('lib.unstripped', 'exe.unstripped')
 
 
 def _is_valid_device_binary_path(binary_path):
@@ -274,6 +275,62 @@ def _is_valid_device_binary_path(binary_path):
     return False
   basename = parts[-1]
   return bool(basename) and not basename.startswith(('-', '.'))
+
+
+def _find_unstripped_binary_in_build_dir(build_directory: str,
+                                         binary_filename: str) -> str | None:
+  """Locates an unstripped binary at depth 0 or 1 inside ``build_directory``.
+
+  Checks ``lib.unstripped/`` and ``exe.unstripped/`` directly under
+  ``build_directory`` first, then under each immediate subdirectory in sorted
+  order.
+
+  Args:
+    build_directory: Root build directory to search.
+    binary_filename: Basename of the binary to locate.
+
+  Returns:
+    Path to the matching unstripped binary file if found, otherwise ``None``.
+  """
+  candidate_roots = [build_directory]
+  try:
+    with os.scandir(build_directory) as entries:
+      candidate_roots.extend(
+          sorted(entry.path for entry in entries if entry.is_dir()))
+  except OSError:
+    return None
+
+  for root in candidate_roots:
+    for subdir in _UNSTRIPPED_BUILD_SUBDIRS:
+      candidate = os.path.join(root, subdir, binary_filename)
+      if os.path.isfile(candidate):
+        return candidate
+  return None
+
+
+def _find_binary_in_build_dir(build_directory: str, lookup_subpath: str,
+                              prefer_unstripped: bool) -> str | None:
+  """Locates a binary file inside ``build_directory``.
+
+  Args:
+    build_directory: Root build directory to search.
+    lookup_subpath: Relative path or filename of the binary to locate.
+    prefer_unstripped: If True, check ``lib.unstripped/`` and
+      ``exe.unstripped/`` before falling back to ``utils.find_binary_path``.
+
+  Returns:
+    Path to the matching binary file if found, otherwise ``None``.
+  """
+  if prefer_unstripped:
+    unstripped_path = _find_unstripped_binary_in_build_dir(
+        build_directory, os.path.basename(lookup_subpath))
+    if unstripped_path:
+      return unstripped_path
+
+  local_binary_path = utils.find_binary_path(build_directory, lookup_subpath)
+  if local_binary_path and os.path.isfile(local_binary_path):
+    return local_binary_path
+  return None
 
 
 def _get_binary_from_build_or_device(binary_path):
@@ -311,7 +368,7 @@ def _get_binary_from_build_or_device(binary_path):
   return None
 
 
-def filter_binary_path(binary_path):
+def filter_binary_path(binary_path: str) -> str:
   """Filter binary path to provide local copy."""
   # LKL fuzzer name is not full path.
   is_android = environment.is_android()
@@ -326,8 +383,9 @@ def filter_binary_path(binary_path):
   # Try to find the library in the build directory first.
   lookup_subpath = binary_path.lstrip('/') if is_android else binary_path
   if build_directory:
-    local_binary_path = utils.find_binary_path(build_directory, lookup_subpath)
-    if local_binary_path and os.path.isfile(local_binary_path):
+    local_binary_path = _find_binary_in_build_dir(
+        build_directory, lookup_subpath, prefer_unstripped=is_android)
+    if local_binary_path:
       return local_binary_path
 
   # We should only download from the build server if we are Android.
