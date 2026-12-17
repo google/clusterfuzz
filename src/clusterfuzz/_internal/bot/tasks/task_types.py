@@ -184,7 +184,7 @@ class UTask(BaseUTask):
 
     utask_main_queue_size = tasks.get_utask_main_queue_size(queue.name)
     utask_main_queue_limit = queue.get_max_target_size()
-    if swarming_platform is not None:
+    if queue in pub_sub_task_queue.SWARMING_UTASK_MAIN_QUEUES:
       utask_main_queue_limit = pub_sub_task_queue.get_swarming_queue_limit(
           utask_main_queue_limit, command)
 
