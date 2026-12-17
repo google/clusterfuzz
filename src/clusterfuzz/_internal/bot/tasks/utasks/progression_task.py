@@ -203,6 +203,22 @@ def _cleanup_stacktrace_blob_from_storage(output: uworker_msg_pb2.Output):  # py
   blobs.delete_blob(blob_name)
 
 
+def cleanup_for_deleted_job(output: uworker_msg_pb2.Output) -> None:  # pylint: disable=no-member
+  """Cleans up pre-created blob and pending state when the job is deleted."""
+  blob_name = output.uworker_input.progression_task_input.blob_name
+  if blob_name:
+    blobs.delete_blob(blob_name)
+
+  testcase_id = output.uworker_input.testcase_id
+  try:
+    testcase = data_handler.get_testcase_by_id(testcase_id)
+  except errors.InvalidTestcaseError:
+    logs.warning(f'Testcase {testcase_id} no longer exists.')
+    return
+
+  _clear_pending_and_persist(testcase)
+
+
 def crash_on_latest(uworker_output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Handles crash on latest revision, or custom binary crashes. Saves the crash
   info for non-custom binaries."""

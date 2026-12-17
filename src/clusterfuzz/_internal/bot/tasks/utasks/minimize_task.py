@@ -701,6 +701,16 @@ def _cleanup_unused_blobs_from_storage(output: uworker_msg_pb2.Output):  # pylin
     blobs.delete_blob(stacktrace_blob_name)
 
 
+def cleanup_for_deleted_job(output: uworker_msg_pb2.Output) -> None:  # pylint: disable=no-member
+  """Cleans up pre-created blobs when the job is deleted and postprocess is
+  skipped."""
+  minimize_task_input = output.uworker_input.minimize_task_input
+  if minimize_task_input.testcase_blob_name:
+    blobs.delete_blob(minimize_task_input.testcase_blob_name)
+  if minimize_task_input.stacktrace_blob_name:
+    blobs.delete_blob(minimize_task_input.stacktrace_blob_name)
+
+
 def update_testcase(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Updates the tescase using the values passed from utask_main. This is done
   at the beginning of utask_postprocess and before error handling is called."""
@@ -791,8 +801,10 @@ def handle_minimize_deadline_exceeded_in_main_file_phase(output):
   data_handler.update_testcase_comment(
       testcase, data_types.TaskState.WIP,
       'Timed out before even minimizing the main file. Retrying.')
-  tasks.add_task('minimize', output.uworker_input.testcase_id,
-                 output.uworker_input.job_type)
+  job_type = (
+      output.uworker_input.uworker_env.get('ORIGINAL_JOB_NAME') or
+      output.uworker_input.job_type)
+  tasks.add_task('minimize', output.uworker_input.testcase_id, job_type)
 
 
 def handle_minimize_deadline_exceeded(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
@@ -810,8 +822,10 @@ def handle_minimize_deadline_exceeded(output: uworker_msg_pb2.Output):  # pylint
         output.error_message + f' Retrying (attempt #{attempts + 1}).')
     testcase.set_metadata('minimization_deadline_exceeded_attempts',
                           attempts + 1)
-    tasks.add_task('minimize', output.uworker_input.testcase_id,
-                   output.uworker_input.job_type)
+    job_type = (
+        output.uworker_input.uworker_env.get('ORIGINAL_JOB_NAME') or
+        output.uworker_input.job_type)
+    tasks.add_task('minimize', output.uworker_input.testcase_id, job_type)
 
 
 def handle_libfuzzer_minimization_unreproducible(

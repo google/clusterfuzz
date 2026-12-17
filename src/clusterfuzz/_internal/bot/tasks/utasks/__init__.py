@@ -410,7 +410,8 @@ def tworker_postprocess_no_io(utask_module, uworker_output, uworker_input):
     uworker_input = uworker_io.deserialize_uworker_input(uworker_input)
     uworker_output.uworker_input.CopyFrom(uworker_input)
 
-    if not _job_exists(uworker_output.uworker_input.job_type):
+    if not _job_exists(_get_effective_job_name(uworker_output.uworker_input)):
+      _cleanup_for_deleted_job(utask_module, uworker_output)
       return
 
     set_uworker_env(uworker_output.uworker_input.uworker_env)
@@ -534,6 +535,12 @@ def uworker_bot_main():
   return 0
 
 
+def _get_effective_job_name(uworker_input) -> str:
+  """Returns the original job name when overridden, otherwise job_type."""
+  return (uworker_input.uworker_env.get('ORIGINAL_JOB_NAME') or
+          uworker_input.job_type)
+
+
 def _job_exists(job_name: str) -> bool:
   if job_name and job_name != 'none':
     job_exists = data_types.Job.query(data_types.Job.name == job_name).get(
@@ -544,6 +551,13 @@ def _job_exists(job_name: str) -> bool:
   return True
 
 
+def _cleanup_for_deleted_job(utask_module, uworker_output) -> None:
+  """Runs the utask's optional deleted-job cleanup hook, if defined."""
+  cleanup_fn = getattr(utask_module, 'cleanup_for_deleted_job', None)
+  if cleanup_fn:
+    cleanup_fn(uworker_output)
+
+
 @logs.task_stage_context(logs.Stage.POSTPROCESS)
 def tworker_postprocess(output_download_url) -> None:
   """Executes the postprocess step on the trusted (t)worker."""
@@ -552,7 +566,9 @@ def tworker_postprocess(output_download_url) -> None:
     uworker_output = uworker_io.download_and_deserialize_uworker_output(
         output_download_url)
 
-    if not _job_exists(uworker_output.uworker_input.job_type):
+    if not _job_exists(_get_effective_job_name(uworker_output.uworker_input)):
+      utask_module = get_utask_module(uworker_output.uworker_input.module_name)
+      _cleanup_for_deleted_job(utask_module, uworker_output)
       return
 
     set_uworker_env(uworker_output.uworker_input.uworker_env)
