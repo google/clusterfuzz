@@ -72,8 +72,12 @@ class IsSecurityIssueTest(unittest.TestCase):
     ]
     for stacktrace in stacktraces:
       with self.subTest(stacktrace=stacktrace):
-        self.assertTrue(
-            crash_analyzer.is_security_issue(stacktrace, 'V8 sandbox violation',
-                                             ''))
         self.assertFalse(
             crash_analyzer.is_security_issue(stacktrace, 'UNKNOWN', '0x1234'))
+        for crash_type in (
+            'V8 sandbox violation',
+            'V8 sandbox violation\nREAD 8',
+            'V8 sandbox violation\nWRITE 4',
+        ):
+          self.assertTrue(
+              crash_analyzer.is_security_issue(stacktrace, crash_type, ''))
