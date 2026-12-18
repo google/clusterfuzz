@@ -26,23 +26,20 @@ _ELF_MAGIC = b'\x7fELF'
 
 # ZIP Local File Header signature and layout (section 4.3.7 of the PKWARE ZIP
 # specification, https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT):
-# read the 4-byte signature, skip 22 fixed bytes, then read the 2-byte filename
-# length and 2-byte extra field length (30-byte fixed header total).
-_ZIP_LOCAL_HEADER_SIGNATURE = b'PK\x03\x04'
 _ZIP_LOCAL_HEADER = struct.Struct('<4s22xHH')
+_ZIP_LOCAL_HEADER_SIGNATURE = b'PK\x03\x04'
 
 
 def _get_entry_payload_offset(apk_file: BinaryIO,
                               entry: zipfile.ZipInfo) -> int | None:
   """Returns the file offset where an APK entry's payload begins.
 
-  Android APK page-alignment padding is written to the local file header's
-  extra field rather than the central directory (ZipInfo.extra), so this reads
-  the local file header directly.
+  Android APK page-alignment padding is written after the local file header,
+  so this reads the local file header directly.
 
   Args:
     apk_file: Open binary file object for the APK archive.
-    entry: Central-directory entry from the APK's ZipFile.
+    entry: ZipFile Central-directory entry.
 
   Returns:
     Byte offset of the entry's payload in apk_file, or None if the local file
@@ -92,6 +89,6 @@ def find_library_at_offset(apk_path: str, apk_offset: int) -> str | None:
             return entry.filename
           return None
   except (OSError, ValueError, zipfile.BadZipFile, struct.error) as e:
-    logs.warning(f'Failed to inspect APK {apk_path}: {e}')
+    logs.warning(f'[Symbolization] Failed to inspect APK {apk_path}: {e}')
     return None
   return None

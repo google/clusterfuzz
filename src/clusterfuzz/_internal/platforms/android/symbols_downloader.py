@@ -432,9 +432,8 @@ def _pull_binary_from_device(symbols_directory: str,
 def filter_binary_path(binary_path: str, apk_offset: int | None = None) -> str:
   """Resolves a stack-frame binary path to a local file for symbolization.
 
-  On Android, validates binary_path first, resolves .apk frames offline via
-  apk_offset (never adb-pulling an APK), and otherwise searches BUILD_DIR,
-  downloaded system symbols in SYMBOLS_DIR, and an adb pull cache in order.
+  On Android, resolves .apk frames offline via apk_offset, or otherwise
+  searches BUILD_DIR, downloaded system symbols, and an adb pull cache in order.
 
   Args:
     binary_path: Binary path extracted from a stack frame.
@@ -451,9 +450,8 @@ def filter_binary_path(binary_path: str, apk_offset: int | None = None) -> str:
     if not lookup_subpath:
       return ''
     if binary_path.endswith('.apk'):
-      if apk_offset is None:
-        return ''
-      return resolve_apk_frame(binary_path, apk_offset)
+      return resolve_apk_frame(binary_path,
+                               apk_offset) if apk_offset is not None else ''
   else:
     lookup_subpath = binary_path
 
@@ -500,8 +498,7 @@ def resolve_apk_frame(binary_path: str, apk_offset: int) -> str:
   """Resolves an Android APK frame to a local binary in BUILD_DIR.
 
   Resolves frames in the target package's installed APK whose apk_offset points
-  to an uncompressed ELF entry found in BUILD_DIR, preferring unstripped build
-  libraries over stripped copies.
+  to an uncompressed ELF entry found in BUILD_DIR.
 
   Args:
     binary_path: Device APK path from the stack frame.
@@ -534,6 +531,6 @@ def resolve_apk_frame(binary_path: str, apk_offset: int) -> str:
   if local_binary_path:
     return local_binary_path
 
-  logs.error(f'Unable to find library {binary_path}!/{library_path} for '
-             'symbolization.')
+  logs.warning(
+      f'[Symbolization] Unable to find library {binary_path}!/{library_path}')
   return ''

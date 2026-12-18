@@ -748,10 +748,9 @@ class SymbolizationLoop:
       original_binary = binary
       if self.binary_path_filter:
         apk_offset = None
-        if environment.is_android() and binary.endswith('.apk'):
-          apk_offset_match = _APK_OFFSET_SUFFIX_REGEX.match(line)
-          if apk_offset_match:
-            apk_offset = int(apk_offset_match.group('offset'), base=16)
+        if environment.is_android() and binary.endswith('.apk') and \
+            (apk_offset_match := _APK_OFFSET_SUFFIX_REGEX.match(line)):
+          apk_offset = int(apk_offset_match.group('offset'), base=16)
         if apk_offset is not None:
           binary = self.binary_path_filter(binary, apk_offset)
         else:
@@ -782,13 +781,13 @@ class SymbolizationLoop:
     return symbolized_crash_stacktrace
 
 
-def filter_binary_path(binary_path, apk_offset=None):
+def filter_binary_path(binary_path: str, apk_offset: int | None = None) -> str:
   """Maps a stack-frame binary path to a local path for symbolization.
 
   Args:
-    binary_path: Binary path extracted from a stack frame.
+    binary_path: A binary's path, extracted from a stack frame.
     apk_offset: Optional byte offset into an Android APK from the frame's
-      "(offset 0x...)" tag.
+      "(offset 0x...)" suffix.
 
   Returns:
     Local binary path for symbolization, or '' if unresolved on Android or LKL.
