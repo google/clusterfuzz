@@ -376,6 +376,9 @@ def is_security_issue(crash_stacktrace, crash_type, crash_address):
   if crash_type in EXTERNAL_TOOL_SECURITY:
     return True
 
+  if crash_type.startswith('V8 sandbox violation'):
+    return True
+
   # No crash type, can't process.
   if not crash_type:
     return False
