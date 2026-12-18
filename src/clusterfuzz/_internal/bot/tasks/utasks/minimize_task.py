@@ -535,6 +535,14 @@ def utask_main(uworker_input: uworker_msg_pb2.Input):  # pylint: disable=no-memb
 
     logs.info(f'Starting minimization with overall {deadline}s timeout.')
 
+    if time.time() >= test_runner.deadline:
+      logs.info('Timed out before starting minimization phases.')
+      return uworker_msg_pb2.Output(  # pylint: disable=no-member
+          minimize_task_output=minimize_task_output,
+          error_type=uworker_msg_pb2.ErrorType.  # pylint: disable=no-member
+          MINIMIZE_DEADLINE_EXCEEDED_IN_MAIN_FILE_PHASE,
+          error_message='Timed out before starting minimization phases.')
+
     if should_attempt_phase(testcase, MinimizationPhase.GESTURES):
       logs.info('Starting gesture minimization phase.')
       gestures = minimize_gestures(test_runner, testcase)
@@ -554,17 +562,17 @@ def utask_main(uworker_input: uworker_msg_pb2.Input):  # pylint: disable=no-memb
       testcase.gestures = gestures
       del minimize_task_output.gestures[:]
       minimize_task_output.gestures.extend(gestures)
-      testcase.set_metadata('minimization_phase', MinimizationPhase.MAIN_FILE,
-                            False)
-      minimize_task_output.minimization_phase = MinimizationPhase.MAIN_FILE
 
-      if time.time() > test_runner.deadline:
+      if time.time() >= test_runner.deadline:
         logs.info('Timed out during gesture minimization.')
         return uworker_msg_pb2.Output(  # pylint: disable=no-member
             minimize_task_output=minimize_task_output,
-            error_type=uworker_msg_pb2.ErrorType.  # pylint: disable=no-member
-            MINIMIZE_DEADLINE_EXCEEDED_IN_MAIN_FILE_PHASE,
+            error_type=uworker_msg_pb2.ErrorType.MINIMIZE_DEADLINE_EXCEEDED,  # pylint: disable=no-member
             error_message='Timed out during gesture minimization.')
+
+      testcase.set_metadata('minimization_phase', MinimizationPhase.MAIN_FILE,
+                            False)
+      minimize_task_output.minimization_phase = MinimizationPhase.MAIN_FILE
 
       logs.info('Minimized gestures.')
 
@@ -785,12 +793,12 @@ def handle_minimize_crash_too_flaky(output):
 
 
 def handle_minimize_deadline_exceeded_in_main_file_phase(output):
-  """Reschedules the minimize task when the deadline is exceeded just before
-  starting the main file phase."""
+  """Reschedules the minimize task when the deadline is exceeded before
+  starting minimization phases."""
+  # TODO(ibarba): Add retry cap and backoff for zero-work timeouts.
   testcase = data_handler.get_testcase_by_id(output.uworker_input.testcase_id)
-  data_handler.update_testcase_comment(
-      testcase, data_types.TaskState.WIP,
-      'Timed out before even minimizing the main file. Retrying.')
+  data_handler.update_testcase_comment(testcase, data_types.TaskState.WIP,
+                                       '%s Retrying.' % output.error_message)
   tasks.add_task('minimize', output.uworker_input.testcase_id,
                  output.uworker_input.job_type)
 
