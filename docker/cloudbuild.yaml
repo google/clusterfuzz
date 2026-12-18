@@ -25,17 +25,6 @@ steps:
   - ${_GIT_HASH}
   - ${_PUSH_FLAG}
 - name: 'gcr.io/cloud-builders/docker'
-  id: 'Build Ubuntu 20.04'
-  waitFor: ['-']
-  entrypoint: bash
-  dir: 'docker'
-  args:
-  - -ex
-  - build.sh
-  - ubuntu-20-04
-  - ${_GIT_HASH}
-  - ${_PUSH_FLAG}
-- name: 'gcr.io/cloud-builders/docker'
   id: 'Build Ubuntu 24.04'
   waitFor: ['-']
   entrypoint: bash

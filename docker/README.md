@@ -21,20 +21,20 @@ The script builds all images defined in its configuration. You must specify the 
 # Usage: ./build.sh <ubuntu-version> [git-hash] [--no-push]
 ```
 
--   `<ubuntu-version>`: **(Required)** The Ubuntu version to build (e.g., `20.04`, `24.04`). The script will look for a corresponding `.Dockerfile` for each image.
+-   `<ubuntu-version>`: **(Required)** The version tag to build (e.g., `ubuntu-24-04`, `latest`). The script will look for a corresponding `.Dockerfile` for each image.
 -   `git-hash`: (Optional) A git hash to use for tagging the image. Defaults to the current `HEAD`.
 -   `--no-push`: (Optional) A flag to prevent the script from pushing the built images to the container registry. This is useful for local testing.
 
 ### Examples
 
-**1. Build all `ubuntu-24.04` images for local testing:**
+**1. Build all `ubuntu-24-04` images for local testing:**
 ```bash
 ./build.sh ubuntu-24-04 --no-push
 ```
 
-**2. Build and push all `ubuntu-20.04` images:**
+**2. Build and push all `ubuntu-24-04` images:**
 ```bash
-./build.sh ubuntu-20.04
+./build.sh ubuntu-24-04
 ```
 
 ## Manual Build (for a single image)
