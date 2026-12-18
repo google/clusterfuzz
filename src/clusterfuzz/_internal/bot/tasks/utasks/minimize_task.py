@@ -410,6 +410,14 @@ def utask_main(uworker_input: uworker_msg_pb2.Input):  # pylint: disable=no-memb
   with logs.testcase_log_context(
       testcase, testcase_manager.get_fuzz_target_from_input(uworker_input)):
     uworker_io.check_handling_testcase_safe(testcase)
+    deadline = tasks.get_task_completion_deadline()
+    if time.time() >= deadline:
+      logs.info('Timed out before starting minimization.')
+      return uworker_msg_pb2.Output(  # pylint: disable=no-member
+          error_type=uworker_msg_pb2.ErrorType.  # pylint: disable=no-member
+          MINIMIZE_DEADLINE_EXCEEDED_IN_MAIN_FILE_PHASE,
+          error_message='Timed out before starting minimization.')
+
     minimize_task_input = uworker_input.minimize_task_input
     # Setup testcase and its dependencies.
     file_list, testcase_file_path, uworker_error_output = setup.setup_testcase(
@@ -469,8 +477,6 @@ def utask_main(uworker_input: uworker_msg_pb2.Input):  # pylint: disable=no-memb
                             f'{additional_required_arguments}')
 
     input_directory = environment.get_value('FUZZ_INPUTS')
-    # Get deadline to finish this task.
-    deadline = tasks.get_task_completion_deadline()
     test_runner = TestRunner(testcase, testcase_file_path, file_list,
                              input_directory, app_arguments, required_arguments,
                              max_threads, deadline)
