@@ -998,3 +998,261 @@ class DarwinMixedArchSymbolizerReuseTest(unittest.TestCase):
         '0x100001000', '/build/universal.dylib', '0x1000')
     sym_arm64e.symbolize.assert_called_once_with(
         '0x100002000', '/build/universal.dylib', '0x2000')
+
+
+class ApkFrameResolverLoopTest(unittest.TestCase):
+  """Tests Android APK frame routing and offset parsing in SymbolizationLoop."""
+
+  def setUp(self):
+    helpers.patch(self, [
+        'clusterfuzz._internal.system.environment.is_android',
+    ])
+    self.mock.is_android.return_value = True
+
+  def test_apk_frame_with_offset_routes_through_binary_path_filter(self):
+    """Parses hex (offset 0x...) on Android and passes (binary, apk_offset) to
+    binary_path_filter."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = [
+        '0x00000050 in Foo::Bar() foo.cc:42'
+    ]
+    path_filter = mock.Mock(return_value='/build/libapp.so')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in Foo::Bar() foo.cc:42\n', output)
+    path_filter.assert_called_once_with('/data/app/com.example.app-1/base.apk',
+                                        0x1100)
+    self.mock.symbolize_address.assert_called_once_with(
+        loop, '0x00000050', '/build/libapp.so', '0x00000050', mock.ANY)
+
+  def test_apk_frame_with_unresolved_offset_passes_empty_binary_on_android(
+      self):
+    """When binary_path_filter returns '' for an unresolved Android APK offset,
+    symbolize_address receives '' instead of the raw device APK path."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = ['0x00000050 in']
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    path_filter = mock.Mock(return_value='')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in\n', output)
+    path_filter.assert_called_once_with(device_apk, 0x1100)
+    self.mock.symbolize_address.assert_called_once_with(loop, '0x00000050', '',
+                                                        '0x00000050', mock.ANY)
+
+  def test_apk_frame_with_metadata_before_offset_extracts_offset(self):
+    """Given parenthesized metadata such as (BuildId: abc) before (offset ...),
+    extracts the offset and passes it to binary_path_filter."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = [
+        '0x00000050 in Foo::Bar() foo.cc:42'
+    ]
+    path_filter = mock.Mock(return_value='/build/libapp.so')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (BuildId: abc) (offset 0x1100)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in Foo::Bar() foo.cc:42\n', output)
+    path_filter.assert_called_once_with('/data/app/com.example.app-1/base.apk',
+                                        0x1100)
+
+  def test_apk_frame_with_multiple_offset_groups_picks_first(self):
+    """Given two trailing (offset ...) groups, selects the first offset
+    left-to-right."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = [
+        '0x00000050 in Foo::Bar() foo.cc:42'
+    ]
+    path_filter = mock.Mock(return_value='/build/libapp.so')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100) (offset 0x2200)\n')
+
+    loop.process_stacktrace(stacktrace)
+
+    path_filter.assert_called_once_with('/data/app/com.example.app-1/base.apk',
+                                        0x1100)
+
+  def test_apk_frame_with_offset_embedded_in_path_does_not_pass_offset(self):
+    """Given a crafted binary path containing ') (offset 0x9999)' inside the
+    path itself, does not treat it as a trailing offset tag."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = ['0x00000050 in']
+    crafted_apk = '/data/app/foo) (offset 0x9999)/base.apk'
+    path_filter = mock.Mock(return_value='')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = f'    #0 0x00000050 ({crafted_apk}+0x00000050)\n'
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in\n', output)
+    path_filter.assert_called_once_with(crafted_apk)
+    self.mock.symbolize_address.assert_called_once_with(loop, '0x00000050', '',
+                                                        '0x00000050', mock.ANY)
+
+  def test_apk_frame_without_offset_calls_binary_path_filter_without_offset(
+      self):
+    """APK frames without (offset ...) call binary_path_filter with only the
+    binary path."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = ['0x2246a64a in']
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    path_filter = mock.Mock(return_value='')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x2246a64a (/data/app/com.example.app-1/base.apk+0x2246a64a)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x2246a64a in\n', output)
+    path_filter.assert_called_once_with(device_apk)
+    self.mock.symbolize_address.assert_called_once_with(loop, '0x2246a64a', '',
+                                                        '0x2246a64a', mock.ANY)
+
+  def test_apk_frame_with_no_binary_path_filter_skips_symbols_downloader(self):
+    """When binary_path_filter is None, Android APK frames do not invoke
+    symbols_downloader."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+        'clusterfuzz._internal.platforms.android.symbols_downloader.'
+        'filter_binary_path',
+        'clusterfuzz._internal.platforms.android.symbols_downloader.'
+        'resolve_apk_frame',
+    ])
+    self.mock.symbolize_address.return_value = ['0x00000050 in base.apk']
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=None)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in base.apk\n', output)
+    self.mock.filter_binary_path.assert_not_called()
+    self.mock.resolve_apk_frame.assert_not_called()
+    self.mock.symbolize_address.assert_called_once_with(
+        loop, '0x00000050', device_apk, '0x00000050', mock.ANY)
+
+  def test_crafted_quoted_apk_path_returns_empty_frame_without_symbolizer_io(
+      self):
+    """Routing a crafted quoted .apk path through
+    stack_symbolizer.filter_binary_path produces '#0 0x... in' without sending
+    the crafted path to llvm-symbolizer."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'LLVMSymbolizer.open_llvm_symbolizer',
+    ])
+    stack_symbolizer.symbolizers = {}
+    self.addCleanup(stack_symbolizer.symbolizers.clear)
+    mock_pipe = mock.Mock()
+    self.mock.open_llvm_symbolizer.return_value = mock_pipe
+    loop = stack_symbolizer.SymbolizationLoop(
+        binary_path_filter=stack_symbolizer.filter_binary_path)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/"bad".apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in\n', output)
+    mock_pipe.stdin.write.assert_not_called()
+
+  def test_non_apk_frame_uses_binary_path_filter_on_android(self):
+    """Non-APK frames on Android call binary_path_filter with only the path."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = ['0x00000050 in abort libc.c:10']
+    path_filter = mock.Mock(return_value='/symbols/libc.so')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = '    #0 0x00000050 (/system/lib64/libc.so+0x00000050)\n'
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in abort libc.c:10\n', output)
+    path_filter.assert_called_once_with('/system/lib64/libc.so')
+    self.mock.symbolize_address.assert_called_once_with(
+        loop, '0x00000050', '/symbols/libc.so', '0x00000050', mock.ANY)
+
+  def test_apk_member_frame_with_offset_uses_binary_path_filter_without_offset(
+      self):
+    """APK member frames (base.apk!libchrome.so) with (offset ...) call
+    binary_path_filter with only the member path."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = [
+        '0x00000050 in Foo::Bar() foo.cc:42'
+    ]
+    member_path = '/data/app/com.example.app-1/base.apk!libchrome.so'
+    path_filter = mock.Mock(return_value='/build/libchrome.so')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        f'    #0 0x00000050 ({member_path}+0x00000050) (offset 0x1100)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in Foo::Bar() foo.cc:42\n', output)
+    path_filter.assert_called_once_with(member_path)
+    self.mock.symbolize_address.assert_called_once_with(
+        loop, '0x00000050', '/build/libchrome.so', '0x00000050', mock.ANY)
+
+  def test_apk_frame_uses_binary_path_filter_without_offset_on_non_android(
+      self):
+    """Non-Android platforms do not extract APK offsets and call
+    binary_path_filter with only the path."""
+    self.mock.is_android.return_value = False
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+    ])
+    self.mock.symbolize_address.return_value = ['0x00000050 in base.apk']
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    path_filter = mock.Mock(return_value=device_apk)
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in base.apk\n', output)
+    path_filter.assert_called_once_with(device_apk)
+    self.mock.symbolize_address.assert_called_once_with(
+        loop, '0x00000050', device_apk, '0x00000050', mock.ANY)
