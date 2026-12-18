@@ -47,6 +47,8 @@ class FeatureFlags(Enum):
       'swarming_utask_main_queue_size_limit_mac_arm64')
   # TODO(b/516836939): Migrate feature flag to static config value.
   SWARMING_MAX_PENDING_TASKS = 'swarming_max_pending_tasks'
+  SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER = (
+      'swarming_non_fuzz_queue_limit_multiplier')
 
   ENABLE_FUZZ_FOR_BOTS = 'enable_fuzz_for_bots'
   STORAGE_THREADED_OPS_FUZZ_TARGETS = 'storage_threaded_ops_fuzz_targets'

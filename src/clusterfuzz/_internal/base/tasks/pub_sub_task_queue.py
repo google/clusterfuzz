@@ -14,6 +14,7 @@
 """Module for Pub/Sub task queue definitions."""
 
 from dataclasses import dataclass
+import math
 
 from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base.feature_flags import FeatureFlags
@@ -54,6 +55,9 @@ SWARMING_PREPROCESS_TARGET_SIZE_DEFAULT = 10
 
 # Default limit for the swarming utask main queue.
 SWARMING_UTASK_MAIN_QUEUE_LIMIT_DEFAULT = 25
+
+# Default multiplier giving Swarming non-fuzz tasks headroom above the fuzz cap.
+SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER_DEFAULT = 2.0
 
 PREPROCESS_QUEUE = PubSubTaskQueue(
     name=tasks.PREPROCESS_QUEUE,
@@ -152,3 +156,22 @@ def get_max_size_for_queue(default_size: int,
   if flag.enabled and flag.content is not None:
     return int(flag.content)
   return default_size
+
+
+def get_swarming_queue_limit(base_limit: int, command: str) -> int:
+  """Returns the queue limit for a Swarming task of |command|.
+
+  Fuzz tasks use |base_limit| directly. Non-fuzz tasks scale |base_limit| by
+  SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER (clamped to >= 1.0) so fuzz backlog
+  at |base_limit| still leaves headroom for non-fuzz tasks while still capping
+  runaway non-fuzz floods.
+  """
+  if command == 'fuzz':
+    return base_limit
+  flag = FeatureFlags.SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER
+  multiplier = SWARMING_NON_FUZZ_QUEUE_LIMIT_MULTIPLIER_DEFAULT
+  if flag.enabled and flag.content is not None:
+    value = float(flag.content)
+    if math.isfinite(value):
+      multiplier = max(1.0, value)
+  return int(base_limit * multiplier)
