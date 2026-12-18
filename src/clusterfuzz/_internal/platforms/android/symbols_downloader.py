@@ -467,6 +467,7 @@ def resolve_apk_frame(binary_path: str, apk_offset: int) -> str:
 
   Returns binary_path unchanged unless the frame is in PKG_NAME's installed APK
   and apk_offset is the start of an uncompressed ELF entry found in BUILD_DIR.
+  Prefers unstripped build libraries over stripped copies in BUILD_DIR.
 
   Args:
     binary_path: Device APK path from the stack frame.
@@ -491,11 +492,13 @@ def resolve_apk_frame(binary_path: str, apk_offset: int) -> str:
   if library_path is None:
     return binary_path
 
-  local_binary_path = utils.find_binary_path(
-      environment.get_value('BUILD_DIR'), library_path)
-  if not local_binary_path:
-    logs.error(f'Unable to find library {binary_path}!/{library_path} for '
-               'symbolization.')
-    return binary_path
+  build_directory = environment.get_value('BUILD_DIR')
+  if build_directory:
+    local_binary_path = _find_binary_in_build_dir(
+        build_directory, library_path, prefer_unstripped=True)
+    if local_binary_path:
+      return local_binary_path
 
-  return local_binary_path
+  logs.error(f'Unable to find library {binary_path}!/{library_path} for '
+             'symbolization.')
+  return binary_path
