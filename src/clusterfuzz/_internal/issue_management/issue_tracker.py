@@ -217,6 +217,11 @@ class Issue:
     """Whether the issue has no view restrictions (i.e. is public)."""
     return False
 
+  @property
+  def severity(self):
+    """Native severity name (e.g. 'high'), or None if unset or unsupported."""
+    return None
+
   # pylint: disable=unused-argument
   def apply_extension_fields(self, extension_fields):
     """Applies _ext_ prefixed extension fields to the issue."""

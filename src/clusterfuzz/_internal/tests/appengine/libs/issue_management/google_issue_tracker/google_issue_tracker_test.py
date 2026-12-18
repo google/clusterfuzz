@@ -198,6 +198,28 @@ class GoogleIssueTrackerTest(unittest.TestCase):
     issue = self.issue_tracker.get_issue(68828938)
     self.assertFalse(issue.is_unrestricted)
 
+  def test_severity_property(self):
+    """Test severity maps S0-S3 to names and treats S4/unset as None."""
+    cases = [
+        ('S0', 'critical'),
+        ('S1', 'high'),
+        ('S2', 'medium'),
+        ('S3', 'low'),
+        ('S4', None),
+        ('SEVERITY_UNSPECIFIED', None),
+        (None, None),
+    ]
+    for field_value, expected in cases:
+      with self.subTest(severity=field_value):
+        issue_data = copy.deepcopy(BASIC_ISSUE)
+        if field_value is None:
+          issue_data['issueState'].pop('severity', None)
+        else:
+          issue_data['issueState']['severity'] = field_value
+        self.client.issues().get().execute.return_value = issue_data
+        issue = self.issue_tracker.get_issue(68828938)
+        self.assertEqual(issue.severity, expected)
+
   def test_get_labels(self):
     """Test getting labels."""
     self.client.issues().get().execute.return_value = {
