@@ -20,9 +20,9 @@ import zipfile
 
 from clusterfuzz._internal.metrics import logs
 
-# ELF header magic bytes
+# ELF header identification bytes
 # (https://refspecs.linuxfoundation.org/elf/gabi4+/ch4.eheader.html).
-_ELF_MAGIC = b'\x7fELF'
+_ELF_HEADER = b'\x7fELF'
 
 # ZIP Local File Header signature and layout (section 4.3.7 of the PKWARE ZIP
 # specification, https://pkware.cachefly.net/webdocs/casestudies/APPNOTE.TXT):
@@ -80,12 +80,12 @@ def find_library_at_offset(apk_path: str, apk_offset: int) -> str | None:
     with open(apk_path, 'rb') as apk_file, zipfile.ZipFile(apk_file) as apk_zip:
       for entry in apk_zip.infolist():
         if (entry.compress_type != zipfile.ZIP_STORED or
-            entry.file_size < len(_ELF_MAGIC)):
+            entry.file_size < len(_ELF_HEADER)):
           continue
         payload_offset = _get_entry_payload_offset(apk_file, entry)
         if payload_offset == apk_offset:
           apk_file.seek(payload_offset)
-          if apk_file.read(len(_ELF_MAGIC)) == _ELF_MAGIC:
+          if apk_file.read(len(_ELF_HEADER)) == _ELF_HEADER:
             return entry.filename
           return None
   except (OSError, ValueError, zipfile.BadZipFile, struct.error) as e:
