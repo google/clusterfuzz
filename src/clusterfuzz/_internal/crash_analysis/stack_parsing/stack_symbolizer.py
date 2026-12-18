@@ -39,6 +39,8 @@ import threading
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.google_cloud_utils import storage
 from clusterfuzz._internal.metrics import logs
+from clusterfuzz._internal.platforms.android import \
+    constants as android_constants
 from clusterfuzz._internal.platforms.android import fetch_artifact
 from clusterfuzz._internal.platforms.android import settings
 from clusterfuzz._internal.platforms.android import symbols_downloader
@@ -63,6 +65,10 @@ symbolizers = {}
 # 0 0x7f6e35cf2e45  (/blah/foo.so+0x11fe45)
 STACK_TRACE_LINE_REGEX = re.compile(
     r'^( *#([0-9]+) *)(0x[0-9a-f]+) *\(([^+]*)\+(0x[0-9a-f]+)\)')
+# 0 0x00000050  (/data/app/com.example.app-1/base.apk+0x50) (offset 0x1100)
+_APK_OFFSET_SUFFIX_REGEX = re.compile(STACK_TRACE_LINE_REGEX.pattern +
+                                      r'(?:\s+\([^)]*\))*?\s+' +
+                                      android_constants.MMAP_OFFSET_PATTERN)
 # [    0.058680] #0 [<0x000000000062a66a>] print_address_description+0x6a/0x5c0
 STACK_TRACE_LINE_REGEX_LKL = re.compile(
     r'^\[ *\d+\.\d+\]( *#([0-9]+) *)\[\<([x0-9a-fA-F]+)\>\] *'
@@ -741,7 +747,14 @@ class SymbolizationLoop:
         self.frame_no = 0
       original_binary = binary
       if self.binary_path_filter:
-        binary = self.binary_path_filter(binary)
+        apk_offset = None
+        if environment.is_android() and binary.endswith('.apk') and \
+            (apk_offset_match := _APK_OFFSET_SUFFIX_REGEX.match(line)):
+          apk_offset = int(apk_offset_match.group('offset'), base=16)
+        if apk_offset is not None:
+          binary = self.binary_path_filter(binary, apk_offset)
+        else:
+          binary = self.binary_path_filter(binary)
       symbolized_line = self.symbolize_address(addr, binary, offset, arch)
       if not symbolized_line:
         if original_binary != binary:
@@ -768,10 +781,19 @@ class SymbolizationLoop:
     return symbolized_crash_stacktrace
 
 
-def filter_binary_path(binary_path):
-  """Filters binary path to provide a local copy."""
+def filter_binary_path(binary_path: str, apk_offset: int | None = None) -> str:
+  """Maps a stack-frame binary path to a local path for symbolization.
+
+  Args:
+    binary_path: A binary's path, extracted from a stack frame.
+    apk_offset: Optional byte offset into an Android APK from the frame's
+      "(offset 0x...)" suffix.
+
+  Returns:
+    Local binary path for symbolization, or '' if unresolved on Android or LKL.
+  """
   if environment.is_android() or environment.is_lkl_job():
-    return symbols_downloader.filter_binary_path(binary_path)
+    return symbols_downloader.filter_binary_path(binary_path, apk_offset)
 
   if environment.platform() == 'CHROMEOS':
     # FIXME: Add code to pull binaries from ChromeOS device.
