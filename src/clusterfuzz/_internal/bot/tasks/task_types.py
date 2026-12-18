@@ -250,7 +250,15 @@ class UTask(BaseUTask):
         command=command,
         job_type=job_type,
     )
-    tasks.add_utask_main(command, download_url, job_type, None, queue.name)
+    try:
+      tasks.add_utask_main(command, download_url, job_type, None, queue.name)
+    except errors.InvalidJobError as e:
+      original_job_name = (uworker_env or {}).get('ORIGINAL_JOB_NAME')
+      if original_job_name and original_job_name != job_type:
+        raise errors.Error(
+            f'Override job "{job_type}" no longer exists; retrying with '
+            f'original job "{original_job_name}".') from e
+      raise
 
   @logs.task_stage_context(logs.Stage.PREPROCESS)
   def preprocess(self, task_argument, job_type, uworker_env):
