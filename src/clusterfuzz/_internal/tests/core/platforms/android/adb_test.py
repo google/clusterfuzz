@@ -344,6 +344,35 @@ class ResetSafetyTest(unittest.TestCase):
     self.mock.run_command.assert_called_once_with('root')
     self.mock.run_shell_command.assert_called_once_with('recovery --wipe_data')
 
+  def test_resets_skip_emulator_actions_for_non_emulator_tcp_serials(self):
+    """Non-ANDROID_EMULATOR bots with host:port serials avoid wipe/restart_adb."""
+    cases = [
+        ('ANDROID', None, '192.168.1.10:5555'),
+        ('ANDROID', 'ANDROID_X86', '127.0.0.1:6520'),
+    ]
+    for os_override, queue_override, serial in cases:
+      with self.subTest(
+          os_override=os_override, queue_override=queue_override,
+          serial=serial):
+        self.mock.bad_state_reached.reset_mock()
+        self.mock.restart_adb.reset_mock()
+        self.mock.run_shell_command.reset_mock()
+        os.environ['OS_OVERRIDE'] = os_override
+        os.environ['ANDROID_SERIAL'] = serial
+        if queue_override is None:
+          os.environ.pop('QUEUE_OVERRIDE', None)
+        else:
+          os.environ['QUEUE_OVERRIDE'] = queue_override
+
+        with self.assertRaises(SystemExit):
+          adb.factory_reset()
+        self.mock.bad_state_reached.assert_called_once()
+        self.mock.run_shell_command.assert_not_called()
+
+        adb.hard_reset()
+        self.mock.restart_adb.assert_not_called()
+        self.mock.run_shell_command.assert_not_called()
+
 
 class CommandExecutionSafetyTest(unittest.TestCase):
   """Tests that host subprocess execution does not evaluate shell syntax."""

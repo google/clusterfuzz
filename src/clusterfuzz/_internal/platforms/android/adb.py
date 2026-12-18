@@ -226,6 +226,12 @@ def copy_to_cuttlefish(src_path, dest_path, timeout=None):
       timeout=timeout)
 
 
+def _is_virtual_emulator() -> bool:
+  """Return True for virtual ANDROID_EMULATOR bots, excluding Trusty."""
+  return (environment.is_android_emulator() and
+          environment.uses_virtual_android_connection())
+
+
 def factory_reset():
   """Reset device to factory state."""
   logs.info('reached factory_reset')
@@ -239,12 +245,13 @@ def factory_reset():
   # Reverting that can bring a device back to good state.
   revert_asan_device_setup_if_needed()
 
-  if not environment.uses_virtual_android_connection():
+  if not _is_virtual_emulator():
     # Don't factory reset physical devices (including Trusty phones sharing
-    # OS_OVERRIDE=ANDROID_EMULATOR): MASTER_CLEAR deletes the stored ADB keys
-    # (/data/misc/adb/adb_keys), leaving the phone "unauthorized" so no ADB
-    # command (including reflashing) works until someone accepts the prompt on
-    # the device. Exit instead, as for Cuttlefish above.
+    # OS_OVERRIDE=ANDROID_EMULATOR) or non-emulator setups: MASTER_CLEAR deletes
+    # the stored ADB keys (/data/misc/adb/adb_keys), leaving the phone
+    # "unauthorized" so no ADB command (including reflashing) works until
+    # someone accepts the prompt on the device. Exit instead, as for Cuttlefish
+    # above.
     bad_state_reached()
 
   run_as_root()
@@ -448,8 +455,8 @@ def hard_reset():
         timeout=RECOVERY_CMD_TIMEOUT,
         recover=False)
 
-  if environment.uses_virtual_android_connection():
-    logs.info('Virtual Android device detected.')
+  if _is_virtual_emulator():
+    logs.info('Virtual Android emulator detected.')
     restart_adb()
     state = get_device_state()
 
@@ -932,7 +939,7 @@ def wait_until_fully_booted():
     time.sleep(BOOT_WAIT_INTERVAL)
 
   factory_reset()
-  if environment.uses_virtual_android_connection():
+  if _is_virtual_emulator():
     # Device may be in recovery mode.
     hard_reset()
   logs.log_fatal_and_exit(
