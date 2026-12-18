@@ -14,7 +14,9 @@
 """Tests for Android APK offset resolution."""
 
 import os
+import struct
 import tempfile
+import types
 import unittest
 import zipfile
 
@@ -48,6 +50,8 @@ class ApkSymbolResolverTest(unittest.TestCase):
 
   def setUp(self):
     super().setUp()
+    apk_symbol_resolver.clear_cache()
+    self.addCleanup(apk_symbol_resolver.clear_cache)
     temp_dir = tempfile.TemporaryDirectory()
     self.addCleanup(temp_dir.cleanup)
     self.temp_dir = temp_dir.name
@@ -212,6 +216,57 @@ class ApkSymbolResolverTest(unittest.TestCase):
     self.assertIsNone(
         apk_symbol_resolver.find_library_at_offset(apk_path, 0xdeadbeef))
 
+  def test_skips_out_of_range_header_offsets(self):
+    """Skips entries whose header_offset is outside the APK file bounds."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      good_start = _add_apk_entry(apk_zip, 'lib/x86_64/libgood.so',
+                                  b'\x7fELF' + b'\x00' * 0x1000)
+
+    overflow_entry = zipfile.ZipInfo('lib/x86_64/liboverflow.so')
+    overflow_entry.compress_type = zipfile.ZIP_STORED
+    overflow_entry.file_size = 0x1000
+    overflow_entry.header_offset = 1 << 63
+
+    max_int64_entry = zipfile.ZipInfo('lib/x86_64/libmaxint64.so')
+    max_int64_entry.compress_type = zipfile.ZIP_STORED
+    max_int64_entry.file_size = 0x1000
+    max_int64_entry.header_offset = (1 << 63) - 1
+
+    orig_infolist = zipfile.ZipFile.infolist
+
+    def infolist_with_bad_entries(zip_file):
+      return [overflow_entry, max_int64_entry] + orig_infolist(zip_file)
+
+    test_helpers.patch(self, ['zipfile.ZipFile.infolist'])
+    self.mock.infolist.side_effect = infolist_with_bad_entries
+    self.assertEqual(
+        'lib/x86_64/libgood.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, good_start))
+
+  def test_keeps_first_entry_for_duplicate_offsets(self):
+    """When two entries share a payload offset, returns the first entry."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      first_start = _add_apk_entry(apk_zip, 'lib/x86_64/libfirst.so',
+                                   b'\x7fELF' + b'\x00' * 0x1000)
+
+    orig_infolist = zipfile.ZipFile.infolist
+
+    def infolist_with_duplicate(zip_file):
+      entries = orig_infolist(zip_file)
+      duplicate_entry = zipfile.ZipInfo('lib/x86_64/libsecond.so')
+      duplicate_entry.compress_type = zipfile.ZIP_STORED
+      duplicate_entry.file_size = entries[0].file_size
+      duplicate_entry.header_offset = entries[0].header_offset
+      return entries + [duplicate_entry]
+
+    test_helpers.patch(self, ['zipfile.ZipFile.infolist'])
+    self.mock.infolist.side_effect = infolist_with_duplicate
+    self.assertEqual(
+        'lib/x86_64/libfirst.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, first_start))
+
   def test_ignores_empty_directory_and_short_stored_entries(self):
     """Given a 0-byte directory entry and a 3-byte stored entry before an ELF,
     skips both short entries and resolves only the valid ELF entry."""
@@ -229,3 +284,288 @@ class ApkSymbolResolverTest(unittest.TestCase):
     self.assertEqual(
         'lib/x86_64/libapp.so',
         apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+
+  def test_caches_apk_index_across_multiple_offset_lookups(self):
+    """Opens and indexes an APK once across repeated hit and miss lookups."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      app_start = _add_apk_entry(apk_zip, 'lib/x86_64/libapp.so',
+                                 b'\x7fELF' + b'\x00' * 0x1000)
+      helper_start = _add_apk_entry(apk_zip, 'lib/x86_64/libhelper.so',
+                                    b'\x7fELF' + b'\x00' * 0x1000)
+
+    orig_zipfile = zipfile.ZipFile
+    test_helpers.patch(self, ['zipfile.ZipFile'])
+    self.mock.ZipFile.side_effect = orig_zipfile
+
+    self.assertEqual(
+        'lib/x86_64/libapp.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+    self.assertEqual(
+        'lib/x86_64/libhelper.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, helper_start))
+    self.assertIsNone(
+        apk_symbol_resolver.find_library_at_offset(apk_path, app_start + 0x100))
+    self.assertEqual(1, self.mock.ZipFile.call_count)
+
+  def test_invalidates_cache_when_apk_size_changes(self):
+    """Re-indexes the APK when its file size changes at the same mtime."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      first_start = _add_apk_entry(apk_zip, 'lib/x86_64/libapp.so',
+                                   b'\x7fELF' + b'\x00' * 0x1000)
+
+    self.assertEqual(
+        'lib/x86_64/libapp.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, first_start))
+    first_stat = os.stat(apk_path)
+
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      second_start = _add_apk_entry(apk_zip, 'lib/x86_64/libnew.so',
+                                    b'\x7fELF' + b'\x00' * 0x2000)
+    os.utime(apk_path, ns=(first_stat.st_atime_ns, first_stat.st_mtime_ns))
+
+    updated_stat = os.stat(apk_path)
+    self.assertEqual(first_stat.st_mtime_ns, updated_stat.st_mtime_ns)
+    self.assertNotEqual(first_stat.st_size, updated_stat.st_size)
+    self.assertEqual(
+        'lib/x86_64/libnew.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, second_start))
+
+  def test_invalidates_cache_when_apk_mtime_changes(self):
+    """Re-indexes the APK when its mtime changes at the same file size."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      first_start = _add_apk_entry(apk_zip, 'lib/x86_64/liba.so',
+                                   b'\x7fELF' + b'\x00' * 0x1000)
+
+    self.assertEqual(
+        'lib/x86_64/liba.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, first_start))
+    first_stat = os.stat(apk_path)
+
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      second_start = _add_apk_entry(apk_zip, 'lib/x86_64/libb.so',
+                                    b'\x7fELF' + b'\x00' * 0x1000)
+    os.utime(
+        apk_path,
+        ns=(first_stat.st_atime_ns, first_stat.st_mtime_ns + 1_000_000_000))
+
+    updated_stat = os.stat(apk_path)
+    self.assertEqual(first_stat.st_size, updated_stat.st_size)
+    self.assertNotEqual(first_stat.st_mtime_ns, updated_stat.st_mtime_ns)
+    self.assertEqual(
+        'lib/x86_64/libb.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, second_start))
+
+  def test_invalidates_cache_when_apk_is_replaced_with_same_size_and_mtime(
+      self):
+    """Re-indexes the APK when replaced with same size and restored mtime."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    replacement_path = os.path.join(self.temp_dir, 'replacement.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      first_start = _add_apk_entry(apk_zip, 'lib/x86_64/liba.so',
+                                   b'\x7fELF' + b'\x00' * 0x1000)
+    with zipfile.ZipFile(replacement_path, 'w') as apk_zip:
+      second_start = _add_apk_entry(apk_zip, 'lib/x86_64/libb.so',
+                                    b'\x7fELF' + b'\x00' * 0x1000)
+    self.assertEqual(first_start, second_start)
+
+    first_stat = os.stat(apk_path)
+    self.assertEqual(
+        'lib/x86_64/liba.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, first_start))
+
+    os.replace(replacement_path, apk_path)
+    os.utime(apk_path, ns=(first_stat.st_atime_ns, first_stat.st_mtime_ns))
+
+    updated_stat = os.stat(apk_path)
+    self.assertEqual(first_stat.st_size, updated_stat.st_size)
+    self.assertEqual(first_stat.st_mtime_ns, updated_stat.st_mtime_ns)
+    self.assertNotEqual(first_stat.st_ino, updated_stat.st_ino)
+    self.assertEqual(
+        'lib/x86_64/libb.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, second_start))
+
+  def test_invalidates_cache_when_any_stat_field_changes(self):
+    """Re-indexes the APK when any tracked stat field changes."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      app_start = _add_apk_entry(apk_zip, 'lib/x86_64/libapp.so',
+                                 b'\x7fELF' + b'\x00' * 0x1000)
+
+    base_fields = {
+        'st_size': os.path.getsize(apk_path),
+        'st_mtime_ns': 1,
+        'st_dev': 2,
+        'st_ino': 3,
+        'st_ctime_ns': 4,
+    }
+    orig_zipfile = zipfile.ZipFile
+    test_helpers.patch(self, ['os.stat', 'zipfile.ZipFile'])
+    self.mock.ZipFile.side_effect = orig_zipfile
+    self.mock.stat.return_value = types.SimpleNamespace(**base_fields)
+    self.assertEqual(
+        'lib/x86_64/libapp.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+    self.assertEqual(1, self.mock.ZipFile.call_count)
+
+    for expected_calls, field in enumerate(base_fields, start=2):
+      with self.subTest(field=field):
+        updated_fields = dict(base_fields)
+        updated_fields[field] += 1
+        self.mock.stat.return_value = types.SimpleNamespace(**updated_fields)
+        self.assertEqual(
+            'lib/x86_64/libapp.so',
+            apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+        self.assertEqual(expected_calls, self.mock.ZipFile.call_count)
+
+  def test_evicts_least_recently_used_apk_when_cache_is_full(self):
+    """Evicts the least recently used APK once cache capacity is exceeded."""
+    capacity = apk_symbol_resolver._APK_INDEX_CACHE_SIZE  # pylint: disable=protected-access
+    apks = []
+    for index in range(capacity + 1):
+      apk_path = os.path.join(self.temp_dir, f'app_{index}.apk')
+      lib_name = f'lib/x86_64/lib{index}.so'
+      with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+        lib_start = _add_apk_entry(apk_zip, lib_name,
+                                   b'\x7fELF' + b'\x00' * 0x1000)
+      apks.append((apk_path, lib_start, lib_name))
+
+    orig_zipfile = zipfile.ZipFile
+    test_helpers.patch(self, ['zipfile.ZipFile'])
+    self.mock.ZipFile.side_effect = orig_zipfile
+
+    for apk_path, lib_start, lib_name in apks[:capacity]:
+      self.assertEqual(
+          lib_name,
+          apk_symbol_resolver.find_library_at_offset(apk_path, lib_start))
+    self.assertEqual(capacity, self.mock.ZipFile.call_count)
+
+    # Refresh index 0 so index 1 becomes the least recently used entry.
+    first_path, first_start, first_name = apks[0]
+    self.assertEqual(
+        first_name,
+        apk_symbol_resolver.find_library_at_offset(first_path, first_start))
+    self.assertEqual(capacity, self.mock.ZipFile.call_count)
+
+    # Insert index == capacity, which should evict index 1 instead of index 0.
+    newest_path, newest_start, newest_name = apks[capacity]
+    self.assertEqual(
+        newest_name,
+        apk_symbol_resolver.find_library_at_offset(newest_path, newest_start))
+    self.assertEqual(capacity + 1, self.mock.ZipFile.call_count)
+
+    self.assertEqual(
+        first_name,
+        apk_symbol_resolver.find_library_at_offset(first_path, first_start))
+    self.assertEqual(capacity + 1, self.mock.ZipFile.call_count)
+
+    evicted_path, evicted_start, evicted_name = apks[1]
+    self.assertEqual(
+        evicted_name,
+        apk_symbol_resolver.find_library_at_offset(evicted_path, evicted_start))
+    self.assertEqual(capacity + 2, self.mock.ZipFile.call_count)
+
+  def test_does_not_cache_bad_zip_file_for_corrupt_apk(self):
+    """Does not cache BadZipFile so subsequent lookups retry parsing."""
+    corrupt_apk = os.path.join(self.temp_dir, 'corrupt.apk')
+    with open(corrupt_apk, 'wb') as apk_file:
+      apk_file.write(b'not a valid zip archive')
+
+    orig_zipfile = zipfile.ZipFile
+    test_helpers.patch(self, ['zipfile.ZipFile'])
+    self.mock.ZipFile.side_effect = orig_zipfile
+
+    self.assertIsNone(
+        apk_symbol_resolver.find_library_at_offset(corrupt_apk, 0))
+    self.assertIsNone(
+        apk_symbol_resolver.find_library_at_offset(corrupt_apk, 0))
+    self.assertEqual(2, self.mock.ZipFile.call_count)
+
+  def test_does_not_cache_apk_parsing_errors(self):
+    """Does not cache ValueError or struct.error so lookups retry parsing."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      app_start = _add_apk_entry(apk_zip, 'lib/x86_64/libapp.so',
+                                 b'\x7fELF' + b'\x00' * 0x1000)
+
+    test_helpers.patch(self, ['zipfile.ZipFile'])
+    for error_type in (ValueError, struct.error):
+      with self.subTest(error_type=error_type):
+        apk_symbol_resolver.clear_cache()
+        self.mock.ZipFile.reset_mock()
+        self.mock.ZipFile.side_effect = error_type('invalid archive')
+        self.assertIsNone(
+            apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+        self.assertIsNone(
+            apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+        self.assertEqual(2, self.mock.ZipFile.call_count)
+
+  def test_retries_after_zipfile_oserror(self):
+    """Retries indexing after a transient OSError on the first lookup."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      app_start = _add_apk_entry(apk_zip, 'lib/x86_64/libapp.so',
+                                 b'\x7fELF' + b'\x00' * 0x1000)
+
+    orig_zipfile = zipfile.ZipFile
+    test_helpers.patch(self, ['zipfile.ZipFile'])
+    self.mock.ZipFile.side_effect = OSError('temporary read error')
+
+    self.assertIsNone(
+        apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+    self.mock.ZipFile.side_effect = orig_zipfile
+    self.assertEqual(
+        'lib/x86_64/libapp.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, app_start))
+    self.assertEqual(2, self.mock.ZipFile.call_count)
+
+  def test_does_not_cache_oserror_during_entry_read(self):
+    """Retries without caching partial results after a mid-loop read OSError."""
+    apk_path = os.path.join(self.temp_dir, 'app.apk')
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      first_start = _add_apk_entry(apk_zip, 'lib/x86_64/liba.so',
+                                   b'\x7fELF' + b'\x00' * 0x1000)
+      second_start = _add_apk_entry(apk_zip, 'lib/x86_64/libb.so',
+                                    b'\x7fELF' + b'\x00' * 0x1000)
+
+    original_check = apk_symbol_resolver._has_elf_header_at_offset  # pylint: disable=protected-access
+    test_helpers.patch(
+        self, [('has_elf_header',
+                'clusterfuzz._internal.platforms.android.apk_symbol_resolver.'
+                '_has_elf_header_at_offset')])
+    self.mock.has_elf_header.side_effect = [
+        True,
+        OSError('temporary entry read error'),
+    ]
+
+    self.assertIsNone(
+        apk_symbol_resolver.find_library_at_offset(apk_path, first_start))
+    self.assertEqual(2, self.mock.has_elf_header.call_count)
+    self.mock.has_elf_header.side_effect = original_check
+    self.assertEqual(
+        'lib/x86_64/liba.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, first_start))
+    self.assertEqual(
+        'lib/x86_64/libb.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, second_start))
+
+  def test_returns_none_for_invalid_apk_path_with_null_byte(self):
+    """Returns None cleanly for paths that cause os.stat to raise ValueError."""
+    self.assertIsNone(
+        apk_symbol_resolver.find_library_at_offset('a\x00.apk', 0))
+
+  def test_resolves_apk_created_after_initial_missing_lookup(self):
+    """Resolves an APK that is created after an earlier missing-path lookup."""
+    apk_path = os.path.join(self.temp_dir, 'delayed.apk')
+
+    self.assertIsNone(apk_symbol_resolver.find_library_at_offset(apk_path, 0))
+
+    with zipfile.ZipFile(apk_path, 'w') as apk_zip:
+      delayed_start = _add_apk_entry(apk_zip, 'lib/x86_64/libdelayed.so',
+                                     b'\x7fELF' + b'\x00' * 0x1000)
+
+    self.assertEqual(
+        'lib/x86_64/libdelayed.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, delayed_start))
