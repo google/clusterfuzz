@@ -935,12 +935,17 @@ class ResolveApkFrameTest(unittest.TestCase):
 
   def test_falls_back_to_abi_subdir_when_unstripped_copy_is_absent(self):
     """When lib.unstripped/ and exe.unstripped/ exist in BUILD_DIR without
-    libapp.so, falls back to lib/x86_64/libapp.so."""
+    libapp.so, falls back to the matching ABI path lib/x86_64/libapp.so rather
+    than another ABI's copy."""
     apk_path = os.path.join(self.build_dir, 'apks', 'app.apk')
     os.makedirs(os.path.join(self.build_dir, 'lib.unstripped'), exist_ok=True)
     os.makedirs(os.path.join(self.build_dir, 'exe.unstripped'), exist_ok=True)
+    decoy_abi_so = os.path.join(self.build_dir, 'lib', 'arm64-v8a', 'libapp.so')
     abi_so = os.path.join(self.build_dir, 'lib', 'x86_64', 'libapp.so')
+    os.makedirs(os.path.dirname(decoy_abi_so), exist_ok=True)
     os.makedirs(os.path.dirname(abi_so), exist_ok=True)
+    with open(decoy_abi_so, 'wb'):
+      pass
     with open(abi_so, 'wb'):
       pass
 
@@ -1074,6 +1079,24 @@ class FilterBinaryPathApkTest(unittest.TestCase):
       result = symbols_downloader.filter_binary_path(device_apk, 0x5000)
 
     self.assertEqual(local_so, result)
+    mock_find.assert_called_once_with(apk_path, 0x5000)
+    self.mock.run_command.assert_not_called()
+
+  def test_unresolved_apk_with_offset_returns_empty_without_adb_pull(self):
+    """Given an Android .apk path whose offset does not resolve to an embedded
+    library, returns '' without invoking adb pull."""
+    apk_path = os.path.join(self.build_dir, 'apks', 'app.apk')
+    os.environ['APP_PATH'] = apk_path
+    device_apk = '/data/app/~~abc==/com.example.app-XYZ==/base.apk'
+
+    with mock.patch.object(
+        apk_symbol_resolver,
+        'find_library_at_offset',
+        autospec=True,
+        return_value=None) as mock_find:
+      result = symbols_downloader.filter_binary_path(device_apk, 0x5000)
+
+    self.assertEqual('', result)
     mock_find.assert_called_once_with(apk_path, 0x5000)
     self.mock.run_command.assert_not_called()
 

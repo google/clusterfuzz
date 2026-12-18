@@ -1029,6 +1029,31 @@ class ApkFrameResolverLoopTest(unittest.TestCase):
 
   @mock.patch.object(
       stack_symbolizer.environment, 'is_android', return_value=True)
+  def test_apk_frame_with_unresolved_offset_passes_empty_binary_on_android(
+      self, _):
+    """When binary_path_filter returns '' for an unresolved Android APK offset,
+    symbolize_address receives '' instead of the raw device APK path."""
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    path_filter = mock.Mock(return_value='')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        '    #0 0x00000050 (/data/app/com.example.app-1/base.apk+0x00000050)'
+        ' (offset 0x1100)\n')
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x00000050 in']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in\n', output)
+    path_filter.assert_called_once_with(device_apk, 0x1100)
+    mock_symbolize.assert_called_once_with('0x00000050', '', '0x00000050',
+                                           mock.ANY)
+
+  @mock.patch.object(
+      stack_symbolizer.environment, 'is_android', return_value=True)
   def test_apk_frame_with_metadata_before_offset_extracts_offset(self, _):
     """Given parenthesized metadata such as (BuildId: abc) before (offset ...),
     extracts the offset and passes it to binary_path_filter."""
@@ -1188,6 +1213,30 @@ class ApkFrameResolverLoopTest(unittest.TestCase):
     self.assertEqual('    #0 0x00000050 in abort libc.c:10\n', output)
     path_filter.assert_called_once_with('/system/lib64/libc.so')
     mock_symbolize.assert_called_once_with('0x00000050', '/symbols/libc.so',
+                                           '0x00000050', mock.ANY)
+
+  @mock.patch.object(
+      stack_symbolizer.environment, 'is_android', return_value=True)
+  def test_apk_member_frame_with_offset_uses_binary_path_filter_without_offset(
+      self, _):
+    """APK member frames (base.apk!libchrome.so) with (offset ...) call
+    binary_path_filter with only the member path."""
+    member_path = '/data/app/com.example.app-1/base.apk!libchrome.so'
+    path_filter = mock.Mock(return_value='/build/libchrome.so')
+    loop = stack_symbolizer.SymbolizationLoop(binary_path_filter=path_filter)
+    stacktrace = (
+        f'    #0 0x00000050 ({member_path}+0x00000050) (offset 0x1100)\n')
+
+    with mock.patch.object(
+        loop,
+        'symbolize_address',
+        autospec=True,
+        return_value=['0x00000050 in Foo::Bar() foo.cc:42']) as mock_symbolize:
+      output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in Foo::Bar() foo.cc:42\n', output)
+    path_filter.assert_called_once_with(member_path)
+    mock_symbolize.assert_called_once_with('0x00000050', '/build/libchrome.so',
                                            '0x00000050', mock.ANY)
 
   @mock.patch.object(
