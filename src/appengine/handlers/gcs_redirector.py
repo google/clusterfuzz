@@ -25,6 +25,7 @@ class Handler(base_handler.Handler):
   """Gcs redirector."""
 
   @handler.get(handler.HTML)
+  @handler.check_user_access(need_privileged_access=False)
   def get(self):
     """Handle a get request."""
     gcs_path = request.args.get('path', '')
