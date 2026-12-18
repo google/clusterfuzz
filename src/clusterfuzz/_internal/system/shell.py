@@ -483,13 +483,19 @@ def remove_directory(directory, recreate=False, ignore_errors=False):
             'Failed to remove directory %s failed because %s with %s failed. %s'
             % (directory, func, path, error_message))
 
-  # Try the os-specific deletion commands first. This helps to overcome issues
-  # with unicode filename handling.
+  # Try a fast first pass to delete the directory. This helps to overcome issues
+  # with unicode filename handling. No shell is involved on any platform, so the
+  # directory path is never interpreted as shell syntax. Windows does not use
+  # |rd| since it is a cmd.exe builtin, and cmd.exe re-parses its arguments.
   if os.path.exists(directory):
     if environment.platform() == 'WINDOWS':
-      os.system('rd /s /q "%s" > nul 2>&1' % directory)
+      shutil.rmtree(directory, ignore_errors=True)
     else:
-      os.system('rm -rf "%s" > /dev/null 2>&1' % directory)
+      subprocess.run(
+          ['rm', '-rf', '--', directory],
+          stdout=subprocess.DEVNULL,
+          stderr=subprocess.DEVNULL,
+          check=False)
 
   if os.path.exists(directory):
     # If the directory still exists after using native OS delete commands, then
