@@ -66,7 +66,8 @@ symbolizers = {}
 STACK_TRACE_LINE_REGEX = re.compile(
     r'^( *#([0-9]+) *)(0x[0-9a-f]+) *\(([^+]*)\+(0x[0-9a-f]+)\)')
 # 0 0x00000050  (/data/app/com.example.app-1/base.apk+0x50) (offset 0x1100)
-_APK_OFFSET_SUFFIX_REGEX = re.compile(r'\)\s+' +
+_APK_OFFSET_SUFFIX_REGEX = re.compile(STACK_TRACE_LINE_REGEX.pattern +
+                                      r'(?:\s+\([^)]*\))*?\s+' +
                                       android_constants.MMAP_OFFSET_PATTERN)
 # [    0.058680] #0 [<0x000000000062a66a>] print_address_description+0x6a/0x5c0
 STACK_TRACE_LINE_REGEX_LKL = re.compile(
@@ -745,18 +746,16 @@ class SymbolizationLoop:
         # Assume that frame #0 is the first frame of new stack trace.
         self.frame_no = 0
       original_binary = binary
-      if environment.is_android() and binary.endswith('.apk'):
-        # Android can mmap native binaries directly from an APK and emit frames
-        # like "(.../base.apk+0x50) (offset 0x1100)". llvm-symbolizer cannot
-        # read APKs, so map the APK offset to the matching local binary instead
-        # of calling binary_path_filter (which would adb-pull the whole APK).
-        # If there is no offset suffix, keep the frame path as-is.
-        apk_offset_match = _APK_OFFSET_SUFFIX_REGEX.search(line)
-        if apk_offset_match:
-          apk_offset = int(apk_offset_match.group('offset'), base=16)
-          binary = symbols_downloader.resolve_apk_frame(binary, apk_offset)
-      elif self.binary_path_filter:
-        binary = self.binary_path_filter(binary)
+      if self.binary_path_filter:
+        apk_offset = None
+        if environment.is_android() and binary.endswith('.apk'):
+          apk_offset_match = _APK_OFFSET_SUFFIX_REGEX.match(line)
+          if apk_offset_match:
+            apk_offset = int(apk_offset_match.group('offset'), base=16)
+        if apk_offset is not None:
+          binary = self.binary_path_filter(binary, apk_offset)
+        else:
+          binary = self.binary_path_filter(binary)
       symbolized_line = self.symbolize_address(addr, binary, offset, arch)
       if not symbolized_line:
         if original_binary != binary:
@@ -783,10 +782,19 @@ class SymbolizationLoop:
     return symbolized_crash_stacktrace
 
 
-def filter_binary_path(binary_path):
-  """Filters binary path to provide a local copy."""
+def filter_binary_path(binary_path, apk_offset=None):
+  """Maps a stack-frame binary path to a local path for symbolization.
+
+  Args:
+    binary_path: Binary path extracted from a stack frame.
+    apk_offset: Optional byte offset into an Android APK from the frame's
+      "(offset 0x...)" tag.
+
+  Returns:
+    Local binary path for symbolization, or '' if unresolved on Android or LKL.
+  """
   if environment.is_android() or environment.is_lkl_job():
-    return symbols_downloader.filter_binary_path(binary_path)
+    return symbols_downloader.filter_binary_path(binary_path, apk_offset)
 
   if environment.platform() == 'CHROMEOS':
     # FIXME: Add code to pull binaries from ChromeOS device.
