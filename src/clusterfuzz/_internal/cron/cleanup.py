@@ -936,9 +936,9 @@ def _get_severity_from_labels(security_severity_label, labels):
 
 def _update_issue_security_severity_and_get_comment(policy, testcase, issue):
   """Apply a new security severity label if none exists on issue already
-  and return a comment on this addition. If a label already exists and does
-  not match security severity label on issue, then just return a comment on
-  what the recommended severity is."""
+  (checking both labels and the native severity field) and return a comment on
+  this addition. If a severity already exists and does not match the testcase's
+  security severity, return a comment on what the recommended severity is."""
   security_severity_label = policy.label('security_severity')
   if not security_severity_label:
     return ''
@@ -948,6 +948,8 @@ def _update_issue_security_severity_and_get_comment(policy, testcase, issue):
 
   issue_severity = _get_severity_from_labels(security_severity_label,
                                              issue.labels)
+  if issue_severity == data_types.SecuritySeverity.MISSING and issue.severity:
+    issue_severity = severity_analyzer.string_to_severity(issue.severity)
 
   recommended_severity = issue_filer.apply_substitutions(
       policy, security_severity_label, testcase)
