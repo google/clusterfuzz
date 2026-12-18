@@ -946,3 +946,39 @@ class ProcessCommandImplTaskDurationTest(unittest.TestCase):
         is_command_override=False)
     local_env = self.mock.run_command.call_args[0][3]
     self.assertEqual('43200', local_env['TASK_LEASE_SECONDS'])
+
+
+class CleanupTaskStateTest(unittest.TestCase):
+  """Tests for cleanup_task_state."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.python_gc',
+        'clusterfuzz._internal.fuzzing.leak_blacklist.clear_local_blacklist_if_exists',
+        'clusterfuzz._internal.platforms.android.apk_symbol_resolver.clear_cache',
+        'clusterfuzz._internal.system.environment.reset_current_memory_tool_options',
+        'clusterfuzz._internal.system.process_handler.cleanup_stale_processes',
+        'clusterfuzz._internal.system.shell.clear_build_urls_directory',
+        'clusterfuzz._internal.system.shell.clear_crash_stacktraces_directory',
+        'clusterfuzz._internal.system.shell.clear_device_temp_directories',
+        'clusterfuzz._internal.system.shell.clear_system_temp_directory',
+        'clusterfuzz._internal.system.shell.clear_temp_directory',
+        'clusterfuzz._internal.system.shell.clear_testcase_directories',
+    ])
+
+  def test_clears_apk_symbol_resolver_cache_on_non_tworker(self):
+    """Clears the APK symbol resolver cache on non-tworker bots."""
+    os.environ.pop('TWORKER', None)
+
+    commands.cleanup_task_state()
+
+    self.mock.clear_cache.assert_called_once_with()
+
+  def test_does_not_clear_apk_symbol_resolver_cache_on_tworker(self):
+    """Skips cleanup, including APK cache clearing, on tworker bots."""
+    os.environ['TWORKER'] = 'True'
+
+    commands.cleanup_task_state()
+
+    self.mock.clear_cache.assert_not_called()

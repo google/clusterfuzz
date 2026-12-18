@@ -27,6 +27,7 @@ from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.bot.tasks import utasks
 from clusterfuzz._internal.bot.tasks.utasks import analyze_task
+from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.google_cloud_utils import storage
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import monitor
@@ -473,6 +474,73 @@ class UworkerMainTest(unittest.TestCase):
     self.assertEqual([None], observed_expirations)
     self.assertIsNone(
         environment.get_value('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'))
+
+  def test_uworker_main_clears_apk_symbol_resolver_cache(self):
+    """Clears the APK symbol resolver cache after uworker_main succeeds."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.apk_symbol_resolver.clear_cache',
+    ])
+    self.mock.is_running_on_swarming.return_value = False
+    self.mock.download_and_deserialize_uworker_input.return_value = (
+        uworker_msg_pb2.Input(
+            job_type='job_type-value',
+            uworker_env=self.UWORKER_ENV,
+            uworker_output_upload_url=self.UWORKER_OUTPUT_UPLOAD_URL))
+    self.module.utask_main.return_value = uworker_msg_pb2.Output(
+        crash_time=70.1)
+
+    utasks.uworker_main('http://input')
+
+    self.mock.clear_cache.assert_called_once_with()
+
+  def test_uworker_main_clears_apk_symbol_resolver_cache_on_exception(self):
+    """Clears the APK symbol resolver cache when uworker_main raises."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.apk_symbol_resolver.clear_cache',
+    ])
+    self.mock.is_running_on_swarming.return_value = False
+    self.mock.download_and_deserialize_uworker_input.return_value = (
+        uworker_msg_pb2.Input(
+            job_type='job_type-value',
+            uworker_env=self.UWORKER_ENV,
+            uworker_output_upload_url=self.UWORKER_OUTPUT_UPLOAD_URL))
+    self.module.utask_main.side_effect = RuntimeError('utask_main failed')
+
+    with self.assertRaises(RuntimeError):
+      utasks.uworker_main('http://input')
+
+    self.mock.clear_cache.assert_called_once_with()
+
+  def test_uworker_main_no_io_clears_apk_symbol_resolver_cache(self):
+    """Clears the APK symbol resolver cache after uworker_main_no_io runs."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.apk_symbol_resolver.clear_cache',
+    ])
+    serialized_input = uworker_io.serialize_uworker_input(
+        uworker_msg_pb2.Input(
+            job_type='job_type-value', uworker_env=self.UWORKER_ENV))
+    self.module.utask_main.return_value = uworker_msg_pb2.Output(
+        crash_time=70.1)
+
+    utasks.uworker_main_no_io(self.module, serialized_input)
+
+    self.mock.clear_cache.assert_called_once_with()
+
+  def test_uworker_main_no_io_clears_apk_symbol_resolver_cache_on_exception(
+      self):
+    """Clears the APK symbol resolver cache when uworker_main_no_io raises."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.apk_symbol_resolver.clear_cache',
+    ])
+    serialized_input = uworker_io.serialize_uworker_input(
+        uworker_msg_pb2.Input(
+            job_type='job_type-value', uworker_env=self.UWORKER_ENV))
+    self.module.utask_main.side_effect = RuntimeError('utask_main failed')
+
+    with self.assertRaises(RuntimeError):
+      utasks.uworker_main_no_io(self.module, serialized_input)
+
+    self.mock.clear_cache.assert_called_once_with()
 
 
 class GetUtaskModuleTest(unittest.TestCase):
