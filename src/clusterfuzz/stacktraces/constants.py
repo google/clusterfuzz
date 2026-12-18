@@ -28,6 +28,7 @@ JNI_ERROR_STRING = r'JNI DETECTED ERROR IN APPLICATION:'
 GOOGLE_LOG_FATAL_PREFIX = r'^F\d{4}\s+\d{2}:\d{2}:\d{2}\.\d+\s+\d+\s+(.*):\d+\]'
 
 # Compiled regular expressions.
+ANSI_ESCAPE_REGEX = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 ANDROID_ABORT_REGEX = re.compile(r'^Abort message: (.*)')
 ANDROID_FATAL_EXCEPTION_REGEX = re.compile(r'.*FATAL EXCEPTION.*:')
 ANDROID_KERNEL_ERROR_REGEX = re.compile(
@@ -61,7 +62,8 @@ ASAN_REGEX = re.compile(
     r'.*ERROR: (HWAddressSanitizer|AddressSanitizer)[: ]*[ ]*([^(:;]+)')
 ASSERT_REGEX = re.compile(
     r'(?:\[.*?\]|.*\.(?:%s):.*)?' % ('|'.join(C_CPP_EXTENSIONS)) +
-    r'\s*(?:ASSERT(?:ION)? FAIL(?:URE|ED)|panic): (.*)', re.IGNORECASE)
+    r'\s*(?:(?:DEBUG )?ASSERT(?:ION)? FAIL(?:URE|ED)'
+    r'(?:\s+at\s+\([^)]+\))?|panic): (.*)', re.IGNORECASE)
 ASSERT_REGEX_GOOGLE = re.compile(GOOGLE_LOG_FATAL_PREFIX +
                                  r'.*assertion failed at\s.*\sin\s*.*: (.*)')
 ASSERT_REGEX_GLIBC = re.compile(
@@ -205,6 +207,14 @@ RUNTIME_ERROR_REGEX = re.compile(r'#\s*Runtime error in (.*)')
 RUNTIME_ERROR_LINE_REGEX = re.compile(r'#\s*Runtime error in (.*), line [0-9]+')
 RUST_ASSERT_REGEX = re.compile(r'thread\s.*\spanicked at \'([^\']*)',
                                re.IGNORECASE)
+# Rust 1.73+ prints panics across two lines:
+#   thread '<name>' [(<tid>)] panicked at <file>:<line>:<col>:
+#   <panic message>
+RUST_ASSERT_MULTILINE_REGEX = re.compile(
+    r'^\s*thread\s+\'[^\']*\'(?:\s+\(\d+\))?\s+panicked at\s+'
+    r'(?![\'"]).+:\d+:\d+:\s*$', re.IGNORECASE)
+RUST_ASSERT_MESSAGE_REGEX = re.compile(
+    r'^\s*(?!stack backtrace:\s*$|note: run with )(\S.*)$')
 SAN_ABRT_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: ABRT ')
 SAN_BREAKPOINT_REGEX = re.compile(r'.*[a-zA-Z]Sanitizer: breakpoint ')
 SAN_CHECK_FAILURE_REGEX = re.compile(
@@ -508,6 +518,9 @@ STACK_FRAME_IGNORE_REGEXES = [
     r'^check_memory_region',
     r'^common_exit',
     r'^core::fmt::write',
+    r'^core::io::write::Write::write_fmt',
+    r'^core::option::(?:expect|unwrap)_failed',
+    r'^core::result::unwrap_failed',
     r'^delete',
     r'^demangling_terminate_handler',
     r'^dump_backtrace',
@@ -541,7 +554,8 @@ STACK_FRAME_IGNORE_REGEXES = [
     r'^std::io::Write::write_fmt',
     r'^std::panic',
     r'^std::process::abort',
-    r'^std::sys::unix::abort',
+    r'^std::rt::__rust_abort',
+    r'^std::sys::(?:pal::[^:]+::|unix::)abort',
     r'^std::sys::backtrace',
     r'^std::sys_common::backtrace',
     r'^__rust_start_panic',
@@ -602,6 +616,8 @@ STACK_FRAME_IGNORE_REGEXES = [
     r'.*/libc\+\+',
     r'.*/libc/',
     r'.*/llvm\-build/',
+    (r'.*\bcompiler-rt/lib/(?:asan|fuzzer|hwasan|lsan|msan|sanitizer_common|'
+     r'scudo|tsan|ubsan)/'),
     r'.*/minkernel/crts/',
     r'.*/sanitizer_common/',
     r'.*/tcmalloc/',
@@ -636,6 +652,8 @@ STACK_FRAME_IGNORE_REGEXES = [
     r'^CrashTrampolineAsm',
     r'^libc_io_functions_not_implemented_use_fdio_instead',
     r'^<libclang_rt.asan.so>',
+    r'^__fuchsia_user_libc[^:]*::__abort_impl__',
+    r'^__fuchsia_user_libc[^:]*::__libc_start_main',
     r'^__zx_panic',
     r'^syslog::LogMessage',
 

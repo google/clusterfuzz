@@ -1,0 +1,20 @@
+=================================================================
+[38;5;1m[1m[31mERROR: AddressSanitizer: heap-use-after-free on address 0x28c64723be20 at pc 0x20793bbae609 bp 0x2243fb0d5a00 sp 0x2243[m
+fb0d59f8[m
+[1m[0m[1m[34mREAD of size 8 at 0x28c64723be20 thread T1 (input_processing_thread_)[1m[0m[m
+SCARINESS: 51 (8-byte-read-heap-use-after-free)[m
+   #0    0x000020793bbae608 in CodecBuffer::base(const CodecBuffer*) ../../src/media/lib/codec_impl/codec_buffer.cc:108 <<application>>+0xd2608[m
+   #1    0x000021114592f8de in UnwindImpl() compiler-rt/lib/asan/asan_stack.cpp:77 <libclang_rt.asan.so>+0x6c8de[m
+   #2.1  0x000021114591a1cf in Unwind() compiler-rt/lib/sanitizer_common/sanitizer_stacktrace.h:131 <libclang_rt.asan.so>+0x571cf[m
+   #2    0x000021114591a1cf in Print() compiler-rt/lib/asan/asan_errors.cpp:702 <libclang_rt.asan.so>+0x571cf[m
+   #3    0x000021114592825f in ~ScopedInErrorReport() compiler-rt/lib/asan/asan_report.cpp:172 <libclang_rt.asan.so>+0x6525f[m
+   #4    0x000021114592b991 in ReportGenericError() compiler-rt/lib/asan/asan_report.cpp:537 <libclang_rt.asan.so>+0x68991[m
+   #5    0x000021114592d325 in __asan_report_load8 compiler-rt/lib/asan/asan_rtl.cpp:145 <libclang_rt.asan.so>+0x6a325[m
+   #6    0x000020793bbae608 in CodecBuffer::base(const CodecBuffer*) ../../src/media/lib/codec_impl/codec_buffer.cc:108 <<application>>+0xd2608[m
+   #7    0x000020793bb5ca5f in BufferPool::AllocateBuffer(BufferPool*, size_t) ../../src/media/codec/codecs/vaapi/buffer_pool.cc:21 <<application>>+0x80a5f[m
+   #8    0x000020793bb763e9 in TiledBufferManager::GetDPBSurface(TiledBufferManager*) ../../src/media/codec/codecs/vaapi/codec_adapter_vaapi_decoder.cc:509 <<application>>+0x9a3e9[m
+[1m[32m0x28c64723be20 is located 288 bytes inside of 336-byte region [0x28c64723bd00,0x28c64723be50)[m
+[1m[0m[1m[35mfreed by thread T1 (input_processing_thread_) here:[1m[0m[m
+   #0    0x0000211145934e12 in operator delete() compiler-rt/lib/asan/asan_new_delete.cpp:190 <libclang_rt.asan.so>+0x71e12[m
+SUMMARY: AddressSanitizer: heap-use-after-free    #0    0x000020793bbae608 in CodecBuffer::base(const CodecBuffer*) ../../src/media/lib/codec_impl/codec_buffer.cc:108 <<application>>+0xd2608[m
+ABORTING[m

@@ -1,0 +1,19 @@
+Running: data/test_input
+ASSERT FAILED at (../../src/media/codec/codecs/vaapi/codec_adapter_vaapi_decoder.cc:183): buffer->size() >= total_plane_size
+==1686415== ERROR: libFuzzer: deadly signal
+NOTE: libFuzzer has rudimentary signal handlers.
+      Combine libFuzzer with AddressSanitizer or similar for better crash reports.
+SUMMARY: libFuzzer: deadly signal
+   #0    0x0000204d3bcee901 in __sanitizer_print_stack_trace() compiler-rt/lib/asan/asan_stack.cpp:87 <libclang_rt.asan.so>+0x6b901[m
+   #1    0x0000204d3bcee8ae in UnwindImpl() compiler-rt/lib/asan/asan_stack.cpp:77 <libclang_rt.asan.so>+0x6b8ae[m
+   #2.1  0x0000204d3bcee92e in Unwind() compiler-rt/lib/sanitizer_common/sanitizer_stacktrace.h:131 <libclang_rt.asan.so>+0x6b92e[m
+   #2    0x0000204d3bcee92e in __sanitizer_print_stack_trace() compiler-rt/lib/asan/asan_stack.cpp:87 <libclang_rt.asan.so>+0x6b92e[m
+   #3    0x00002041acdb73a8 in PrintStackTrace() compiler-rt/lib/fuzzer/FuzzerUtil.cpp:210 <<application>>+0x2963a8[m
+   #4    0x00002041acd9a6f3 in fuzzer::Fuzzer::CrashCallback() compiler-rt/lib/fuzzer/FuzzerLoop.cpp:231 <<application>>+0x2796f3[m
+   #5    0x00002041acdb75d8 in fuzzer::(anonymous namespace)::StaticCrashHandler() compiler-rt/lib/fuzzer/FuzzerUtilFuchsia.cpp:204 <<application>>+0x2965d8[m
+   #6    0x00002041acdb75c3 in CrashTrampolineAsm <<application>>+0x2965c3[m
+   #7    0x0000416096e79d1f in __fuchsia_user_libc_asan::__abort_impl__() ../../sdk/lib/c/stdlib/abort.cc:13 <libc.so>+0x97d1f[m
+   #8    0x0000416096e8e78f in __zx_panic(const char*) ../../sdk/lib/zircon-assert/zx_panic_libc.cc:59 <libc.so>+0xac78f[m
+   #9    0x00002041acbc65b5 in LinearBufferManager::ProcessOutputSurface(LinearBufferManager*, scoped_refptr<VASurface>) ../../src/media/codec/codecs/vaapi/codec_adapter_vaapi_decoder.cc:181 <<application>>+0xa55b5[m
+   #10   0x00002041acbb2ded in CodecAdapterVaApiDecoder::ProcessOutput(CodecAdapterVaApiDecoder*, scoped_refptr<VASurface>, int) ../../src/media/codec/codecs/vaapi/codec_adapter_vaapi_decoder.cc:1521 <<application>>+0x91ded[m
+   #11   0x00002041acbe519c in VP9Accelerator::OutputPicture(VP9Accelerator*, scoped_refptr<media::VP9Picture>) ../../src/media/codec/codecs/vaapi/vp9_accelerator.cc:211 <<application>>+0xc419c[m
