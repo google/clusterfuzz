@@ -16,10 +16,10 @@
 import os
 import tempfile
 import unittest
-from unittest import mock
 import zipfile
 
 from clusterfuzz._internal.platforms.android import apk_symbol_resolver
+from clusterfuzz._internal.tests.test_libs import helpers as test_helpers
 
 
 def _add_apk_entry(
@@ -204,13 +204,13 @@ class ApkSymbolResolverTest(unittest.TestCase):
     def infolist_with_bad_entries(zip_file):
       return [negative_entry, truncated_entry] + orig_infolist(zip_file)
 
-    with mock.patch.object(zipfile.ZipFile, 'infolist',
-                           infolist_with_bad_entries):
-      self.assertEqual(
-          'lib/x86_64/libgood.so',
-          apk_symbol_resolver.find_library_at_offset(apk_path, good_start))
-      self.assertIsNone(
-          apk_symbol_resolver.find_library_at_offset(apk_path, 0xdeadbeef))
+    test_helpers.patch(self, ['zipfile.ZipFile.infolist'])
+    self.mock.infolist.side_effect = infolist_with_bad_entries
+    self.assertEqual(
+        'lib/x86_64/libgood.so',
+        apk_symbol_resolver.find_library_at_offset(apk_path, good_start))
+    self.assertIsNone(
+        apk_symbol_resolver.find_library_at_offset(apk_path, 0xdeadbeef))
 
   def test_ignores_empty_directory_and_short_stored_entries(self):
     """Given a 0-byte directory entry and a 3-byte stored entry before an ELF,
