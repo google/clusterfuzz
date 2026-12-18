@@ -28,16 +28,15 @@ def _add_apk_entry(
     payload: bytes,
     *,
     extra_padding: int = 0,
-    compress_type: int = zipfile.ZIP_STORED,
 ) -> int:
-  """Adds an entry to apk_zip and returns its payload start offset.
+  """Adds a stored entry to apk_zip and returns its payload start offset.
 
   Writes extra_padding bytes to the local file header only by clearing
   zip_entry.extra before the central directory is written, matching how APK
   alignment tools pad entries.
   """
   zip_entry = zipfile.ZipInfo(entry_path)
-  zip_entry.compress_type = compress_type
+  zip_entry.compress_type = zipfile.ZIP_STORED
   zip_entry.extra = b'\x00' * extra_padding
   apk_zip.writestr(zip_entry, payload)
   zip_entry.extra = b''
@@ -106,14 +105,18 @@ class ApkSymbolResolverTest(unittest.TestCase):
         apk_symbol_resolver.find_library_at_offset(apk_path, fake_so_start))
 
   def test_ignores_compressed_elf_entries(self):
-    """Returns None when the ELF entry is compressed rather than ZIP_STORED."""
+    """Returns None when an entry is marked ZIP_DEFLATED rather than ZIP_STORED.
+
+    Writes raw ELF bytes on disk while marking the central directory entry
+    ZIP_DEFLATED so that rejection exercises the ZIP_STORED guard directly
+    (genuine deflate output never starts with \\x7fELF and would be rejected by
+    the ELF-magic check alone).
+    """
     apk_path = os.path.join(self.temp_dir, 'app.apk')
     with zipfile.ZipFile(apk_path, 'w') as apk_zip:
-      compressed_start = _add_apk_entry(
-          apk_zip,
-          'lib/x86_64/libcompressed.so',
-          b'\x7fELF' + b'\x00' * 0x1000,
-          compress_type=zipfile.ZIP_DEFLATED)
+      compressed_start = _add_apk_entry(apk_zip, 'lib/x86_64/libcompressed.so',
+                                        b'\x7fELF' + b'\x00' * 0x1000)
+      apk_zip.infolist()[-1].compress_type = zipfile.ZIP_DEFLATED
 
     self.assertIsNone(
         apk_symbol_resolver.find_library_at_offset(apk_path, compressed_start))
