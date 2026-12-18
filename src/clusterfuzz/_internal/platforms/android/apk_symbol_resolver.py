@@ -43,7 +43,16 @@ _APK_INDEX_CACHE_SIZE = 16
 
 @dataclasses.dataclass(frozen=True)
 class _ApkCacheKey:
-  """Identifies a specific on-disk version of an APK archive."""
+  """Identifies a specific on-disk version of an APK archive.
+
+  Attributes:
+    path: Filesystem path to the APK archive.
+    size: File size in bytes (st_size).
+    mtime_ns: Last modification time in nanoseconds (st_mtime_ns).
+    device: Device identifier containing the file (st_dev).
+    inode: Inode number of the file (st_ino).
+    ctime_ns: Metadata change time in nanoseconds (st_ctime_ns).
+  """
 
   path: str
   size: int
@@ -83,7 +92,14 @@ def _get_entry_payload_offset(apk_file: BinaryIO, entry: zipfile.ZipInfo,
 
 
 def _get_apk_cache_key(apk_path: str) -> _ApkCacheKey | None:
-  """Returns a cache key for apk_path, or None for a 0-byte stub APK."""
+  """Builds a stat-based cache key for apk_path.
+
+  Args:
+    apk_path: Path to the local APK archive.
+
+  Returns:
+    An _ApkCacheKey for apk_path, or None if the file is a 0-byte stub APK.
+  """
   apk_stat = os.stat(apk_path)
   if apk_stat.st_size == 0:
     return None
@@ -97,39 +113,77 @@ def _get_apk_cache_key(apk_path: str) -> _ApkCacheKey | None:
 
 
 def _is_candidate_elf_entry(entry: zipfile.ZipInfo) -> bool:
-  """Returns True if entry is stored and large enough for an ELF header."""
+  """Checks whether a ZIP entry can hold an uncompressed ELF binary.
+
+  Args:
+    entry: ZipFile central-directory entry.
+
+  Returns:
+    True if the entry is stored uncompressed and large enough to hold an ELF
+    header, False otherwise.
+  """
   return (entry.compress_type == zipfile.ZIP_STORED and
           entry.file_size >= len(_ELF_HEADER))
 
 
 def _has_elf_header_at_offset(apk_file: BinaryIO, payload_offset: int) -> bool:
-  """Returns True if the bytes at payload_offset start with an ELF header."""
+  """Checks whether bytes at payload_offset start with the ELF magic header.
+
+  Args:
+    apk_file: Open binary file object for the APK archive.
+    payload_offset: Byte offset in apk_file where the entry payload begins.
+
+  Returns:
+    True if the bytes at payload_offset begin with the ELF magic header, False
+    otherwise.
+  """
   apk_file.seek(payload_offset)
   return apk_file.read(len(_ELF_HEADER)) == _ELF_HEADER
 
 
-@functools.lru_cache(maxsize=_APK_INDEX_CACHE_SIZE)
-def _index_apk_elf_libraries(cache_key: _ApkCacheKey) -> Mapping[int, str]:
-  """Builds an immutable mapping of payload start offset to ELF entry path."""
+def _scan_apk_elf_libraries(apk_path: str, apk_size: int) -> dict[int, str]:
+  """Scans an APK and maps payload start offsets to embedded ELF entry paths.
+
+  Args:
+    apk_path: Path to the local APK archive.
+    apk_size: Size of the APK archive in bytes.
+
+  Returns:
+    A dict mapping each stored ELF entry's payload start offset to its archive
+    entry path, keeping the first entry when multiple entries share an offset.
+  """
   elf_libraries_by_offset: dict[int, str] = {}
-  with open(cache_key.path,
-            'rb') as apk_file, zipfile.ZipFile(apk_file) as apk_zip:
+  with open(apk_path, 'rb') as apk_file, zipfile.ZipFile(apk_file) as apk_zip:
     for entry in apk_zip.infolist():
       if not _is_candidate_elf_entry(entry):
         continue
-      payload_offset = _get_entry_payload_offset(apk_file, entry,
-                                                 cache_key.size)
+      payload_offset = _get_entry_payload_offset(apk_file, entry, apk_size)
       if payload_offset is None:
         continue
       if (payload_offset not in elf_libraries_by_offset and
           _has_elf_header_at_offset(apk_file, payload_offset)):
         elf_libraries_by_offset[payload_offset] = entry.filename
-  return types.MappingProxyType(elf_libraries_by_offset)
+  return elf_libraries_by_offset
+
+
+@functools.lru_cache(maxsize=_APK_INDEX_CACHE_SIZE)
+def _get_cached_apk_elf_libraries(cache_key: _ApkCacheKey) -> Mapping[int, str]:
+  """Returns a cached, immutable payload-offset-to-ELF-path mapping for an APK.
+
+  Args:
+    cache_key: Stat-based cache key identifying the APK file version.
+
+  Returns:
+    An immutable mapping from payload start offset to archive entry path for
+    stored ELF binaries in the APK.
+  """
+  return types.MappingProxyType(
+      _scan_apk_elf_libraries(cache_key.path, cache_key.size))
 
 
 def clear_cache() -> None:
   """Clears the cached APK ELF offset indices."""
-  _index_apk_elf_libraries.cache_clear()
+  _get_cached_apk_elf_libraries.cache_clear()
 
 
 def find_library_at_offset(apk_path: str, apk_offset: int) -> str | None:
@@ -152,7 +206,7 @@ def find_library_at_offset(apk_path: str, apk_offset: int) -> str | None:
     cache_key = _get_apk_cache_key(apk_path)
     if cache_key is None:
       return None
-    elf_libraries_by_offset = _index_apk_elf_libraries(cache_key)
+    elf_libraries_by_offset = _get_cached_apk_elf_libraries(cache_key)
   except (OSError, ValueError, zipfile.BadZipFile, struct.error) as e:
     logs.warning(
         '[Symbolization] Failed to inspect APK.',

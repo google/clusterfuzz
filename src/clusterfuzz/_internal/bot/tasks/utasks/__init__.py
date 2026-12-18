@@ -32,6 +32,7 @@ from clusterfuzz._internal.google_cloud_utils import storage
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.metrics import monitoring_metrics
+from clusterfuzz._internal.platforms.android import apk_symbol_resolver
 from clusterfuzz._internal.protos import uworker_msg_pb2
 from clusterfuzz._internal.system import environment
 
@@ -382,7 +383,10 @@ def uworker_main_no_io(utask_module, serialized_uworker_input):
         uworker_input.preprocess_start_time,
         previous_subtask_end_time=uworker_input.preprocess_end_time)
 
-    uworker_output = utask_module.utask_main(uworker_input)
+    try:
+      uworker_output = utask_module.utask_main(uworker_input)
+    finally:
+      apk_symbol_resolver.clear_cache()
     if uworker_output is None:
       return None
 
@@ -507,7 +511,10 @@ def uworker_main(input_download_url) -> None:
         previous_subtask_end_time=uworker_input.preprocess_end_time)
 
     logs.info('Starting utask_main: %s.' % utask_module)
-    uworker_output = utask_module.utask_main(uworker_input)
+    try:
+      uworker_output = utask_module.utask_main(uworker_input)
+    finally:
+      apk_symbol_resolver.clear_cache()
 
     if uworker_output.error_type != uworker_msg_pb2.ErrorType.NO_ERROR:  # pylint: disable=no-member
       recorder.utask_main_failure = uworker_output.error_type

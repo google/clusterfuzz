@@ -43,6 +43,7 @@ from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.fuzzing import leak_blacklist
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.metrics import monitoring_metrics
+from clusterfuzz._internal.platforms.android import apk_symbol_resolver
 from clusterfuzz._internal.system import environment
 from clusterfuzz._internal.system import process_handler
 from clusterfuzz._internal.system import shell
@@ -98,6 +99,9 @@ def cleanup_task_state():
   # Reset local LSan blacklist and memory tool environment variables.
   leak_blacklist.clear_local_blacklist_if_exists()
   environment.reset_current_memory_tool_options()
+
+  # Clear cached APK ELF offset indices.
+  apk_symbol_resolver.clear_cache()
 
   # Call python's garbage collector.
   utils.python_gc()
