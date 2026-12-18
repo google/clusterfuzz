@@ -100,6 +100,21 @@ def get_security_severity(crash_type, crash_output, job_name,
   return analyzer.analyze(crash_type, crash_output, requires_gestures)
 
 
+def _get_base_severity(crash_type):
+  """Return base SecuritySeverity for |crash_type|, or None if unmatched."""
+  # Check the full first line before the first token so multi-word crash types
+  # (e.g. "V8 sandbox violation") match even with newline suffixes, while
+  # preserving space-separated suffixes like "UNKNOWN READ".
+  for candidate in (crash_type.splitlines()[0], crash_type.split()[0]):
+    if candidate in HIGH_SEVERITY_CRASH_TYPES:
+      return SecuritySeverity.HIGH
+    if candidate in MEDIUM_SEVERITY_CRASH_TYPES:
+      return SecuritySeverity.MEDIUM
+    if candidate in LOW_SEVERITY_CRASH_TYPES:
+      return SecuritySeverity.LOW
+  return None
+
+
 class SeverityAnalyzerSanitizer:
   """Generic ASan severity analyzer."""
 
@@ -112,14 +127,8 @@ class SeverityAnalyzerSanitizer:
       manual_severity = manual_severity_match.group(1)
       return string_to_severity(manual_severity)
 
-    crash_category = crash_type.split()[0]
-    if crash_category in HIGH_SEVERITY_CRASH_TYPES:
-      severity = SecuritySeverity.HIGH
-    elif crash_category in MEDIUM_SEVERITY_CRASH_TYPES:
-      severity = SecuritySeverity.MEDIUM
-    elif crash_category in LOW_SEVERITY_CRASH_TYPES:
-      severity = SecuritySeverity.LOW
-    else:
+    severity = _get_base_severity(crash_type)
+    if severity is None:
       return None
 
     if requires_gestures:

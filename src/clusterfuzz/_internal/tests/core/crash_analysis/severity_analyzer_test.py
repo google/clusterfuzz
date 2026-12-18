@@ -213,3 +213,22 @@ class SeverityAnalyzerTest(unittest.TestCase):
             'Heap-use-after-free\nREAD 8',
             self._read_test_data('browser_uaf3.txt'), False),
         SecuritySeverity.CRITICAL)
+
+  def test_v8_sandbox_violation(self):
+    """Tests severity analysis for bare and suffixed V8 sandbox violations."""
+    analyzer = severity_analyzer.get_analyzer('sanitizer_generic')
+    self.assertEqual(
+        analyzer.analyze('V8 sandbox violation', '', False),
+        SecuritySeverity.LOW)
+    self.assertEqual(
+        analyzer.analyze('V8 sandbox violation\nREAD 8', '', False),
+        SecuritySeverity.LOW)
+    self.assertEqual(
+        analyzer.analyze('V8 sandbox violation\nWRITE 4', '', False),
+        SecuritySeverity.MEDIUM)
+
+  def test_security_dcheck_failure(self):
+    """Tests severity analysis for Security DCHECK failure."""
+    self.assertEqual(
+        severity_analyzer.get_analyzer('sanitizer_generic').analyze(
+            'Security DCHECK failure', '', False), SecuritySeverity.HIGH)
