@@ -20,6 +20,8 @@ import zipfile
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.platforms.android import adb
+from clusterfuzz._internal.platforms.android import apk_symbol_resolver
+from clusterfuzz._internal.platforms.android import app
 from clusterfuzz._internal.platforms.android import fetch_artifact
 from clusterfuzz._internal.platforms.android import kernel_utils
 from clusterfuzz._internal.platforms.android import settings
@@ -427,14 +429,29 @@ def _pull_binary_from_device(symbols_directory: str,
   return None
 
 
-def filter_binary_path(binary_path: str) -> str:
-  """Filter binary path to provide local copy."""
+def filter_binary_path(binary_path: str, apk_offset: int | None = None) -> str:
+  """Resolves a stack-frame binary path to a local file for symbolization.
+
+  On Android, resolves .apk frames offline via apk_offset, or otherwise
+  searches BUILD_DIR, downloaded system symbols, and an adb pull cache in order.
+
+  Args:
+    binary_path: Binary path extracted from a stack frame.
+    apk_offset: Optional byte offset into an Android APK from the frame's
+      "(offset 0x...)" tag.
+
+  Returns:
+    Path to a local binary suitable for symbolization, or '' if unresolved.
+  """
   is_android = environment.is_android()
   if is_android:
     # Skip symbolization when running it on bad entries like [stack:XYZ].
     lookup_subpath = _get_android_lookup_subpath(binary_path)
     if not lookup_subpath:
       return ''
+    if binary_path.endswith('.apk'):
+      return resolve_apk_frame(binary_path,
+                               apk_offset) if apk_offset is not None else ''
   else:
     lookup_subpath = binary_path
 
@@ -458,4 +475,62 @@ def filter_binary_path(binary_path: str) -> str:
       return local_binary_path
 
   logs.error(f'Unable to find library {binary_path} for symbolization.')
+  return ''
+
+
+def _matches_target_package(binary_path: str) -> bool:
+  """Returns whether binary_path belongs to the target Android package.
+
+  Args:
+    binary_path: Device APK path from a stack frame.
+
+  Returns:
+    True if the target package name is known and binary_path's parent directory
+    starts with "<package_name>-", otherwise False.
+  """
+  # The app under test is installed under .../<package_name>-<suffix>/.
+  package_name = app.get_package_name()
+  package_dir = os.path.basename(os.path.dirname(binary_path))
+  return bool(package_name and package_dir.startswith('%s-' % package_name))
+
+
+def resolve_apk_frame(binary_path: str, apk_offset: int) -> str:
+  """Resolves an Android APK frame to a local binary in BUILD_DIR.
+
+  Resolves frames in the target package's installed APK whose apk_offset points
+  to an uncompressed ELF entry found in BUILD_DIR.
+
+  Args:
+    binary_path: Device APK path from the stack frame.
+    apk_offset: Byte offset into the APK from the frame's "(offset 0x...)" tag.
+
+  Returns:
+    Path to the matching local binary in BUILD_DIR, or '' if unresolved.
+  """
+  if not _matches_target_package(binary_path):
+    return ''
+
+  app_path = environment.get_value('APP_PATH')
+  if not app_path or not app_path.endswith('.apk'):
+    return ''
+
+  build_directory = environment.get_value('BUILD_DIR')
+  if not build_directory:
+    return ''
+
+  library_path = apk_symbol_resolver.find_library_at_offset(
+      app_path, apk_offset)
+  if library_path is None:
+    return ''
+
+  if not _is_valid_device_binary_path('/%s' % library_path.removeprefix('/')):
+    return ''
+
+  local_binary_path = _find_binary_in_build_dir(
+      build_directory, library_path, prefer_unstripped=True)
+  if local_binary_path:
+    return local_binary_path
+
+  logs.warning(
+      f'[Symbolization] Unable to find library {binary_path}!/{library_path}')
   return ''
