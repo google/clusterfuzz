@@ -32,6 +32,8 @@ from clusterfuzz._internal.metrics import monitoring_metrics
 from clusterfuzz._internal.tests.test_libs import appengine_test_utils
 from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
+from handlers.cron import triage as triage_handler
+from libs import helpers as appengine_helpers
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -1085,6 +1087,67 @@ class TriageMainTest(unittest.TestCase):
     with mock.patch.object(triage, 'MAX_CONSECUTIVE_TRIAGE_FAILURES', 2):
       self.assertTrue(triage.main())
     self.assertEqual(3, self.mock._triage_testcase.call_count)
+
+  def test_unclassified_failure_skips_stuck_count_metric(self):
+    """Ensure non-IssueTrackerError failures do not zero out stuck counts."""
+    tc = test_utils.create_generic_testcase()
+    monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.set(
+        3, labels={
+            'security': False,
+            'step': triage.PENDING_FILING,
+        })
+    self.mock._triage_testcase.side_effect = BrokenPipeError(32, 'Broken pipe')
+
+    self.assertTrue(triage.main())
+    self.assertEqual(
+        3,
+        monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.get(labels={
+            'security': False,
+            'step': triage.PENDING_FILING,
+        }))
+    self.assertEqual(1, self.mock._triage_testcase.call_count)
+    self.assertEqual(tc.key.id(),
+                     self.mock._triage_testcase.call_args[0][0].key.id())
+
+  def test_issue_tracker_error_updates_stuck_count_metric(self):
+    """Ensure classified IssueTrackerError failures still emit stuck counts."""
+    tc = test_utils.create_generic_testcase()
+    tc.security_flag = True
+    tc.put()
+    self.mock._triage_testcase.side_effect = (
+        issue_tracker_lib.IssueTrackerError('HTTP 429'))
+
+    with mock.patch.object(
+        triage, '_is_stuck_untriaged_testcase', return_value=True):
+      self.assertTrue(triage.main())
+
+    self.assertEqual(
+        1,
+        monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.get(labels={
+            'security': True,
+            'step': triage.PENDING_FILING,
+        }))
+    self.assertEqual(
+        0,
+        monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.get(labels={
+            'security': False,
+            'step': triage.PENDING_FILING,
+        }))
+
+  def test_appengine_handler_raises_500_when_main_fails(self):
+    """Ensure App Engine triage cron handler returns 500 if main() fails."""
+    handler = triage_handler.Handler()
+    with mock.patch.object(
+        handler, 'is_cron', return_value=True), mock.patch.object(
+            triage, 'main', return_value=True):
+      self.assertEqual('OK', handler.get())
+
+    with mock.patch.object(
+        handler, 'is_cron', return_value=True), mock.patch.object(
+            triage, 'main', return_value=False):
+      with self.assertRaises(appengine_helpers.EarlyExitError) as cm:
+        handler.get()
+      self.assertEqual(500, cm.exception.status)
 
 
 @test_utils.with_cloud_emulators('datastore')

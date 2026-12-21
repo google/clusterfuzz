@@ -813,6 +813,7 @@ def main():
 
   consecutive_failures = 0
   total_failures = 0
+  has_unclassified_failure = False
   for testcase_id in data_handler.get_open_testcase_id_iterator():
     try:
       testcase = data_handler.get_testcase_by_id(testcase_id)
@@ -840,9 +841,11 @@ def main():
               f'Aborting triage after {consecutive_failures} consecutive '
               f'and {total_failures} total failures.')
           return False
-        blocked_step = (
-            PENDING_FILING
-            if isinstance(e, issue_tracker_lib.IssueTrackerError) else None)
+        if isinstance(e, issue_tracker_lib.IssueTrackerError):
+          blocked_step = PENDING_FILING
+        else:
+          blocked_step = None
+          has_unclassified_failure = True
 
       if blocked_step and _is_stuck_untriaged_testcase(testcase):
         security = bool(testcase.security_flag)
@@ -855,12 +858,13 @@ def main():
             job=testcase.job_type)
 
   _emit_untriaged_testcase_count_metric()
-  for (security, step), count in stuck_counts.items():
-    monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.set(
-        count, labels={
-            'security': security,
-            'step': step,
-        })
+  if not has_unclassified_failure:
+    for (security, step), count in stuck_counts.items():
+      monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.set(
+          count, labels={
+              'security': security,
+              'step': step,
+          })
   if total_failures:
     logs.warning(f'Triage encountered {total_failures} testcase failures.')
   logs.info('Triage testcases succeeded.')
