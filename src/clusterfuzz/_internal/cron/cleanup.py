@@ -1130,8 +1130,8 @@ def update_component_labels_and_id(policy, testcase, issue):
   # to the fuzzer's component.
   is_webnn_graph_impl_timeout = (
       testcase.is_chromium() and testcase.crash_type == 'Timeout' and
-      (testcase.get_metadata('fuzzer_binary_name') or '').startswith(
-          'webnn_graph_impl_fuzzer'))
+      (testcase.get_metadata('fuzzer_binary_name') or
+       '').startswith('webnn_graph_impl_fuzzer'))
   if is_webnn_graph_impl_timeout:
     components = ['Blink>WebML']
     component_id = WEBML_COMPONENT_ID
