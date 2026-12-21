@@ -830,6 +830,96 @@ def _upload_corpus_crashes_zip(result: CorpusPruningResult,
   os.remove(zip_filename)
 
 
+def _extract_crash_blob(zip_reader, unit_name, temp_dir):
+  """Extracts |unit_name| from |zip_reader| and writes it to blobstore."""
+  crash_local_unit_path = os.path.join(temp_dir, unit_name)
+  # Extract the crash unit_path into crash_local_unit_path
+  zip_reader.extract(member=unit_name, path=temp_dir)
+  # Upload/store testcase.
+  with open(crash_local_unit_path, 'rb') as f:
+    return blobs.write_blob(f)
+
+
+def _process_corpus_crash(
+    output: uworker_msg_pb2.Output,  # pylint: disable=no-member
+    crash,
+    fuzz_target,
+    job_type,
+    project_name,
+    zip_reader,
+    temp_dir):
+  """Processes and stores a single crash found during corpus pruning."""
+  existing_testcase = data_handler.find_testcase(
+      project_name,
+      crash.crash_type,
+      crash.crash_state,
+      crash.security_flag,
+      fuzz_target=fuzz_target.project_qualified_name())
+  if existing_testcase:
+    return
+
+  corpus_pruning_output = output.corpus_pruning_task_output
+  crash_revision = corpus_pruning_output.crash_revision
+  minimized_arguments = f'%TESTCASE% {fuzz_target.binary}'
+  comment = (f'Fuzzer {fuzz_target.project_qualified_name()} generated corpus'
+             f' testcase crashed (r{crash_revision})')
+
+  unit_name = os.path.basename(crash.unit_path)
+  key = _extract_crash_blob(zip_reader, unit_name, temp_dir)
+
+  # Set the absolute_path property of the Testcase to a file in FUZZ_INPUTS
+  # instead of the local quarantine directory.
+  absolute_testcase_path = os.path.join(
+      environment.get_value('FUZZ_INPUTS'), 'testcase')
+
+  # TODO(b/556173460): Set trusted based on
+  # the job when we start doing untrusted engine fuzzing
+  testcase_id = data_handler.store_testcase(
+      crash=crash,
+      fuzzed_keys=key,
+      minimized_keys='',
+      regression='',
+      fixed='',
+      one_time_crasher_flag=False,
+      crash_revision=crash_revision,
+      comment=comment,
+      absolute_path=absolute_testcase_path,
+      fuzzer_name=fuzz_target.engine,
+      fully_qualified_fuzzer_name=fuzz_target.fully_qualified_name(),
+      job_type=job_type,
+      archived=False,
+      archive_filename='',
+      http_flag=False,
+      gestures=None,
+      redzone=DEFAULT_REDZONE,
+      disable_ubsan=False,
+      window_argument=None,
+      timeout_multiplier=1.0,
+      minimized_arguments=minimized_arguments,
+      trusted=True)
+
+  # Set fuzzer_binary_name in testcase metadata.
+  testcase = data_handler.get_testcase_by_id(testcase_id)
+  testcase.set_metadata('fuzzer_binary_name',
+                        corpus_pruning_output.fuzzer_binary_name)
+  events.emit(
+      events.TestcaseCreationEvent(
+          testcase=testcase,
+          creation_origin=events.TestcaseOrigin.CORPUS_PRUNING))
+
+  if output.issue_metadata:
+    issue_metadata = data_handler.sanitize_issue_metadata(
+        json.loads(output.issue_metadata))
+    for metadata_key, metadata_value in issue_metadata.items():
+      testcase.set_metadata(metadata_key, metadata_value, update_testcase=False)
+
+    testcase.put()
+
+  # Create additional tasks for testcase (starting with minimization).
+  testcase = data_handler.get_testcase_by_id(testcase_id)
+  task_creation.create_tasks(testcase)
+
+
 def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Process crashes found in the corpus."""
   # TODO(metzman): Fix this function after the holiday break.
@@ -837,15 +927,9 @@ def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=
   return
   # pylint: disable=unreachable
   corpus_pruning_output = output.corpus_pruning_task_output
-  crash_revision = corpus_pruning_output.crash_revision
   fuzz_target = data_handler.get_fuzz_target(output.uworker_input.fuzzer_name)
   job_type = environment.get_value('JOB_NAME')
-
-  minimized_arguments = f'%TESTCASE% {fuzz_target.binary}'
   project_name = data_handler.get_project_name(job_type)
-
-  comment = (f'Fuzzer {fuzz_target.project_qualified_name()} generated corpus'
-             f' testcase crashed (r{crash_revision})')
 
   # Copy the crashes zip file from cloud storage into a temporary directory.
   temp_dir = environment.get_value('BOT_TMPDIR')
@@ -858,74 +942,8 @@ def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=
       corpus_crashes_zip_local_path)
   with archive.open(corpus_crashes_zip_local_path) as zip_reader:
     for crash in corpus_pruning_output.crashes:
-      existing_testcase = data_handler.find_testcase(
-          project_name,
-          crash.crash_type,
-          crash.crash_state,
-          crash.security_flag,
-          fuzz_target=fuzz_target.project_qualified_name())
-      if existing_testcase:
-        continue
-
-      unit_name = os.path.basename(crash.unit_path)
-      crash_local_unit_path = os.path.join(temp_dir, unit_name)
-      # Extract the crash unit_path into crash_local_unit_path
-      zip_reader.extract(member=unit_name, path=temp_dir)
-      # Upload/store testcase.
-      with open(crash_local_unit_path, 'rb') as f:
-        key = blobs.write_blob(f)
-
-      # Set the absolute_path property of the Testcase to a file in FUZZ_INPUTS
-      # instead of the local quarantine directory.
-      absolute_testcase_path = os.path.join(
-          environment.get_value('FUZZ_INPUTS'), 'testcase')
-
-      # TODO(b/556173460): Set trusted based on
-      # the job when we start doing untrusted engine fuzzing
-      testcase_id = data_handler.store_testcase(
-          crash=crash,
-          fuzzed_keys=key,
-          minimized_keys='',
-          regression='',
-          fixed='',
-          one_time_crasher_flag=False,
-          crash_revision=crash_revision,
-          comment=comment,
-          absolute_path=absolute_testcase_path,
-          fuzzer_name=fuzz_target.engine,
-          fully_qualified_fuzzer_name=fuzz_target.fully_qualified_name(),
-          job_type=job_type,
-          archived=False,
-          archive_filename='',
-          http_flag=False,
-          gestures=None,
-          redzone=DEFAULT_REDZONE,
-          disable_ubsan=False,
-          window_argument=None,
-          timeout_multiplier=1.0,
-          minimized_arguments=minimized_arguments,
-          trusted=True)
-
-      # Set fuzzer_binary_name in testcase metadata.
-      testcase = data_handler.get_testcase_by_id(testcase_id)
-      testcase.set_metadata('fuzzer_binary_name',
-                            corpus_pruning_output.fuzzer_binary_name)
-      events.emit(
-          events.TestcaseCreationEvent(
-              testcase=testcase,
-              creation_origin=events.TestcaseOrigin.CORPUS_PRUNING))
-
-      if output.issue_metadata:
-        issue_metadata = data_handler.sanitize_issue_metadata(
-            json.loads(output.issue_metadata))
-        for key, value in issue_metadata.items():
-          testcase.set_metadata(key, value, update_testcase=False)
-
-        testcase.put()
-
-      # Create additional tasks for testcase (starting with minimization).
-      testcase = data_handler.get_testcase_by_id(testcase_id)
-      task_creation.create_tasks(testcase)
+      _process_corpus_crash(output, crash, fuzz_target, job_type, project_name,
+                            zip_reader, temp_dir)
 
   os.remove(corpus_crashes_zip_local_path)
   # Cleanup the uploaded zip file.
