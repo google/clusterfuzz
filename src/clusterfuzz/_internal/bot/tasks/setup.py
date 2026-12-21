@@ -244,10 +244,13 @@ def handle_setup_testcase_error(uworker_output: uworker_msg_pb2.Output):  # pyli
       uworker_output.uworker_input.module_name)
 
   testcase_fail_wait = environment.get_value('FAIL_WAIT')
+  job_type = (
+      uworker_output.uworker_input.uworker_env.get('ORIGINAL_JOB_NAME') or
+      uworker_output.uworker_input.job_type)
   tasks.add_task(
       command,
       uworker_output.uworker_input.testcase_id,
-      uworker_output.uworker_input.job_type,
+      job_type,
       wait_time=testcase_fail_wait)
 
 

@@ -796,6 +796,7 @@ def mark_testcase_as_closed_if_job_is_invalid(testcase, jobs):
 
   testcase.open = False
   testcase.fixed = 'NA'
+  data_handler.clear_progression_pending(testcase)
   testcase.put()
   logs.info(f'Closed testcase {testcase.key.id()} with invalid job.')
   events.emit(

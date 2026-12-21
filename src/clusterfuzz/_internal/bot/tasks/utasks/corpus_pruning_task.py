@@ -28,6 +28,7 @@ from google.auth.transport import requests as google_auth_requests
 from google.cloud import ndb
 from google.protobuf import timestamp_pb2
 
+from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.bot.fuzzers import engine_common
@@ -937,9 +938,11 @@ def _select_targets_and_jobs_for_pollination(engine_name, current_fuzzer_name):
   target_jobs = list(fuzz_target_utils.get_fuzz_target_jobs(engine=engine_name))
   targets = fuzz_target_utils.get_fuzz_targets_for_target_jobs(target_jobs)
 
-  targets_and_jobs = [(target, target_job)
-                      for target, target_job in zip(targets, target_jobs)
-                      if target_job.fuzz_target_name != current_fuzzer_name]
+  targets_and_jobs = [
+      (target, target_job)
+      for target, target_job in zip(targets, target_jobs)
+      if target and target_job.fuzz_target_name != current_fuzzer_name
+  ]
   selected_targets_and_jobs = random.SystemRandom().sample(
       targets_and_jobs, min(
           len(targets_and_jobs), CROSS_POLLINATE_FUZZER_COUNT))
@@ -1217,6 +1220,9 @@ def _should_use_threaded_ops(fuzzer_name: str) -> bool:
 def _utask_preprocess(fuzzer_name, job_type, uworker_env):
   """Runs preprocessing for corpus pruning task."""
   fuzz_target = data_handler.get_fuzz_target(fuzzer_name)
+  if not fuzz_target:
+    logs.warning(f'FuzzTarget {fuzzer_name} not found. Bailing out.')
+    return None
 
   task_name = f'corpus_pruning_{fuzzer_name}_{job_type}'
 
@@ -1226,15 +1232,19 @@ def _utask_preprocess(fuzzer_name, job_type, uworker_env):
       last_execution_metadata and
       last_execution_metadata.status == data_types.TaskState.FINISHED)
 
+  try:
+    setup_input = (
+        setup.preprocess_update_fuzzer_and_data_bundles(fuzz_target.engine))
+  except errors.InvalidFuzzerError:
+    logs.warning(f'Fuzzer {fuzz_target.engine} is invalid. Bailing out.')
+    return None
+
   # Make sure we're the only instance running for the given fuzzer and
   # job_type.
   if not data_handler.update_task_status(task_name,
                                          data_types.TaskState.STARTED):
     logs.info('A previous corpus pruning task is still running, exiting.')
     return None
-
-  setup_input = (
-      setup.preprocess_update_fuzzer_and_data_bundles(fuzz_target.engine))
 
   # TODO(unassigned): Use coverage information for better selection here.
   cross_pollinate_fuzzers = _get_cross_pollinate_fuzzers(

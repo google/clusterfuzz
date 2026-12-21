@@ -30,6 +30,7 @@ from google.cloud import monitoring_v3
 import yaml
 
 from clusterfuzz._internal import swarming
+from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import external_tasks
 from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import memoize
@@ -40,7 +41,6 @@ from clusterfuzz._internal.config import local_config
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.datastore import ndb_utils
 from clusterfuzz._internal.fuzzing import fuzzer_selection
-from clusterfuzz._internal.google_cloud_utils import compute_metadata
 from clusterfuzz._internal.google_cloud_utils import credentials
 from clusterfuzz._internal.google_cloud_utils import pubsub
 from clusterfuzz._internal.google_cloud_utils import storage
@@ -169,11 +169,7 @@ MAX_UTASKS = 3000
 _QUEUE_LIMIT_INTERVAL = 5 * 60  # 5 minutes.
 
 
-class Error(Exception):
-  """Base exception class."""
-
-
-class InvalidRedoTask(Error):
+class InvalidRedoTask(errors.Error):
 
   def __init__(self, task):
     super().__init__("The task '%s' is invalid." % task)
@@ -1171,7 +1167,7 @@ def add_task(command,
   if job_type != 'none':
     job = data_types.Job.query(data_types.Job.name == job_type).get()
     if not job:
-      raise Error(f'Job {job_type} not found.')
+      raise errors.InvalidJobError(job_type)
 
     if utils.is_oss_fuzz():
       project = data_types.OssFuzzProject.query(
@@ -1264,7 +1260,7 @@ def queue_for_job(job_name, is_high_end=False):
   """Queue for job."""
   job = data_types.Job.query(data_types.Job.name == job_name).get()
   if not job:
-    raise Error('Job {} not found.'.format(job_name))
+    raise errors.InvalidJobError(job_name)
 
   return queue_for_platform(job.platform, is_high_end)
 
