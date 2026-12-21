@@ -574,20 +574,32 @@ def _get_testcase_attributes(testcase, testcase_map, cached_issue_map):
         testcase_attributes.issue_id = issue_id
         return
 
+      if project_name not in cached_issue_map:
+        cached_issue_map[project_name] = {}
+
       # Determine the original issue id traversing the list of duplicates.
       try:
         issue = issue_tracker.get_original_issue(issue_id)
-        original_issue_id = int(issue.id)
-      except:
-        # If we are unable to access the issue, then we can't determine
-        # the original issue id. Assume that it is the same as issue id.
+        original_issue_id = int(issue.id) if issue else None
+      except Exception:  # pylint: disable=broad-except
+        # Preserve exception traceback when get_original_issue raises.
         logs.error(
             'Unable to determine original issue for issue %d.' % issue_id)
+        cached_issue_map[project_name][issue_id] = issue_id
         testcase_attributes.issue_id = issue_id
         return
 
-      if project_name not in cached_issue_map:
-        cached_issue_map[project_name] = {}
+      if original_issue_id is None:
+        # If we are unable to access the issue, then we can't determine
+        # the original issue id. Assume that it is the same as issue id and
+        # cache this fallback for the rest of the run so we don't retry the
+        # same failing issue for every testcase that references it.
+        logs.error(
+            'Unable to determine original issue for issue %d.' % issue_id)
+        cached_issue_map[project_name][issue_id] = issue_id
+        testcase_attributes.issue_id = issue_id
+        return
+
       cached_issue_map[project_name][issue_id] = original_issue_id
       cached_issue_map[project_name][original_issue_id] = original_issue_id
       testcase_attributes.issue_id = original_issue_id
