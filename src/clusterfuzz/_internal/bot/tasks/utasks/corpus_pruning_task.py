@@ -19,6 +19,7 @@ import json
 import os
 import random
 import shutil
+import tempfile
 import time
 from typing import List
 import zipfile
@@ -745,8 +746,21 @@ def do_corpus_pruning(context, revision) -> CorpusPruningResult:
   # Mapping of crash state -> CrashInfo
   crashes = pruner.process_bad_units(context.bad_units_path,
                                      context.quarantine_corpus_path)
+  crash_hashes = {}
+  for state, crash in crashes.items():
+    if os.path.isfile(crash.unit_path):
+      try:
+        crash_hashes[state] = utils.file_hash(crash.unit_path)
+      except OSError as e:
+        logs.warning(f'Failed to hash crash unit {crash.unit_path}: {e}')
   if shell.get_directory_file_count(context.quarantine_corpus_path):
     context.quarantine_corpus.rsync_from_disk(context.quarantine_corpus_path)
+  for state, crash in crashes.items():
+    if not os.path.exists(crash.unit_path) and state in crash_hashes:
+      hashed_path = os.path.join(
+          os.path.dirname(crash.unit_path), crash_hashes[state])
+      if os.path.isfile(hashed_path):
+        crash.unit_path = hashed_path
 
   # Store corpus stats into CoverageInformation entity.
   project_qualified_name = context.fuzz_target.project_qualified_name()
@@ -813,32 +827,74 @@ def do_corpus_pruning(context, revision) -> CorpusPruningResult:
       cross_pollination_stats=cross_pollination_stats)
 
 
+def _get_temp_dir():
+  """Returns BOT_TMPDIR (creating it if needed), or None for system temp."""
+  temp_dir = environment.get_value('BOT_TMPDIR') or None
+  if temp_dir:
+    os.makedirs(temp_dir, exist_ok=True)
+  return temp_dir
+
+
 def _upload_corpus_crashes_zip(result: CorpusPruningResult,
                                corpus_crashes_blob_name,
                                corpus_crashes_upload_url):
-  """Packs the corpus crashes in a zip file. The file is then uploaded
-  using the signed upload url from the input."""
-  temp_dir = environment.get_value('BOT_TMPDIR')
-  zip_filename = os.path.join(temp_dir, corpus_crashes_blob_name)
-  with zipfile.ZipFile(zip_filename, 'w') as zip_file:
-    for crash in result.crashes:
-      unit_name = os.path.basename(crash.unit_path)
-      zip_file.write(crash.unit_path, unit_name, zipfile.ZIP_DEFLATED)
+  """Packs the corpus crashes in a zip file and uploads it using the signed
+  upload url from the input. Returns the crashes included in the uploaded zip,
+  or an empty list if nothing was uploaded."""
+  del corpus_crashes_blob_name
+  if not result.crashes or not corpus_crashes_upload_url:
+    return []
+  temp_dir = _get_temp_dir()
+  uploaded_crashes = []
+  added_units = {}
+  with tempfile.TemporaryDirectory(dir=temp_dir) as work_dir:
+    zip_filename = os.path.join(work_dir, 'crashes.zip')
+    with zipfile.ZipFile(zip_filename, 'w') as zip_file:
+      for crash in result.crashes:
+        if not os.path.isfile(crash.unit_path):
+          logs.error(f'Skipping missing crash unit file: {crash.unit_path}')
+          continue
+        unit_name = os.path.basename(crash.unit_path)
+        real_unit_path = os.path.realpath(crash.unit_path)
+        if unit_name in added_units:
+          if added_units[unit_name] != real_unit_path:
+            logs.error(f'Skipping crash unit with colliding name '
+                       f'{unit_name!r}: {crash.unit_path}')
+            continue
+        else:
+          zip_file.write(crash.unit_path, unit_name, zipfile.ZIP_DEFLATED)
+          added_units[unit_name] = real_unit_path
+        uploaded_crashes.append(crash)
 
-  with open(zip_filename, 'rb') as fp:
-    data = fp.read()
-    storage.upload_signed_url(data, corpus_crashes_upload_url)
-  os.remove(zip_filename)
+    if not uploaded_crashes:
+      return []
+
+    with open(zip_filename, 'rb') as fp:
+      data = fp.read()
+      if not storage.upload_signed_url(data, corpus_crashes_upload_url):
+        logs.error('Failed to upload corpus crashes zip to signed URL.')
+        return []
+  return uploaded_crashes
 
 
 def _extract_crash_blob(zip_reader, unit_name, temp_dir):
-  """Extracts |unit_name| from |zip_reader| and writes it to blobstore."""
-  crash_local_unit_path = os.path.join(temp_dir, unit_name)
-  # Extract the crash unit_path into crash_local_unit_path
-  zip_reader.extract(member=unit_name, path=temp_dir)
-  # Upload/store testcase.
-  with open(crash_local_unit_path, 'rb') as f:
-    return blobs.write_blob(f)
+  """Extracts |unit_name| from |zip_reader| and writes it to blobstore.
+
+  Returns the blob key on success, or None if extraction fails or is unsafe.
+  """
+  if (not unit_name or unit_name in ('.', '..') or os.sep in unit_name or
+      (os.altsep and os.altsep in unit_name) or '\x00' in unit_name):
+    logs.error(f'Invalid crash unit name: {unit_name!r}.')
+    return None
+
+  with tempfile.TemporaryDirectory(dir=temp_dir) as extract_dir:
+    extracted_path = zip_reader.extract(member=unit_name, path=extract_dir)
+    if (not extracted_path or not shell.is_path_inside_directory(
+        extracted_path, extract_dir, allow_missing=False) or
+        os.path.islink(extracted_path)):
+      logs.error(f'Failed to extract crash unit {unit_name!r} from archive.')
+      return None
+    return blobs.write_blob(extracted_path)
 
 
 def _process_corpus_crash(
@@ -867,6 +923,8 @@ def _process_corpus_crash(
 
   unit_name = os.path.basename(crash.unit_path)
   key = _extract_crash_blob(zip_reader, unit_name, temp_dir)
+  if not key:
+    return
 
   # Set the absolute_path property of the Testcase to a file in FUZZ_INPUTS
   # instead of the local quarantine directory.
@@ -921,34 +979,83 @@ def _process_corpus_crash(
   task_creation.create_tasks(testcase)
 
 
+def _delete_corpus_crashes_blob(corpus_crashes_blob_name):
+  """Best-effort cleanup of the uploaded corpus crashes zip blob."""
+  try:
+    blobs.delete_blob(corpus_crashes_blob_name)
+  except Exception as e:
+    logs.warning(
+        f'Failed to delete corpus crashes blob {corpus_crashes_blob_name}: {e}')
+
+
 def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
   """Process crashes found in the corpus."""
-  # TODO(metzman): Fix this function after the holiday break.
-  # if not output.corpus_pruning_task_output.crashes:
-  return
-  # pylint: disable=unreachable
+  if not output.corpus_pruning_task_output.crashes:
+    return
+
   corpus_pruning_output = output.corpus_pruning_task_output
   fuzz_target = data_handler.get_fuzz_target(output.uworker_input.fuzzer_name)
   job_type = environment.get_value('JOB_NAME')
   project_name = data_handler.get_project_name(job_type)
 
-  # Copy the crashes zip file from cloud storage into a temporary directory.
-  temp_dir = environment.get_value('BOT_TMPDIR')
   corpus_crashes_blob_name = (
       output.uworker_input.corpus_pruning_task_input.corpus_crashes_blob_name)
-  corpus_crashes_zip_local_path = os.path.join(
-      temp_dir, f'{corpus_crashes_blob_name}.zip')
-  storage.copy_file_from(
-      blobs.get_gcs_path(corpus_crashes_blob_name),
-      corpus_crashes_zip_local_path)
-  with archive.open(corpus_crashes_zip_local_path) as zip_reader:
-    for crash in corpus_pruning_output.crashes:
-      _process_corpus_crash(output, crash, fuzz_target, job_type, project_name,
-                            zip_reader, temp_dir)
+  if not corpus_crashes_blob_name:
+    logs.warning('Missing corpus_crashes_blob_name, skipping corpus crashes.')
+    return
 
-  os.remove(corpus_crashes_zip_local_path)
-  # Cleanup the uploaded zip file.
-  blobs.delete_blob(corpus_crashes_blob_name)
+  gcs_path = blobs.get_gcs_path(corpus_crashes_blob_name)
+  if not gcs_path or not storage.exists(gcs_path):
+    logs.warning(
+        f'Corpus crashes zip blob {corpus_crashes_blob_name} does not exist, '
+        'skipping.')
+    return
+
+  # Copy the crashes zip file from cloud storage into a temporary directory.
+  temp_dir = _get_temp_dir()
+  should_delete_blob = True
+  try:
+    with tempfile.TemporaryDirectory(dir=temp_dir) as work_dir:
+      corpus_crashes_zip_local_path = os.path.join(work_dir, 'crashes.zip')
+      try:
+        copied = storage.copy_file_from(gcs_path, corpus_crashes_zip_local_path)
+      except Exception as e:
+        if getattr(e, 'code', None) == 404:
+          should_delete_blob = False
+        logs.warning(
+            f'Failed to download corpus crashes zip {corpus_crashes_blob_name}:'
+            f' {e}')
+        return
+      if not copied or not os.path.exists(corpus_crashes_zip_local_path):
+        logs.warning(
+            f'Failed to download corpus crashes zip {corpus_crashes_blob_name}.'
+        )
+        return
+      if not os.path.getsize(corpus_crashes_zip_local_path):
+        logs.warning(
+            f'Corpus crashes zip {corpus_crashes_blob_name} is empty, skipping.'
+        )
+        return
+      try:
+        zip_context = archive.open(corpus_crashes_zip_local_path)
+      except Exception as e:
+        logs.warning(
+            f'Corpus crashes zip {corpus_crashes_blob_name} is not a valid '
+            f'zip file: {e}')
+        return
+
+      with zip_context as zip_reader:
+        for crash in corpus_pruning_output.crashes:
+          try:
+            _process_corpus_crash(output, crash, fuzz_target, job_type,
+                                  project_name, zip_reader, work_dir)
+          except Exception as e:
+            logs.error(
+                f'Failed to process corpus crash {crash.crash_state!r}: {e}')
+  finally:
+    if should_delete_blob:
+      # Cleanup the uploaded zip file.
+      _delete_corpus_crashes_blob(corpus_crashes_blob_name)
 
 
 def _select_targets_and_jobs_for_pollination(engine_name, current_fuzzer_name):
@@ -1137,17 +1244,21 @@ def _utask_main(uworker_input):
     result = do_corpus_pruning(context, revision)
     issue_metadata = engine_common.get_fuzz_target_issue_metadata(fuzz_target)
     issue_metadata = issue_metadata or {}
-    # TODO(metzman): Fix this issue.
-    # _upload_corpus_crashes_zip(
-    #     result,
-    #     uworker_input.corpus_pruning_task_input.corpus_crashes_blob_name,
-    #     uworker_input.corpus_pruning_task_input.corpus_crashes_upload_url)
+    crashes = []
+    if result.crashes:
+      try:
+        crashes = _upload_corpus_crashes_zip(
+            result,
+            uworker_input.corpus_pruning_task_input.corpus_crashes_blob_name,
+            uworker_input.corpus_pruning_task_input.corpus_crashes_upload_url)
+      except Exception as e:
+        logs.error(f'Failed to upload corpus crashes zip: {e}')
     uworker_output = uworker_msg_pb2.Output(  # pylint: disable=no-member
         corpus_pruning_task_output=uworker_msg_pb2.CorpusPruningTaskOutput(  # pylint: disable=no-member
             coverage_info=_extract_coverage_information(context, result),
             fuzzer_binary_name=result.fuzzer_binary_name,
             crash_revision=result.revision,
-            crashes=result.crashes,
+            crashes=crashes,
             corpus_backup_uploaded=bool(
                 result.coverage_info.corpus_backup_location)),
         issue_metadata=json.dumps(issue_metadata))
@@ -1363,7 +1474,10 @@ def _utask_postprocess(output):
   _update_latest_backup(output)
   _record_cross_pollination_stats(output)
   _save_coverage_information(output)
-  _process_corpus_crashes(output)
+  try:
+    _process_corpus_crashes(output)
+  except Exception as e:
+    logs.error(f'Failed to process corpus crashes: {e}')
   data_handler.update_task_status(task_name, data_types.TaskState.FINISHED)
 
 
