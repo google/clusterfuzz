@@ -59,6 +59,7 @@ UNUSED_HEARTBEAT_THRESHOLD = 15
 
 VRP_UPLOAD_COMPONENT_ID = 1600865
 CHROMIUM_COMPONENT_ID = 1363614
+WEBML_COMPONENT_ID = '1456206'
 
 ProjectMap = collections.namedtuple('ProjectMap', 'jobs platforms')
 
@@ -1122,6 +1123,19 @@ def update_component_labels_and_id(policy, testcase, issue):
   component_id = _get_predator_result_item(testcase,
                                            'suspected_buganizer_component_id')
 
+  # On Windows, libFuzzer reports timeouts from a timer thread, so the stack
+  # may contain only libFuzzer frames. Route the WebNN graph implementation
+  # fuzzer and its generated FuzzTest wrappers by target name instead.
+  # TODO(b/599420817): Remove this special case once Predator routes timeouts
+  # to the fuzzer's component.
+  is_webnn_graph_impl_timeout = (
+      testcase.is_chromium() and testcase.crash_type == 'Timeout' and
+      (testcase.get_metadata('fuzzer_binary_name') or '').startswith(
+          'webnn_graph_impl_fuzzer'))
+  if is_webnn_graph_impl_timeout:
+    components = ['Blink>WebML']
+    component_id = WEBML_COMPONENT_ID
+
   # These bugs were filed via the direct upload and hence specific to the
   # google issue tracker.
   if getattr(issue, 'component_id', None) == VRP_UPLOAD_COMPONENT_ID:
@@ -1197,8 +1211,10 @@ def update_component_labels_and_id(policy, testcase, issue):
             data_types.CHROMIUM_ISSUE_PREDATOR_WRONG_COMPONENTS_LABEL))
     issue_comment = (
         'Automatically applying components based on crash stacktrace and '
-        'information from OWNERS files.\n\n'
-        f'If this is incorrect, please apply the {label_text}.')
+        'information from OWNERS files.')
+    if is_webnn_graph_impl_timeout:
+      issue_comment = 'Automatically routing this WebNN timeout to WebML.'
+    issue_comment += f'\n\nIf this is incorrect, please apply the {label_text}.'
   else:
     issue_comment = ('Skipping component reassignment because of label '
                      f'{skip_component_change_for_label}')
