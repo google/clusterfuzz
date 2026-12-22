@@ -16,6 +16,8 @@ import asyncio
 import collections
 import datetime
 import json
+import math
+import ntpath
 import os
 import random
 import shutil
@@ -906,6 +908,128 @@ def _upload_corpus_crashes_zip(result: CorpusPruningResult,
   return uploaded_crashes
 
 
+_STRING_ISSUE_METADATA_KEYS = frozenset({
+    'issue_labels',
+    'issue_components',
+    'issue_owners',
+})
+
+_MAX_ISSUE_METADATA_DEPTH = 32
+
+
+def _reject_json_constant(constant):
+  raise ValueError(f'Unsupported JSON constant: {constant}')
+
+
+def _is_valid_json_value(value, max_depth=_MAX_ISSUE_METADATA_DEPTH):
+  """Returns False if |value| has non-finite floats or exceeds |max_depth|."""
+  stack = [(value, 0)]
+  while stack:
+    current, depth = stack.pop()
+    if depth > max_depth:
+      return False
+    if isinstance(current, float):
+      if not math.isfinite(current):
+        return False
+    elif isinstance(current, dict):
+      stack.extend((v, depth + 1) for v in current.values())
+    elif isinstance(current, list):
+      stack.extend((v, depth + 1) for v in current)
+  return True
+
+
+def _sanitize_nested_issue_metadata(nested):
+  """Validates the nested 'issue_metadata' dict for downstream consumers."""
+  if not isinstance(nested, dict) or not _is_valid_json_value(nested):
+    logs.warning('Ignoring invalid nested issue_metadata.')
+    return None
+  sanitized_nested = {}
+  for key, value in nested.items():
+    if not isinstance(key, str):
+      continue
+    if key == 'additional_fields':
+      if not isinstance(value, dict) or not all(
+          isinstance(k, str) for k in value):
+        logs.warning('Ignoring invalid issue_metadata.additional_fields.')
+        continue
+    elif key == 'assignee' and not isinstance(value, str):
+      logs.warning('Ignoring non-string issue_metadata.assignee.')
+      continue
+    sanitized_nested[key] = value
+  return sanitized_nested or None
+
+
+def _parse_corpus_pruning_issue_metadata(raw_issue_metadata):
+  """Parses, sanitizes, and allowlists untrusted issue_metadata JSON."""
+  if not raw_issue_metadata:
+    return {}
+  try:
+    parsed = json.loads(
+        raw_issue_metadata, parse_constant=_reject_json_constant)
+  except (json.JSONDecodeError, TypeError, ValueError, OverflowError,
+          RecursionError) as e:
+    logs.warning(f'Ignoring invalid issue metadata: {e}')
+    return {}
+
+  if not isinstance(parsed, dict):
+    logs.warning(f'Ignoring non-dict issue metadata: {type(parsed).__name__}')
+    return {}
+
+  allowed = {}
+  for key, value in parsed.items():
+    if key in _STRING_ISSUE_METADATA_KEYS:
+      if isinstance(value, str):
+        allowed[key] = value
+      else:
+        logs.warning(f'Ignoring non-string issue metadata for {key}.')
+    elif key == 'issue_metadata':
+      nested = _sanitize_nested_issue_metadata(value)
+      if nested:
+        allowed[key] = nested
+    else:
+      logs.warning(f'Ignoring disallowed corpus pruning issue metadata: {key}')
+
+  try:
+    return data_handler.sanitize_issue_metadata(allowed)
+  except (TypeError, ValueError, OverflowError, RecursionError) as e:
+    logs.warning(f'Ignoring invalid issue metadata: {e}')
+    return {}
+
+
+def _is_valid_platform_value(value, allow_colons=False):
+  """Returns whether |value| is a safe, well-formed platform identifier."""
+  if not value:
+    return False
+  if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7f for ch in value):
+    return False
+  if not allow_colons and ':' in value:
+    return False
+  return bool(environment.base_platform(value))
+
+
+def _resolve_testcase_platform(output: uworker_msg_pb2.Output):  # pylint: disable=no-member
+  """Validates and returns (platform, platform_id) from |output|."""
+  platform = output.platform.strip().lower() if output.platform else None
+  platform_id = (
+      output.platform_id.strip().lower() if output.platform_id else None)
+  if platform and not _is_valid_platform_value(platform, allow_colons=False):
+    logs.warning(f'Ignoring invalid platform value: {output.platform!r}')
+    platform = None
+  if platform_id and not _is_valid_platform_value(
+      platform_id, allow_colons=True):
+    logs.warning(f'Ignoring invalid platform_id value: {output.platform_id!r}')
+    platform_id = None
+  if platform and platform_id:
+    base_platform_id = environment.base_platform(platform_id)
+    is_android_subplatform = (
+        base_platform_id == 'android' and platform.startswith('android_'))
+    if base_platform_id != platform and not is_android_subplatform:
+      logs.warning(f'Ignoring mismatched platform {platform!r} and platform_id '
+                   f'{platform_id!r}.')
+      return None, None
+  return platform, platform_id
+
+
 def _extract_crash_blob(zip_reader, unit_name, temp_dir):
   """Extracts |unit_name| from |zip_reader| and writes it to blobstore.
 
@@ -913,7 +1037,8 @@ def _extract_crash_blob(zip_reader, unit_name, temp_dir):
   archive cannot exhaust tworker disk space. Returns the blob key on success,
   or None if extraction fails or is unsafe.
   """
-  if (not unit_name or unit_name in ('.', '..') or os.sep in unit_name or
+  if (not unit_name or unit_name in ('.', '..') or '/' in unit_name or
+      '\\' in unit_name or ':' in unit_name or os.sep in unit_name or
       (os.altsep and os.altsep in unit_name) or '\x00' in unit_name):
     logs.error(f'Invalid crash unit name: {unit_name!r}.')
     return None
@@ -972,7 +1097,7 @@ def _process_corpus_crash(
       crash.crash_type,
       crash.crash_state,
       crash.security_flag,
-      fuzz_target=fuzz_target.project_qualified_name())
+      fuzz_target=fuzz_target.fully_qualified_name())
   if existing_testcase:
     return
 
@@ -982,7 +1107,7 @@ def _process_corpus_crash(
   comment = (f'Fuzzer {fuzz_target.project_qualified_name()} generated corpus'
              f' testcase crashed (r{crash_revision})')
 
-  unit_name = os.path.basename(crash.unit_path)
+  unit_name = ntpath.basename(crash.unit_path)
   key = _extract_crash_blob(zip_reader, unit_name, temp_dir)
   if not key:
     return
@@ -991,6 +1116,11 @@ def _process_corpus_crash(
   # instead of the local quarantine directory.
   absolute_testcase_path = os.path.join(
       environment.get_value('FUZZ_INPUTS'), 'testcase')
+
+  # Validate untrusted metadata and platform fields before storing the Testcase
+  # so a parse or validation failure cannot leave an orphaned Datastore entity.
+  issue_metadata = _parse_corpus_pruning_issue_metadata(output.issue_metadata)
+  platform, platform_id = _resolve_testcase_platform(output)
 
   # TODO(b/556173460): Set trusted based on
   # the job when we start doing untrusted engine fuzzing
@@ -1016,24 +1146,24 @@ def _process_corpus_crash(
       window_argument=None,
       timeout_multiplier=1.0,
       minimized_arguments=minimized_arguments,
-      trusted=True)
+      trusted=True,
+      platform=platform,
+      platform_id=platform_id)
 
-  # Set fuzzer_binary_name in testcase metadata.
   testcase = data_handler.get_testcase_by_id(testcase_id)
-  testcase.set_metadata('fuzzer_binary_name',
-                        corpus_pruning_output.fuzzer_binary_name)
+  for metadata_key, metadata_value in issue_metadata.items():
+    testcase.set_metadata(metadata_key, metadata_value, update_testcase=False)
+
+  # Set fuzzer_binary_name from the trusted FuzzTarget entity after untrusted
+  # issue_metadata so it cannot be spoofed or overwritten.
+  testcase.set_metadata(
+      'fuzzer_binary_name', fuzz_target.binary, update_testcase=False)
+  testcase.put()
+
   events.emit(
       events.TestcaseCreationEvent(
           testcase=testcase,
           creation_origin=events.TestcaseOrigin.CORPUS_PRUNING))
-
-  if output.issue_metadata:
-    issue_metadata = data_handler.sanitize_issue_metadata(
-        json.loads(output.issue_metadata))
-    for metadata_key, metadata_value in issue_metadata.items():
-      testcase.set_metadata(metadata_key, metadata_value, update_testcase=False)
-
-    testcase.put()
 
   # Create additional tasks for testcase (starting with minimization).
   testcase = data_handler.get_testcase_by_id(testcase_id)
@@ -1056,16 +1186,30 @@ def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=
 
   corpus_pruning_output = output.corpus_pruning_task_output
   fuzz_target = data_handler.get_fuzz_target(output.uworker_input.fuzzer_name)
-  job_type = environment.get_value('JOB_NAME')
-  project_name = data_handler.get_project_name(job_type)
-
+  job_type = output.uworker_input.job_type
   corpus_crashes_blob_name = (
       output.uworker_input.corpus_pruning_task_input.corpus_crashes_blob_name)
+  gcs_path = (
+      blobs.get_gcs_path(corpus_crashes_blob_name)
+      if corpus_crashes_blob_name else None)
+
+  if not fuzz_target:
+    logs.error(f'Fuzz target {output.uworker_input.fuzzer_name!r} not found, '
+               'skipping corpus crashes.')
+    if gcs_path and storage.get_object_size(gcs_path) is not None:
+      _delete_corpus_crashes_blob(corpus_crashes_blob_name)
+    return
+
+  if not job_type:
+    logs.error('Missing job_type, skipping corpus crashes.')
+    if gcs_path and storage.get_object_size(gcs_path) is not None:
+      _delete_corpus_crashes_blob(corpus_crashes_blob_name)
+    return
+
   if not corpus_crashes_blob_name:
     logs.error('Missing corpus_crashes_blob_name, skipping corpus crashes.')
     return
 
-  gcs_path = blobs.get_gcs_path(corpus_crashes_blob_name)
   if not gcs_path:
     logs.error(
         f'Corpus crashes zip blob {corpus_crashes_blob_name} does not exist, '
@@ -1078,6 +1222,8 @@ def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=
         f'Corpus crashes zip blob {corpus_crashes_blob_name} does not exist, '
         'skipping.')
     return
+
+  project_name = data_handler.get_project_name(job_type)
 
   # Copy the crashes zip file from cloud storage into a temporary directory.
   temp_dir = _get_temp_dir()
