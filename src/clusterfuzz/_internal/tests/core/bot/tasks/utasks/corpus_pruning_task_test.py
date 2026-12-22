@@ -21,6 +21,9 @@ import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
+import zipfile
+
+from google.cloud import exceptions as gcs_exceptions
 
 from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.bot.fuzzers import options
@@ -35,6 +38,7 @@ from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.google_cloud_utils import blobs
 from clusterfuzz._internal.google_cloud_utils import storage
+from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.protos import uworker_msg_pb2
 from clusterfuzz._internal.system import archive
 from clusterfuzz._internal.system import environment
@@ -277,20 +281,19 @@ class CorpusPruningTest(unittest.TestCase, BaseTest):
         '6fa8c57336628a7d733f684dc9404fbd09020543',
     ], corpus)
 
-    # TODO(metzman): Re-enable this when we re-enable corpus crash reporting.
-    # testcases = list(data_types.Testcase.query())
-    # self.assertEqual(1, len(testcases))
-    # self.assertEqual('Null-dereference WRITE', testcases[0].crash_type)
-    # self.assertEqual('Foo\ntest_fuzzer.cc\n', testcases[0].crash_state)
-    # self.assertEqual(1337, testcases[0].crash_revision)
-    # self.assertEqual('test_fuzzer',
-    #                  testcases[0].get_metadata('fuzzer_binary_name'))
-    # self.assertEqual('label1,label2', testcases[0].get_metadata('issue_labels'))
-    # self.mock.emit.assert_called_once_with(
-    #     events.TestcaseCreationEvent(
-    #         testcase=testcases[0],
-    #         creation_origin=events.TestcaseOrigin.CORPUS_PRUNING,
-    #         uploader=None))
+    testcases = list(data_types.Testcase.query())
+    self.assertEqual(1, len(testcases))
+    self.assertEqual('Null-dereference WRITE', testcases[0].crash_type)
+    self.assertEqual('Foo\ntest_fuzzer.cc\n', testcases[0].crash_state)
+    self.assertEqual(1337, testcases[0].crash_revision)
+    self.assertEqual('test_fuzzer',
+                     testcases[0].get_metadata('fuzzer_binary_name'))
+    self.assertEqual('label1,label2', testcases[0].get_metadata('issue_labels'))
+    self.mock.emit.assert_called_once_with(
+        events.TestcaseCreationEvent(
+            testcase=testcases[0],
+            creation_origin=events.TestcaseOrigin.CORPUS_PRUNING,
+            uploader=None))
 
     today = datetime.datetime.utcnow().date()
     # get_coverage_information on test_fuzzer rather than libFuzzer_test_fuzzer
@@ -758,16 +761,32 @@ class CrashProcessingTest(unittest.TestCase, BaseTest):
   def setUp(self):
     """Set up."""
     BaseTest.setUp(self)
-    helpers.patch_environ(self)
     (self.corpus_crashes_blob_name,
      self.corpus_crashes_upload_url) = blobs.get_blob_signed_upload_url()
     self.temp_dir = tempfile.mkdtemp()
 
+  def _make_crash_output(self, crashes, blob_name=None):
+    """Builds a minimal Output proto for _process_corpus_crashes tests."""
+    if blob_name is None:
+      blob_name = self.corpus_crashes_blob_name
+    uworker_input = uworker_msg_pb2.Input(
+        job_type='libfuzzer_asan_job',
+        fuzzer_name='libFuzzer_test_fuzzer',
+        corpus_pruning_task_input=uworker_msg_pb2.CorpusPruningTaskInput(
+            corpus_crashes_blob_name=blob_name,
+            corpus_crashes_upload_url=self.corpus_crashes_upload_url))
+    return uworker_msg_pb2.Output(
+        uworker_input=uworker_input,
+        corpus_pruning_task_output=uworker_msg_pb2.CorpusPruningTaskOutput(
+            fuzzer_binary_name='test_fuzzer',
+            crash_revision=1337,
+            crashes=crashes))
+
   def test_upload_corpus_crashes_zip(self):
     """Test that _upload_corpus_crashes_zip works as expected."""
-
-    os.makedirs('a/b')
-    unit1_path = 'a/b/unit1'
+    dir_a = os.path.join(self.temp_dir, 'a', 'b')
+    os.makedirs(dir_a)
+    unit1_path = os.path.join(dir_a, 'unit1')
     with open(unit1_path, 'w') as f:
       f.write('unit1_contents')
 
@@ -779,8 +798,9 @@ class CrashProcessingTest(unittest.TestCase, BaseTest):
         unit_path=unit1_path,
         security_flag=False)
 
-    os.makedirs('c/d')
-    unit2_path = 'c/d/unit2'
+    dir_c = os.path.join(self.temp_dir, 'c', 'd')
+    os.makedirs(dir_c)
+    unit2_path = os.path.join(dir_c, 'unit2')
     with open(unit2_path, 'w') as f:
       f.write('unit2_contents')
 
@@ -799,8 +819,10 @@ class CrashProcessingTest(unittest.TestCase, BaseTest):
         revision='1234',
         cross_pollination_stats=None)
 
-    corpus_pruning_task._upload_corpus_crashes_zip(
-        result, self.corpus_crashes_blob_name, self.corpus_crashes_upload_url)
+    uploaded = corpus_pruning_task._upload_corpus_crashes_zip(
+        result, self.corpus_crashes_upload_url)
+    self.assertEqual([crash1, crash2], uploaded)
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
 
     corpus_crashes_zip_local_path = os.path.join(
         self.temp_dir, f'{self.corpus_crashes_blob_name}.zip')
@@ -808,22 +830,754 @@ class CrashProcessingTest(unittest.TestCase, BaseTest):
         blobs.get_gcs_path(self.corpus_crashes_blob_name),
         corpus_crashes_zip_local_path)
 
+    extract_dir = os.path.join(self.temp_dir, 'extracted')
+    os.makedirs(extract_dir)
     with archive.open(corpus_crashes_zip_local_path) as zip_reader:
       members = zip_reader.list_members()
       self.assertEqual(2, len(members))
-      zip_reader.extract_all(self.temp_dir)
+      zip_reader.extract_all(extract_dir)
 
-      with open(os.path.join(self.temp_dir, os.path.basename(unit1_path)),
+      with open(os.path.join(extract_dir, os.path.basename(unit1_path)),
                 'r') as f:
         self.assertEqual('unit1_contents', f.read())
 
-      with open(os.path.join(self.temp_dir, os.path.basename(unit2_path)),
+      with open(os.path.join(extract_dir, os.path.basename(unit2_path)),
                 'r') as f:
         self.assertEqual('unit2_contents', f.read())
 
+  def test_upload_corpus_crashes_zip_no_crashes(self):
+    """Test that _upload_corpus_crashes_zip skips upload when crashes empty."""
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=[],
+        fuzzer_binary_name='fuzzer_binary_name',
+        revision='1234',
+        cross_pollination_stats=None)
+
+    with patch('clusterfuzz._internal.google_cloud_utils.storage.'
+               'upload_signed_url') as mock_upload:
+      uploaded = corpus_pruning_task._upload_corpus_crashes_zip(
+          result, self.corpus_crashes_upload_url)
+      self.assertEqual([], uploaded)
+      mock_upload.assert_not_called()
+
+  def test_upload_corpus_crashes_zip_skips_missing_and_dedups_units(self):
+    """Test missing unit files are skipped and duplicate basenames deduped."""
+    unit_path = os.path.join(self.temp_dir, 'same_sha')
+    with open(unit_path, 'w') as f:
+      f.write('crash_bytes')
+
+    missing_crash = uworker_msg_pb2.CrashInfo(
+        crash_state='missing_state',
+        crash_type='Null-dereference',
+        crash_address='0x0',
+        crash_stacktrace='trace0',
+        unit_path=os.path.join(self.temp_dir, 'does_not_exist'),
+        security_flag=False)
+    crash1 = uworker_msg_pb2.CrashInfo(
+        crash_state='state1',
+        crash_type='Null-dereference',
+        crash_address='0x0',
+        crash_stacktrace='trace1',
+        unit_path=unit_path,
+        security_flag=False)
+    crash2 = uworker_msg_pb2.CrashInfo(
+        crash_state='state2',
+        crash_type='Null-dereference',
+        crash_address='0x0',
+        crash_stacktrace='trace2',
+        unit_path=unit_path,
+        security_flag=False)
+
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=[missing_crash, crash1, crash2],
+        fuzzer_binary_name='fuzzer_binary_name',
+        revision='1234',
+        cross_pollination_stats=None)
+
+    uploaded = corpus_pruning_task._upload_corpus_crashes_zip(
+        result, self.corpus_crashes_upload_url)
+    self.assertEqual([crash1, crash2], uploaded)
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+    zip_path = os.path.join(self.temp_dir, 'downloaded.zip')
+    storage.copy_file_from(
+        blobs.get_gcs_path(self.corpus_crashes_blob_name), zip_path)
+    with archive.open(zip_path) as zip_reader:
+      self.assertEqual(['same_sha'],
+                       [m.name for m in zip_reader.list_members()])
+
+  def test_upload_corpus_crashes_zip_all_missing_or_empty_url(self):
+    """Test no upload happens when all files are missing or upload URL empty."""
+    missing_crash = uworker_msg_pb2.CrashInfo(
+        crash_state='missing_state',
+        crash_type='Null-dereference',
+        crash_address='0x0',
+        crash_stacktrace='trace0',
+        unit_path=os.path.join(self.temp_dir, 'does_not_exist'),
+        security_flag=False)
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=[missing_crash],
+        fuzzer_binary_name='fuzzer_binary_name',
+        revision='1234',
+        cross_pollination_stats=None)
+
+    with patch('clusterfuzz._internal.google_cloud_utils.storage.'
+               'upload_signed_url') as mock_upload:
+      self.assertEqual([],
+                       corpus_pruning_task._upload_corpus_crashes_zip(
+                           result, self.corpus_crashes_upload_url))
+      self.assertEqual([],
+                       corpus_pruning_task._upload_corpus_crashes_zip(
+                           result, ''))
+      mock_upload.assert_not_called()
+
+  def test_upload_corpus_crashes_zip_colliding_basename_skipped(self):
+    """Test colliding basenames from different paths are skipped safely."""
+    dir1 = os.path.join(self.temp_dir, 'd1')
+    dir2 = os.path.join(self.temp_dir, 'd2')
+    os.makedirs(dir1)
+    os.makedirs(dir2)
+    unit1_path = os.path.join(dir1, 'dup_name')
+    unit2_path = os.path.join(dir2, 'dup_name')
+    with open(unit1_path, 'w') as f:
+      f.write('bytes1')
+    with open(unit2_path, 'w') as f:
+      f.write('bytes2')
+
+    crash1 = uworker_msg_pb2.CrashInfo(
+        crash_state='state1',
+        crash_type='Null-dereference',
+        crash_address='0x0',
+        crash_stacktrace='trace1',
+        unit_path=unit1_path,
+        security_flag=False)
+    crash2 = uworker_msg_pb2.CrashInfo(
+        crash_state='state2',
+        crash_type='Null-dereference',
+        crash_address='0x0',
+        crash_stacktrace='trace2',
+        unit_path=unit2_path,
+        security_flag=False)
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=[crash1, crash2],
+        fuzzer_binary_name='fuzzer_binary_name',
+        revision='1234',
+        cross_pollination_stats=None)
+
+    uploaded = corpus_pruning_task._upload_corpus_crashes_zip(
+        result, self.corpus_crashes_upload_url)
+    self.assertEqual([crash1], uploaded)
+
+  def test_upload_corpus_crashes_zip_upload_returns_false(self):
+    """Test upload_signed_url returning False clears uploaded crashes."""
+    unit_path = os.path.join(self.temp_dir, 'unit1')
+    with open(unit_path, 'w') as f:
+      f.write('crash_bytes')
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='state1',
+        crash_type='Null-dereference',
+        crash_address='0x0',
+        crash_stacktrace='trace1',
+        unit_path=unit_path,
+        security_flag=False)
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=[crash],
+        fuzzer_binary_name='fuzzer_binary_name',
+        revision='1234',
+        cross_pollination_stats=None)
+
+    with patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        return_value=False):
+      uploaded = corpus_pruning_task._upload_corpus_crashes_zip(
+          result, self.corpus_crashes_upload_url)
+    self.assertEqual([], uploaded)
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_utask_main_upload_failure_does_not_fail_pruning(self):
+    """Test that crash zip upload failures do not fail pruning or latest.zip."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.build_management.build_manager.setup_build',
+        'clusterfuzz._internal.base.utils.get_application_id',
+        'clusterfuzz._internal.datastore.data_handler.update_task_status',
+        'clusterfuzz._internal.datastore.data_handler.get_task_status',
+        'clusterfuzz._internal.google_cloud_utils.storage.copy_blob',
+    ])
+    self.mock.setup_build.side_effect = self._mock_setup_build
+    self.mock.get_application_id.return_value = 'project'
+    self.mock.get_task_status.return_value = data_types.TaskStatus(
+        status=data_types.TaskState.FINISHED)
+    self.mock.copy_blob.return_value = True
+
+    uworker_input = corpus_pruning_task.utask_preprocess(
+        job_type='libfuzzer_asan_job',
+        fuzzer_name='libFuzzer_test_fuzzer',
+        uworker_env={})
+    with patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        side_effect=RuntimeError('upload failed')) as mock_upload:
+      output = corpus_pruning_task.utask_main(uworker_input)
+      mock_upload.assert_called_once()
+
+    self.assertFalse(output.HasField('error_type'))
+    self.assertTrue(output.corpus_pruning_task_output.corpus_backup_uploaded)
+    self.assertEqual(0, len(output.corpus_pruning_task_output.crashes))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+    output.uworker_input.CopyFrom(uworker_input)
+    corpus_pruning_task.utask_postprocess(output)
+    self.mock.copy_blob.assert_called_once_with(
+        uworker_input.corpus_pruning_task_input.dated_backup_gcs_url,
+        uworker_input.corpus_pruning_task_input.latest_backup_gcs_url)
+    self.mock.update_task_status.assert_any_call(
+        'corpus_pruning_libFuzzer_test_fuzzer_libfuzzer_asan_job',
+        data_types.TaskState.FINISHED)
+    self.assertEqual(0, len(list(data_types.Testcase.query())))
+
+  def test_process_corpus_crashes_empty_zip_blob(self):
+    """Test rolling-deploy safety when crashes zip blob is 0 bytes."""
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='Foo\ntest_fuzzer.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='stacktrace',
+        unit_path='crash-abc',
+        security_flag=False)
+    output = self._make_crash_output([crash])
+
+    # blobs.get_blob_signed_upload_url() created a 0-byte placeholder blob,
+    # matching an in-flight pre-fix uworker that never uploaded a zip.
+    with patch('clusterfuzz._internal.google_cloud_utils.storage.copy_file_from'
+              ) as mock_copy:
+      corpus_pruning_task._process_corpus_crashes(output)
+      mock_copy.assert_not_called()
+
+    self.assertEqual(0, len(list(data_types.Testcase.query())))
+    self.assertIsNone(
+        storage.get(blobs.get_gcs_path(self.corpus_crashes_blob_name)))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_process_corpus_crashes_missing_blob_and_gcs_not_found(self):
+    """Test missing blob skips copy/delete and handles GCS NotFound race."""
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='Foo\ntest_fuzzer.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='stacktrace',
+        unit_path='crash-abc',
+        security_flag=False)
+
+    # Empty blob name should return cleanly without raising ValueError.
+    corpus_pruning_task._process_corpus_crashes(
+        self._make_crash_output([crash], blob_name=''))
+
+    # Already-deleted blob should skip copy_file_from and delete_blob.
+    blobs.delete_blob(self.corpus_crashes_blob_name)
+    output = self._make_crash_output([crash])
+    with patch('clusterfuzz._internal.google_cloud_utils.storage.copy_file_from'
+              ) as mock_copy, patch(
+                  'clusterfuzz._internal.google_cloud_utils.blobs.delete_blob'
+              ) as mock_delete:
+      corpus_pruning_task._process_corpus_crashes(output)
+      mock_copy.assert_not_called()
+      mock_delete.assert_not_called()
+
+    # Simulate real GCS race: get_object_size() returns non-zero, then
+    # copy_file_from raises google.cloud.exceptions.NotFound. delete_blob
+    # should be skipped on 404.
+    with patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.get_object_size',
+        return_value=128), patch(
+            'clusterfuzz._internal.google_cloud_utils.storage.copy_file_from',
+            side_effect=gcs_exceptions.NotFound('missing')), patch(
+                'clusterfuzz._internal.google_cloud_utils.blobs.delete_blob'
+            ) as mock_delete:
+      corpus_pruning_task._process_corpus_crashes(output)
+      mock_delete.assert_not_called()
+
+    # Simulate FileSystemProvider returning False from copy_file_from.
+    with patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.get_object_size',
+        return_value=128), patch(
+            'clusterfuzz._internal.google_cloud_utils.storage.copy_file_from',
+            return_value=False), patch(
+                'clusterfuzz._internal.google_cloud_utils.blobs.delete_blob'
+            ) as mock_delete:
+      corpus_pruning_task._process_corpus_crashes(output)
+      mock_delete.assert_called_once_with(self.corpus_crashes_blob_name)
+    self.assertEqual(0, len(list(data_types.Testcase.query())))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_process_corpus_crashes_corrupt_zip_blob(self):
+    """Test corrupt zip blob is handled gracefully and cleaned up."""
+    storage.write_data(b'not a valid zip file',
+                       blobs.get_gcs_path(self.corpus_crashes_blob_name))
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='Foo\ntest_fuzzer.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='stacktrace',
+        unit_path='crash-abc',
+        security_flag=False)
+    output = self._make_crash_output([crash])
+
+    corpus_pruning_task._process_corpus_crashes(output)
+
+    self.assertEqual(0, len(list(data_types.Testcase.query())))
+    self.assertIsNone(
+        storage.get(blobs.get_gcs_path(self.corpus_crashes_blob_name)))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+    # Also handle UnicodeDecodeError from archive.open on malformed zip.
+    blob_name2, _ = blobs.get_blob_signed_upload_url()
+    storage.write_data(b'PK\x03\x04invalid', blobs.get_gcs_path(blob_name2))
+    output2 = self._make_crash_output([crash], blob_name=blob_name2)
+    with patch(
+        'clusterfuzz._internal.system.archive.open',
+        side_effect=UnicodeDecodeError('utf-8', b'\xff', 0, 1, 'invalid')):
+      corpus_pruning_task._process_corpus_crashes(output2)
+    self.assertEqual(0, len(list(data_types.Testcase.query())))
+    self.assertIsNone(storage.get(blobs.get_gcs_path(blob_name2)))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_extract_crash_blob_streaming_limits_and_invalid_members(self):
+    """Test _extract_crash_blob bounds decompressed size and rejects bad
+    members."""
+    zip_path = os.path.join(self.temp_dir, 'bomb.zip')
+    with zipfile.ZipFile(zip_path, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+      zf.writestr('exact_unit', b'A' * 1024)
+      zf.writestr('oversized_unit', b'\x00' * (100 * 1024))
+      zf.writestr('dir_member/', '')
+
+    with patch.object(corpus_pruning_task, 'MAX_CORPUS_CRASH_UNIT_SIZE', 1024):
+      with archive.open(zip_path) as zip_reader:
+        # Exact boundary succeeds.
+        key = corpus_pruning_task._extract_crash_blob(zip_reader, 'exact_unit',
+                                                      self.bot_tmpdir)
+        self.assertIsNotNone(key)
+        self.assertEqual(b'A' * 1024, blobs.read_key(key))
+
+        # Highly compressed zip-bomb member exceeding the limit is rejected.
+        with patch('clusterfuzz._internal.google_cloud_utils.blobs.write_blob'
+                  ) as mock_write:
+          self.assertIsNone(
+              corpus_pruning_task._extract_crash_blob(
+                  zip_reader, 'oversized_unit', self.bot_tmpdir))
+          mock_write.assert_not_called()
+
+        # Directory / missing / invalid member names are rejected.
+        for bad_name in ('', '.', '..', 'dir_member', 'dir_member/', 'sub/unit',
+                         'bad\x00name', 'missing_unit'):
+          self.assertIsNone(
+              corpus_pruning_task._extract_crash_blob(zip_reader, bad_name,
+                                                      self.bot_tmpdir))
+
+    # Archive reader returning None from open() (e.g. non-regular tar member).
+    class FakeZipReader:
+
+      def open(self, member):
+        del member
+
+    self.assertIsNone(
+        corpus_pruning_task._extract_crash_blob(FakeZipReader(), 'non_regular',
+                                                self.bot_tmpdir))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_process_corpus_crashes_caps_crash_count_and_zip_size(self):
+    """Test untrusted crash count and zip size caps bound tworker work."""
+    # Oversized zip blob rejected pre-download via storage.get_object_size
+    # without calling copy_file_from, while still cleaning up the blob.
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='state_0',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace',
+        unit_path='unit1',
+        security_flag=False)
+    output_oversized = self._make_crash_output([crash])
+    with patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.get_object_size',
+        return_value=corpus_pruning_task.MAX_CORPUS_CRASHES_ZIP_SIZE + 1
+    ), patch('clusterfuzz._internal.google_cloud_utils.storage.copy_file_from'
+            ) as mock_copy:
+      corpus_pruning_task._process_corpus_crashes(output_oversized)
+      mock_copy.assert_not_called()
+    self.assertEqual(0, len(list(data_types.Testcase.query())))
+    self.assertIsNone(
+        storage.get(blobs.get_gcs_path(self.corpus_crashes_blob_name)))
+
+    # Post-download TOCTOU oversized zip rejected before archive.open.
+    blob_name_toctou, _ = blobs.get_blob_signed_upload_url()
+    storage.write_data(b'A' * 2048, blobs.get_gcs_path(blob_name_toctou))
+    output_toctou = self._make_crash_output([crash], blob_name=blob_name_toctou)
+    with patch.object(
+        corpus_pruning_task, 'MAX_CORPUS_CRASHES_ZIP_SIZE', 1024), patch(
+            'clusterfuzz._internal.google_cloud_utils.storage.'
+            'get_object_size',
+            return_value=512), patch(
+                'clusterfuzz._internal.system.archive.open') as mock_open:
+      corpus_pruning_task._process_corpus_crashes(output_toctou)
+      mock_open.assert_not_called()
+    self.assertIsNone(storage.get(blobs.get_gcs_path(blob_name_toctou)))
+
+    # Unbounded crash count referencing one member is capped at
+    # MAX_CORPUS_CRASHES.
+    blob_name_cap, _ = blobs.get_blob_signed_upload_url()
+    zip_path = os.path.join(self.temp_dir, 'many_crashes.zip')
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+      zf.writestr('shared_unit', b'crash_bytes')
+    storage.copy_file_to(zip_path, blobs.get_gcs_path(blob_name_cap))
+    many_crashes = [
+        uworker_msg_pb2.CrashInfo(
+            crash_state=f'unique_state_{i}',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace',
+            unit_path='shared_unit',
+            security_flag=False) for i in range(5)
+    ]
+    output_cap = self._make_crash_output(many_crashes, blob_name=blob_name_cap)
+    with patch.object(corpus_pruning_task, 'MAX_CORPUS_CRASHES', 2):
+      corpus_pruning_task._process_corpus_crashes(output_cap)
+    testcases = list(data_types.Testcase.query())
+    self.assertEqual(2, len(testcases))
+    self.assertEqual({'unique_state_0', 'unique_state_1'},
+                     {tc.crash_state for tc in testcases})
+    self.assertIsNone(storage.get(blobs.get_gcs_path(blob_name_cap)))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_upload_corpus_crashes_zip_caps_count_and_oversized_unit(self):
+    """Test _upload_corpus_crashes_zip caps crash count and skips large
+    units."""
+    small_unit = os.path.join(self.temp_dir, 'small_unit')
+    large_unit = os.path.join(self.temp_dir, 'large_unit')
+    with open(small_unit, 'wb') as f:
+      f.write(b'ok')
+    with open(large_unit, 'wb') as f:
+      f.write(b'X' * 2048)
+
+    crashes = [
+        uworker_msg_pb2.CrashInfo(
+            crash_state='large',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace',
+            unit_path=large_unit,
+            security_flag=False),
+        uworker_msg_pb2.CrashInfo(
+            crash_state='small1',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace',
+            unit_path=small_unit,
+            security_flag=False),
+        uworker_msg_pb2.CrashInfo(
+            crash_state='small2',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace',
+            unit_path=small_unit,
+            security_flag=False),
+    ]
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=crashes,
+        fuzzer_binary_name='test_fuzzer',
+        revision='1337',
+        cross_pollination_stats=None)
+
+    with patch.object(corpus_pruning_task, 'MAX_CORPUS_CRASHES',
+                      2), patch.object(corpus_pruning_task,
+                                       'MAX_CORPUS_CRASH_UNIT_SIZE', 1024):
+      uploaded = corpus_pruning_task._upload_corpus_crashes_zip(
+          result, self.corpus_crashes_upload_url)
+    self.assertEqual([crashes[1]], uploaded)
+
+  def test_missing_and_empty_bot_tmpdir(self):
+    """Test missing BOT_TMPDIR is created and empty BOT_TMPDIR falls back."""
+    missing_tmpdir = os.path.join(self.temp_dir, 'nonexistent_tmpdir')
+    os.environ['BOT_TMPDIR'] = missing_tmpdir
+    unit_path = os.path.join(self.temp_dir, 'unit_missing_tmp')
+    with open(unit_path, 'wb') as f:
+      f.write(b'crash_data')
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='state_tmp',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace',
+        unit_path=unit_path,
+        security_flag=False)
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=[crash],
+        fuzzer_binary_name='test_fuzzer',
+        revision=1337,
+        cross_pollination_stats=None)
+
+    uploaded = corpus_pruning_task._upload_corpus_crashes_zip(
+        result, self.corpus_crashes_upload_url)
+    self.assertEqual([crash], uploaded)
+    self.assertTrue(os.path.isdir(missing_tmpdir))
+
+    # Empty BOT_TMPDIR should fall back to system temp without failing.
+    os.environ['BOT_TMPDIR'] = ''
+    output = self._make_crash_output([crash])
+    corpus_pruning_task._process_corpus_crashes(output)
+    testcases = list(data_types.Testcase.query())
+    self.assertEqual(1, len(testcases))
+    self.assertEqual(b'crash_data', blobs.read_key(testcases[0].fuzzed_keys))
+
+  def test_process_corpus_crashes_extract_failure_preserves_bot_tmpdir(self):
+    """Test extract failure never reads or deletes pre-existing BOT_TMPDIR
+    files and rejects invalid/directory unit names."""
+    decoy_path = os.path.join(self.bot_tmpdir, 'decoy.txt')
+    with open(decoy_path, 'wb') as f:
+      f.write(b'sensitive_tworker_file')
+
+    zip_path = os.path.join(self.temp_dir, 'bad_members.zip')
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+      zf.writestr('dir_member/', '')
+      zf.writestr('valid_unit', b'valid_crash_bytes')
+    storage.copy_file_to(zip_path,
+                         blobs.get_gcs_path(self.corpus_crashes_blob_name))
+
+    crashes = [
+        uworker_msg_pb2.CrashInfo(
+            crash_state=f'state_{idx}',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='stacktrace',
+            unit_path=unit_path,
+            security_flag=False) for idx, unit_path in enumerate([
+                'decoy.txt', '..', '.', '', 'dir_member', 'missing_member',
+                'valid_unit'
+            ])
+    ]
+    output = self._make_crash_output(crashes)
+
+    corpus_pruning_task._process_corpus_crashes(output)
+
+    testcases = list(data_types.Testcase.query())
+    self.assertEqual(1, len(testcases))
+    self.assertEqual('state_6', testcases[0].crash_state)
+    self.assertEqual(b'valid_crash_bytes',
+                     blobs.read_key(testcases[0].fuzzed_keys))
+    self.assertTrue(os.path.exists(decoy_path))
+    with open(decoy_path, 'rb') as f:
+      self.assertEqual(b'sensitive_tworker_file', f.read())
+    self.assertEqual(['decoy.txt'], os.listdir(self.bot_tmpdir))
+
+  def test_process_corpus_crashes_isolates_mid_loop_and_delete_errors(self):
+    """Test a failure on one crash or delete_blob does not drop other crashes
+    or block TaskState.FINISHED."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.datastore.data_handler.update_task_status',
+        'clusterfuzz._internal.metrics.events.emit',
+    ])
+    unit1_path = os.path.join(self.temp_dir, 'unit1')
+    unit2_path = os.path.join(self.temp_dir, 'unit2')
+    with open(unit1_path, 'wb') as f:
+      f.write(b'crash1')
+    with open(unit2_path, 'wb') as f:
+      f.write(b'crash2')
+
+    crash1 = uworker_msg_pb2.CrashInfo(
+        crash_state='state1',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace1',
+        unit_path=unit1_path,
+        security_flag=False)
+    crash2 = uworker_msg_pb2.CrashInfo(
+        crash_state='state2',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace2',
+        unit_path=unit2_path,
+        security_flag=False)
+
+    result = corpus_pruning_task.CorpusPruningResult(
+        coverage_info=None,
+        crashes=[crash1, crash2],
+        fuzzer_binary_name='test_fuzzer',
+        revision=1337,
+        cross_pollination_stats=None)
+    corpus_pruning_task._upload_corpus_crashes_zip(
+        result, self.corpus_crashes_upload_url)
+    output = self._make_crash_output([crash1, crash2])
+
+    original_store = data_handler.store_testcase
+    call_count = {'n': 0}
+
+    def flaky_store(*args, **kwargs):
+      call_count['n'] += 1
+      if call_count['n'] == 1:
+        raise RuntimeError('transient datastore error')
+      return original_store(*args, **kwargs)
+
+    with patch(
+        'clusterfuzz._internal.datastore.data_handler.store_testcase',
+        side_effect=flaky_store), patch(
+            'clusterfuzz._internal.google_cloud_utils.blobs.delete_blob',
+            side_effect=RuntimeError('transient delete error')):
+      corpus_pruning_task.utask_postprocess(output)
+
+    testcases = list(data_types.Testcase.query())
+    self.assertEqual(1, len(testcases))
+    self.assertEqual('state2', testcases[0].crash_state)
+    self.assertEqual(b'crash2', blobs.read_key(testcases[0].fuzzed_keys))
+    self.mock.emit.assert_called_once()
+    self.mock.update_task_status.assert_called_once_with(
+        'corpus_pruning_libFuzzer_test_fuzzer_libfuzzer_asan_job',
+        data_types.TaskState.FINISHED)
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_utask_postprocess_isolates_outer_process_crashes_exception(self):
+    """Test unexpected exception in _process_corpus_crashes still sets
+    TaskState.FINISHED and preserves the blob."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.datastore.data_handler.update_task_status',
+    ])
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='state1',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace1',
+        unit_path='unit1',
+        security_flag=False)
+    output = self._make_crash_output([crash])
+
+    with patch(
+        'clusterfuzz._internal.google_cloud_utils.storage.get_object_size',
+        side_effect=RuntimeError('transient storage error')):
+      corpus_pruning_task.utask_postprocess(output)
+
+    self.mock.update_task_status.assert_called_once_with(
+        'corpus_pruning_libFuzzer_test_fuzzer_libfuzzer_asan_job',
+        data_types.TaskState.FINISHED)
+    self.assertIsNotNone(
+        storage.get(blobs.get_gcs_path(self.corpus_crashes_blob_name)))
+
   def tearDown(self):
     """Tear Down."""
-    super().tearDown()
-    shutil.rmtree('a')
-    shutil.rmtree('c')
-    shutil.rmtree(self.temp_dir)
+    BaseTest.tearDown(self)
+    shutil.rmtree(self.temp_dir, ignore_errors=True)
+
+
+@test_utils.supported_platforms('LINUX')
+@test_utils.with_cloud_emulators('datastore')
+class CorpusPruningUnmockedRsyncTest(unittest.TestCase):
+  """Regression test with unmocked ProtoFuzzTargetCorpus.rsync_from_disk."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    self.local_gcs_buckets_path = tempfile.mkdtemp()
+    self.fuzz_inputs_disk = tempfile.mkdtemp()
+    self.bot_tmpdir = tempfile.mkdtemp()
+    self.build_dir = os.path.join(TEST_DIR, 'build')
+
+    os.environ['LOCAL_GCS_BUCKETS_PATH'] = self.local_gcs_buckets_path
+    os.environ['TEST_BLOBS_BUCKET'] = 'blobs-bucket'
+    os.environ['CORPUS_BUCKET'] = 'bucket'
+    os.environ['QUARANTINE_BUCKET'] = 'bucket-quarantine'
+    os.environ['BACKUP_BUCKET'] = ''
+    os.environ['BOT_TMPDIR'] = self.bot_tmpdir
+    os.environ['FUZZ_INPUTS'] = self.fuzz_inputs_disk
+    os.environ['FUZZ_INPUTS_DISK'] = self.fuzz_inputs_disk
+    os.environ['JOB_NAME'] = 'libfuzzer_asan_job'
+    os.environ['FAIL_RETRIES'] = '1'
+    os.environ['APP_REVISION'] = '1337'
+
+    for bucket_name in ('blobs-bucket', 'bucket', 'bucket-quarantine'):
+      storage._provider().create_bucket(bucket_name, None, None, None)
+
+    for fname in os.listdir(os.path.join(TEST_DIR, 'corpus')):
+      storage.copy_file_to(
+          os.path.join(TEST_DIR, 'corpus', fname),
+          f'gs://bucket/libFuzzer/test_fuzzer/{fname}')
+    for fname in os.listdir(os.path.join(TEST_DIR, 'quarantine')):
+      storage.copy_file_to(
+          os.path.join(TEST_DIR, 'quarantine', fname),
+          f'gs://bucket-quarantine/libFuzzer/test_fuzzer/{fname}')
+
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.fuzzers.engine_common.unpack_seed_corpus_if_needed',
+        'clusterfuzz._internal.bot.tasks.task_creation.create_tasks',
+        'clusterfuzz._internal.bot.tasks.setup.update_fuzzer_and_data_bundles',
+        'clusterfuzz._internal.bot.tasks.setup.preprocess_update_fuzzer_and_data_bundles',
+        'clusterfuzz._internal.build_management.build_manager.setup_build',
+        'clusterfuzz._internal.base.utils.get_application_id',
+        'clusterfuzz._internal.datastore.data_handler.update_task_status',
+        'clusterfuzz._internal.datastore.data_handler.get_task_status',
+        'clusterfuzz._internal.google_cloud_utils.storage.use_async_http',
+        'clusterfuzz.fuzz.engine.get',
+    ])
+    self.mock.get.return_value = libFuzzer_engine.Engine()
+    self.mock.update_fuzzer_and_data_bundles.return_value = True
+    self.mock.preprocess_update_fuzzer_and_data_bundles.return_value = None
+    self.mock.get_application_id.return_value = 'project'
+    self.mock.update_task_status.return_value = True
+    self.mock.get_task_status.return_value = data_types.TaskStatus(
+        status=data_types.TaskState.FINISHED)
+    self.mock.use_async_http.return_value = False
+    self.mock.setup_build.side_effect = self._mock_setup_build
+
+    data_types.FuzzTarget(
+        engine='libFuzzer', binary='test_fuzzer', project='test-project').put()
+    data_types.FuzzTargetJob(
+        fuzz_target_name='libFuzzer_test_fuzzer',
+        engine='libFuzzer',
+        job='libfuzzer_asan_job').put()
+
+  def tearDown(self):
+    shutil.rmtree(self.fuzz_inputs_disk, ignore_errors=True)
+    shutil.rmtree(self.bot_tmpdir, ignore_errors=True)
+    shutil.rmtree(self.local_gcs_buckets_path, ignore_errors=True)
+
+  def _mock_setup_build(self, revision=None, fuzz_target=None):
+    os.environ['BUILD_DIR'] = self.build_dir
+    return True
+
+  def test_prune_uploads_crashes_after_real_quarantine_rsync(self):
+    """Regression test for b/421159107 where real rsync_from_disk renames
+    quarantined crash files to their SHA-1 hash before zipping crashes."""
+    uworker_input = corpus_pruning_task.utask_preprocess(
+        job_type='libfuzzer_asan_job',
+        fuzzer_name='libFuzzer_test_fuzzer',
+        uworker_env={})
+    output = corpus_pruning_task.utask_main(uworker_input)
+
+    self.assertFalse(output.HasField('error_type'))
+    self.assertEqual(1, len(output.corpus_pruning_task_output.crashes))
+    self.assertEqual(
+        '7acd6a2b3fe3c5ec97fa37e5a980c106367491fa',
+        os.path.basename(
+            output.corpus_pruning_task_output.crashes[0].unit_path))
+
+    output.uworker_input.CopyFrom(uworker_input)
+    corpus_pruning_task.utask_postprocess(output)
+
+    testcases = list(data_types.Testcase.query())
+    self.assertEqual(1, len(testcases))
+    self.assertEqual('Null-dereference WRITE', testcases[0].crash_type)
+    self.assertEqual('Foo\ntest_fuzzer.cc\n', testcases[0].crash_state)
+    self.assertEqual(1337, testcases[0].crash_revision)
+    with open(os.path.join(TEST_DIR, 'corpus', 'E'), 'rb') as f:
+      expected_crash_bytes = f.read()
+    self.assertEqual(expected_crash_bytes,
+                     blobs.read_key(testcases[0].fuzzed_keys))
+    self.mock.create_tasks.assert_called_once_with(testcases[0])
+    self.mock.update_task_status.assert_any_call(
+        'corpus_pruning_libFuzzer_test_fuzzer_libfuzzer_asan_job',
+        data_types.TaskState.FINISHED)
+    self.assertIsNone(
+        storage.get(
+            blobs.get_gcs_path(
+                uworker_input.corpus_pruning_task_input.corpus_crashes_blob_name
+            )))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
