@@ -1,0 +1,21 @@
+Running: data/test_input
+
+thread 'executor_worker' (95686) panicked at ../../src/storage/fxfs/src/object_store/object_manager.rs:629:62:
+called `Option::unwrap()` on a `None` value
+stack backtrace:
+   #0    0x0000204bfb934869 in std::sys::backtrace::«impl»::print::«impl»::fmt(std::sys::backtrace::{impl#0}::print::DisplayBacktrace*, core::fmt::Formatter*) library/std/src/sys/backtrace.rs:44 <libstd-3a7b5574355a6894.so>+0xab869
+   #1    0x0000204bfb97edda in core::fmt::write(&mut dyn core::fmt::Write, core::fmt::Arguments) library/core/src/fmt/rt.rs:152 <libstd-3a7b5574355a6894.so>+0xf5dda
+   #2    0x0000204bfb944b9a in core::io::write::Write::write_fmt<std::sys::stdio::unix::Stderr>(std::sys::stdio::unix::Stderr*, core::fmt::Arguments) library/core/src/io/write.rs:335 <libstd-3a7b5574355a6894.so>+0xbbb9a
+   #3    0x0000204bfb90bb58 in std::panicking::default_hook::λ(&mut dyn core::io::write::Write) library/std/src/sys/backtrace.rs:47 <libstd-3a7b5574355a6894.so>+0x82b58
+   #4    0x0000204bfb92bd3f in std::panicking::default_hook(std::panic::PanicHookInfo*) library/std/src/panicking.rs:326 <libstd-3a7b5574355a6894.so>+0xa2d3f
+   #5    0x0000204bfb92bf57 in std::panicking::panic_with_hook(&mut dyn alloc::panicking::PanicPayload, core::panic::location::Location*, bool, bool) library/std/src/panicking.rs:821 <libstd-3a7b5574355a6894.so>+0xa2f57
+   #6    0x0000204bfb90bbef in std::panicking::panic_handler::λ() library/std/src/panicking.rs:688 <libstd-3a7b5574355a6894.so>+0x82bef
+   #7    0x0000204bfb9043a9 in std::sys::backtrace::__rust_end_short_backtrace<std::panicking::panic_handler::{closure_env#0}, !>(std::panicking::panic_handler::{closure_env#0}) library/std/src/sys/backtrace.rs:182 <libstd-3a7b5574355a6894.so>+0x7b3a9
+   #8    0x0000204bfb90cf1c in std::panicking::panic_handler(core::panic::panic_info::PanicInfo*) library/std/src/panicking.rs:686 <libstd-3a7b5574355a6894.so>+0x83f1c
+   #9    0x0000204bfb97ff2b in core::panicking::panic_fmt(core::fmt::Arguments) library/core/src/panicking.rs:80 <libstd-3a7b5574355a6894.so>+0xf6f2b
+   #10   0x0000204bfb97fef1 in core::panicking::panic(&str) library/core/src/panicking.rs:150 <libstd-3a7b5574355a6894.so>+0xf6ef1
+   #11   0x0000204bfb97fb88 in core::option::unwrap_failed() library/core/src/option.rs:2253 <libstd-3a7b5574355a6894.so>+0xf6b88
+   #12   0x000022610e7afd99 in my_crate::object_manager::ObjectManager::root_parent_store(my_crate::object_manager::ObjectManager*) ../../src/storage/fxfs/src/object_store/object_manager.rs:629 <>+0x419d99
+   #13   0x000022610e7b9aed in my_crate::journal::Journal::zero_journal_before_checkpoint(my_crate::journal::Journal*) ../../src/storage/fxfs/src/object_store/journal.rs:2027 <>+0x423aed
+==98130== ERROR: libFuzzer: deadly signal
+SUMMARY: libFuzzer: deadly signal

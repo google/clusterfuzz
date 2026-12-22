@@ -411,6 +411,11 @@ class StackParser:
   @staticmethod
   def split_stacktrace(stacktrace: str):
     """Split stacktrace by line, and handle special cases."""
+    # Strip ANSI escape sequences (e.g., color codes from Fuchsia's symbolizer)
+    # so they do not interfere with regex matching, while keeping
+    # state.crash_stacktrace unmodified.
+    stacktrace = ANSI_ESCAPE_REGEX.sub('', stacktrace)
+
     # Fix a known malformed traceback pattern:
     # A newline character is missing between the important crash info line and
     # an ignorable sanitizer output line.
@@ -445,8 +450,10 @@ class StackParser:
     if state.is_python:
       split_crash_stacktrace = reverse_python_stacktrace(split_crash_stacktrace)
 
+    pending_rust_panic = False
     for line in split_crash_stacktrace:
       if should_ignore_line_for_crash_processing(line, state):
+        pending_rust_panic = False
         continue
 
       # Bail out from crash paramater parsing if we detect this is a
@@ -460,17 +467,32 @@ class StackParser:
       if (SAN_ABRT_REGEX.match(line) or SAN_BREAKPOINT_REGEX.match(line) or
           SAN_ILL_REGEX.match(line) or SAN_TRAP_REGEX.match(line)):
         if state.crash_type in IGNORE_CRASH_TYPES_FOR_ABRT_BREAKPOINT_AND_ILLS:
+          pending_rust_panic = False
           continue
 
       # Assertions always come first, before the actual crash stacktrace.
       # However if we already have a kernel crash, we don't want to
       # replace it with the ASSERT.
       if not state.crash_type.startswith('Kernel failure'):
+        if pending_rust_panic:
+          pending_rust_panic = False
+          if not RUST_ASSERT_MULTILINE_REGEX.match(line):
+            self.match_assert(line, state, RUST_ASSERT_MESSAGE_REGEX)
         self.match_assert(line, state, ASSERT_REGEX)
         self.match_assert(line, state, ASSERT_REGEX_GOOGLE, group=2)
         self.match_assert(line, state, ASSERT_REGEX_GLIBC)
         self.match_assert(line, state, ASSERT_REGEX_GLIBC_SUFFIXED)
         self.match_assert(line, state, RUST_ASSERT_REGEX)
+        if self.update_state_on_match(
+            RUST_ASSERT_MULTILINE_REGEX,
+            line,
+            state,
+            new_type='ASSERT',
+            new_state='',
+            new_frame_count=0):
+          pending_rust_panic = True
+      else:
+        pending_rust_panic = False
 
       # ASSERT_NOT_REACHED prints a single line error then triggers a crash. We
       # set the crash state here, but look for the stack after a crash on an
