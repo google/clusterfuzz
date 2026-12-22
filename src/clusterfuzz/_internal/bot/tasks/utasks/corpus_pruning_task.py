@@ -107,6 +107,21 @@ CROSS_POLLINATE_FUZZER_COUNT = 3
 # From https://cloud.google.com/storage/docs/batch
 GOOGLE_CLOUD_MAX_BATCH_SIZE = 100
 
+# Maximum number of crashes to process per corpus pruning run (matches
+# fuzz_task.MAX_CRASHES_UPLOADED).
+MAX_CORPUS_CRASHES = 64
+
+# Maximum decompressed size of a single crash unit extracted from the corpus
+# crashes archive (matches fuzz_task.MAX_TESTCASE_PAYLOAD_SIZE).
+MAX_CORPUS_CRASH_UNIT_SIZE = 10 * 1024 * 1024  # 10 MB.
+
+# Maximum compressed size of the uploaded corpus crashes zip archive downloaded
+# on a tworker.
+MAX_CORPUS_CRASHES_ZIP_SIZE = 100 * 1024 * 1024  # 100 MB.
+
+# Chunk size for streaming reads when extracting crash units from zip archives.
+_CRASH_UNIT_READ_CHUNK_SIZE = 64 * 1024  # 64 KB.
+
 CorpusPruningResult = collections.namedtuple('CorpusPruningResult', [
     'coverage_info', 'crashes', 'fuzzer_binary_name', 'revision',
     'cross_pollination_stats'
@@ -752,7 +767,7 @@ def do_corpus_pruning(context, revision) -> CorpusPruningResult:
       try:
         crash_hashes[state] = utils.file_hash(crash.unit_path)
       except OSError as e:
-        logs.warning(f'Failed to hash crash unit {crash.unit_path}: {e}')
+        logs.error(f'Failed to hash crash unit {crash.unit_path}: {e}')
   if shell.get_directory_file_count(context.quarantine_corpus_path):
     context.quarantine_corpus.rsync_from_disk(context.quarantine_corpus_path)
   for state, crash in crashes.items():
@@ -836,23 +851,31 @@ def _get_temp_dir():
 
 
 def _upload_corpus_crashes_zip(result: CorpusPruningResult,
-                               corpus_crashes_blob_name,
                                corpus_crashes_upload_url):
   """Packs the corpus crashes in a zip file and uploads it using the signed
   upload url from the input. Returns the crashes included in the uploaded zip,
   or an empty list if nothing was uploaded."""
-  del corpus_crashes_blob_name
   if not result.crashes or not corpus_crashes_upload_url:
     return []
+  crashes_to_upload = list(result.crashes)
+  if len(crashes_to_upload) > MAX_CORPUS_CRASHES:
+    logs.error(f'Too many corpus crashes ({len(crashes_to_upload)}), capping '
+               f'upload to {MAX_CORPUS_CRASHES}.')
+    crashes_to_upload = crashes_to_upload[:MAX_CORPUS_CRASHES]
   temp_dir = _get_temp_dir()
   uploaded_crashes = []
   added_units = {}
   with tempfile.TemporaryDirectory(dir=temp_dir) as work_dir:
     zip_filename = os.path.join(work_dir, 'crashes.zip')
     with zipfile.ZipFile(zip_filename, 'w') as zip_file:
-      for crash in result.crashes:
+      for crash in crashes_to_upload:
         if not os.path.isfile(crash.unit_path):
           logs.error(f'Skipping missing crash unit file: {crash.unit_path}')
+          continue
+        unit_size = os.path.getsize(crash.unit_path)
+        if unit_size > MAX_CORPUS_CRASH_UNIT_SIZE:
+          logs.error(f'Skipping oversized crash unit file ({unit_size} > '
+                     f'{MAX_CORPUS_CRASH_UNIT_SIZE} bytes): {crash.unit_path}')
           continue
         unit_name = os.path.basename(crash.unit_path)
         real_unit_path = os.path.realpath(crash.unit_path)
@@ -869,6 +892,12 @@ def _upload_corpus_crashes_zip(result: CorpusPruningResult,
     if not uploaded_crashes:
       return []
 
+    zip_size = os.path.getsize(zip_filename)
+    if zip_size > MAX_CORPUS_CRASHES_ZIP_SIZE:
+      logs.error(f'Corpus crashes zip exceeds maximum size ({zip_size} > '
+                 f'{MAX_CORPUS_CRASHES_ZIP_SIZE} bytes), skipping upload.')
+      return []
+
     with open(zip_filename, 'rb') as fp:
       data = fp.read()
       if not storage.upload_signed_url(data, corpus_crashes_upload_url):
@@ -880,7 +909,9 @@ def _upload_corpus_crashes_zip(result: CorpusPruningResult,
 def _extract_crash_blob(zip_reader, unit_name, temp_dir):
   """Extracts |unit_name| from |zip_reader| and writes it to blobstore.
 
-  Returns the blob key on success, or None if extraction fails or is unsafe.
+  Streams decompressed bytes up to MAX_CORPUS_CRASH_UNIT_SIZE so a crafted
+  archive cannot exhaust tworker disk space. Returns the blob key on success,
+  or None if extraction fails or is unsafe.
   """
   if (not unit_name or unit_name in ('.', '..') or os.sep in unit_name or
       (os.altsep and os.altsep in unit_name) or '\x00' in unit_name):
@@ -888,12 +919,42 @@ def _extract_crash_blob(zip_reader, unit_name, temp_dir):
     return None
 
   with tempfile.TemporaryDirectory(dir=temp_dir) as extract_dir:
-    extracted_path = zip_reader.extract(member=unit_name, path=extract_dir)
-    if (not extracted_path or not shell.is_path_inside_directory(
-        extracted_path, extract_dir, allow_missing=False) or
-        os.path.islink(extracted_path)):
-      logs.error(f'Failed to extract crash unit {unit_name!r} from archive.')
+    extracted_path = os.path.join(extract_dir, unit_name)
+    if not shell.is_path_inside_directory(
+        extracted_path, extract_dir, allow_missing=True):
+      logs.error(f'Invalid crash unit extraction path: {unit_name!r}.')
       return None
+
+    try:
+      member_stream = zip_reader.open(unit_name)
+    except Exception as e:
+      logs.error(f'Failed to open crash unit {unit_name!r} from archive: {e}')
+      return None
+
+    if member_stream is None:
+      logs.error(f'Failed to open crash unit {unit_name!r} from archive.')
+      return None
+
+    bytes_read = 0
+    try:
+      with member_stream, open(extracted_path, 'wb') as dst:
+        while True:
+          read_size = min(_CRASH_UNIT_READ_CHUNK_SIZE,
+                          MAX_CORPUS_CRASH_UNIT_SIZE - bytes_read + 1)
+          chunk = member_stream.read(read_size)
+          if not chunk:
+            break
+          bytes_read += len(chunk)
+          if bytes_read > MAX_CORPUS_CRASH_UNIT_SIZE:
+            logs.error(f'Crash unit {unit_name!r} exceeds maximum size '
+                       f'({MAX_CORPUS_CRASH_UNIT_SIZE} bytes), skipping.')
+            return None
+          dst.write(chunk)
+    except Exception as e:
+      logs.error(f'Failed to extract crash unit {unit_name!r} from archive: '
+                 f'{e}')
+      return None
+
     return blobs.write_blob(extracted_path)
 
 
@@ -984,7 +1045,7 @@ def _delete_corpus_crashes_blob(corpus_crashes_blob_name):
   try:
     blobs.delete_blob(corpus_crashes_blob_name)
   except Exception as e:
-    logs.warning(
+    logs.error(
         f'Failed to delete corpus crashes blob {corpus_crashes_blob_name}: {e}')
 
 
@@ -1001,12 +1062,19 @@ def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=
   corpus_crashes_blob_name = (
       output.uworker_input.corpus_pruning_task_input.corpus_crashes_blob_name)
   if not corpus_crashes_blob_name:
-    logs.warning('Missing corpus_crashes_blob_name, skipping corpus crashes.')
+    logs.error('Missing corpus_crashes_blob_name, skipping corpus crashes.')
     return
 
   gcs_path = blobs.get_gcs_path(corpus_crashes_blob_name)
-  if not gcs_path or not storage.exists(gcs_path):
-    logs.warning(
+  if not gcs_path:
+    logs.error(
+        f'Corpus crashes zip blob {corpus_crashes_blob_name} does not exist, '
+        'skipping.')
+    return
+
+  blob_size = storage.get_object_size(gcs_path)
+  if blob_size is None:
+    logs.error(
         f'Corpus crashes zip blob {corpus_crashes_blob_name} does not exist, '
         'skipping.')
     return
@@ -1015,6 +1083,16 @@ def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=
   temp_dir = _get_temp_dir()
   should_delete_blob = True
   try:
+    if blob_size <= 0:
+      logs.error(
+          f'Corpus crashes zip {corpus_crashes_blob_name} is empty, skipping.')
+      return
+    if blob_size > MAX_CORPUS_CRASHES_ZIP_SIZE:
+      logs.error(
+          f'Corpus crashes zip {corpus_crashes_blob_name} exceeds maximum size '
+          f'({blob_size} > {MAX_CORPUS_CRASHES_ZIP_SIZE} bytes), skipping.')
+      return
+
     with tempfile.TemporaryDirectory(dir=temp_dir) as work_dir:
       corpus_crashes_zip_local_path = os.path.join(work_dir, 'crashes.zip')
       try:
@@ -1022,30 +1100,43 @@ def _process_corpus_crashes(output: uworker_msg_pb2.Output):  # pylint: disable=
       except Exception as e:
         if getattr(e, 'code', None) == 404:
           should_delete_blob = False
-        logs.warning(
+        logs.error(
             f'Failed to download corpus crashes zip {corpus_crashes_blob_name}:'
             f' {e}')
         return
       if not copied or not os.path.exists(corpus_crashes_zip_local_path):
-        logs.warning(
+        logs.error(
             f'Failed to download corpus crashes zip {corpus_crashes_blob_name}.'
         )
         return
-      if not os.path.getsize(corpus_crashes_zip_local_path):
-        logs.warning(
+      local_size = os.path.getsize(corpus_crashes_zip_local_path)
+      if not local_size:
+        logs.error(
             f'Corpus crashes zip {corpus_crashes_blob_name} is empty, skipping.'
         )
+        return
+      if local_size > MAX_CORPUS_CRASHES_ZIP_SIZE:
+        logs.error(
+            f'Corpus crashes zip {corpus_crashes_blob_name} exceeds maximum '
+            f'size ({local_size} > {MAX_CORPUS_CRASHES_ZIP_SIZE} bytes), '
+            'skipping.')
         return
       try:
         zip_context = archive.open(corpus_crashes_zip_local_path)
       except Exception as e:
-        logs.warning(
+        logs.error(
             f'Corpus crashes zip {corpus_crashes_blob_name} is not a valid '
             f'zip file: {e}')
         return
 
+      crashes = list(corpus_pruning_output.crashes)
+      if len(crashes) > MAX_CORPUS_CRASHES:
+        logs.error(f'Too many corpus crashes ({len(crashes)}), capping to '
+                   f'{MAX_CORPUS_CRASHES}.')
+        crashes = crashes[:MAX_CORPUS_CRASHES]
+
       with zip_context as zip_reader:
-        for crash in corpus_pruning_output.crashes:
+        for crash in crashes:
           try:
             _process_corpus_crash(output, crash, fuzz_target, job_type,
                                   project_name, zip_reader, work_dir)
@@ -1249,7 +1340,6 @@ def _utask_main(uworker_input):
       try:
         crashes = _upload_corpus_crashes_zip(
             result,
-            uworker_input.corpus_pruning_task_input.corpus_crashes_blob_name,
             uworker_input.corpus_pruning_task_input.corpus_crashes_upload_url)
       except Exception as e:
         logs.error(f'Failed to upload corpus crashes zip: {e}')
