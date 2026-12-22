@@ -1033,6 +1033,29 @@ class ApkFrameResolverLoopTest(unittest.TestCase):
     self.mock.symbolize_address.assert_called_once_with(
         loop, '0x00000050', '/build/libapp.so', '0x00000050', mock.ANY)
 
+  def test_default_filter_forwards_apk_offset_to_symbols_downloader(self):
+    """Wiring stack_symbolizer.filter_binary_path into SymbolizationLoop
+    forwards (binary_path, apk_offset) to symbols_downloader."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.crash_analysis.stack_parsing.stack_symbolizer.'
+        'SymbolizationLoop.symbolize_address',
+        'clusterfuzz._internal.platforms.android.symbols_downloader.'
+        'filter_binary_path',
+    ])
+    self.mock.symbolize_address.return_value = [
+        '0x00000050 in Foo::Bar() foo.cc:42'
+    ]
+    self.mock.filter_binary_path.return_value = '/build/libapp.so'
+    device_apk = '/data/app/com.example.app-1/base.apk'
+    loop = stack_symbolizer.SymbolizationLoop(
+        binary_path_filter=stack_symbolizer.filter_binary_path)
+    stacktrace = f'    #0 0x00000050 ({device_apk}+0x00000050) (offset 0x1100)\n'
+
+    output = loop.process_stacktrace(stacktrace)
+
+    self.assertEqual('    #0 0x00000050 in Foo::Bar() foo.cc:42\n', output)
+    self.mock.filter_binary_path.assert_called_once_with(device_apk, 0x1100)
+
   def test_apk_frame_with_unresolved_offset_passes_empty_binary_on_android(
       self):
     """When binary_path_filter returns '' for an unresolved Android APK offset,
