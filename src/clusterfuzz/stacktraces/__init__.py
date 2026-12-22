@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Stack parsing module."""
+import dataclasses
+import enum
 import os
 import re
 import string
@@ -26,6 +28,27 @@ from clusterfuzz._internal.system import environment
 from .constants import *
 
 
+class CrashPriority(enum.IntEnum):
+  """Priority tiers for selecting among competing crashes in one log."""
+  NONE = 0
+  NON_SECURITY = 1
+  TIMEOUT = 2
+  ASSERT = 3
+  GENERIC_SECURITY = 4
+  SECURITY = 5
+  V8_SANDBOX_VIOLATION = 6
+
+
+# Types crash_analyzer.is_security_issue does not demote without a trailing
+# sanitizer signal/breakpoint marker, though existing tests expect non-security
+# behavior. TODO: move these into crash_analyzer.CRASH_TYPES_NON_SECURITY once
+# standalone Abort/V8 API error security flags are updated.
+_NON_SECURITY_RANK_TYPES = frozenset({
+    'Abort',
+    'V8 API error',
+})
+
+
 class CrashInfo:
   """Parsed crash information."""
 
@@ -36,7 +59,7 @@ class CrashInfo:
     self.crash_stacktrace = ''
     self.crash_categories = set()
     self.frame_count = 0
-    self.process_name = None
+    self.process_name: str | None = None
     self.process_died = False
 
     # Following fields are for internal use only and subject to change. Do not
@@ -72,6 +95,29 @@ class CrashInfo:
     self.found_golang_crash = False
     self.found_android_kernel_crash = False
     self.is_trusty = False
+
+
+@dataclasses.dataclass
+class _Candidate:
+  """Isolated crash record and its slice [start_line, end_line) in the log."""
+  info: CrashInfo
+  start_line: int
+  end_line: int
+  is_android_fatal: bool = False
+
+
+def _new_candidate(template: CrashInfo) -> CrashInfo:
+  """Return a fresh CrashInfo carrying only log-wide context."""
+  candidate = CrashInfo()
+  candidate.crash_stacktrace = template.crash_stacktrace
+  candidate.is_kasan = template.is_kasan
+  candidate.is_lkl = template.is_lkl
+  candidate.is_golang = template.is_golang
+  candidate.is_python = template.is_python
+  candidate.is_js = template.is_js
+  candidate.is_trusty = template.is_trusty
+  candidate.lkl_kernel_build_id = template.lkl_kernel_build_id
+  return candidate
 
 
 def _filter_stack_frame(stack_frame):
@@ -151,18 +197,57 @@ class StackParser:
 
     return False
 
-  def get_rank(self, crash_type):
-    """Return the assignment rank of a given crash type."""
-    # Higher ranked types will not be overwritten with lower ranked types.
-    # Types missing in this list have a default rank of 0.
-    high_rank_types = {'V8 sandbox violation': 2, 'Timeout': 1}
-    return high_rank_types.get(crash_type, 0)
+  def get_rank(self,
+               crash_type: str,
+               crash_address: str = '',
+               stacktrace: str = '') -> int:
+    """Return the priority rank of a crash candidate."""
+    if not crash_type:
+      return CrashPriority.NONE
+    if crash_type == 'V8 sandbox violation':
+      return CrashPriority.V8_SANDBOX_VIOLATION
+    if crash_type == 'Timeout':
+      return CrashPriority.TIMEOUT
+    if crash_type in _NON_SECURITY_RANK_TYPES:
+      # Route through crash_analyzer so FuzzerSecurityIssue*, null-PC, and
+      # MiraclePtr-Protected markers in the candidate slice still apply.
+      check_type = 'Fatal-signal'
+    else:
+      check_type = crash_type
+    if not crash_analyzer.is_security_issue(stacktrace, check_type,
+                                            crash_address):
+      return CrashPriority.NON_SECURITY
+    if (crash_type in crash_analyzer.GENERIC_CRASH_TYPES or
+        crash_type in ('SIGSEGV', 'Segv on unknown address', 'GPU failure')):
+      return CrashPriority.GENERIC_SECURITY
+    if crash_type in ('ASSERT', 'DCHECK failure', 'CHECK failure',
+                      'Security DCHECK failure'):
+      return CrashPriority.ASSERT
+    return CrashPriority.SECURITY
+
+  def _select_best_candidate(self, candidates: list[_Candidate],
+                             lines: list[str]) -> _Candidate | None:
+    """Return the highest-ranked candidate (first wins ties)."""
+    if len(candidates) <= 1:
+      return candidates[0] if candidates else None
+
+    def score(candidate: _Candidate) -> tuple[int, bool, bool, bool]:
+      info = candidate.info
+      candidate_trace = '\n'.join(
+          lines[candidate.start_line:candidate.end_line])
+      rank = self.get_rank(info.crash_type, info.crash_address, candidate_trace)
+      # Prefer parsed frames, then non-empty state/process name, then debuggerd
+      # tombstones over "Fatal signal" summaries (which tie when #00 pc frames
+      # are unparsed, as in unsymbolized Android MTE logs).
+      return (rank, bool(info.raw_frames),
+              bool(info.crash_state.strip() or info.process_name),
+              not candidate.is_android_fatal)
+
+    return max(candidates, key=score)
 
   def update_crash_type(self, state: CrashInfo, new_type):
-    # Prioritize the crash type associated with the latest stack frame, unless
-    # the previous type has an explicitly assigned higher priority.
-    if new_type is not None and self.get_rank(new_type) >= self.get_rank(
-        state.crash_type):
+    # Ranking runs post-parse via get_rank.
+    if new_type is not None:
       state.crash_type = new_type
 
   def update_state_on_match(self,
@@ -178,10 +263,11 @@ class StackParser:
                             state_from_group=None,
                             address_filter=lambda s: s,
                             type_filter=lambda s: s,
-                            reset=False) -> re.Match | None:
+                            reset=False,
+                            match: re.Match | None = None) -> re.Match | None:
     """Update the specified parts of the state if we have a match."""
-
-    match = compiled_regex.match(line)
+    if match is None:
+      match = compiled_regex.match(line)
     if not match:
       return None
 
@@ -445,7 +531,41 @@ class StackParser:
     if state.is_python:
       split_crash_stacktrace = reverse_python_stacktrace(split_crash_stacktrace)
 
-    for line in split_crash_stacktrace:
+    candidates: list[_Candidate] = []
+    first_v8_banner_line: int | None = None
+    start_line: int | None = None
+    is_android_fatal = False
+    current_line = 0
+
+    def seal_candidate(end_line: int) -> None:
+      nonlocal state, start_line, is_android_fatal
+      if state.crash_type:
+        header_line = end_line if start_line is None else start_line
+        candidates.append(
+            _Candidate(state, header_line, end_line, is_android_fatal))
+        state = _new_candidate(state)
+      start_line = None
+      is_android_fatal = False
+
+    def start_candidate() -> None:
+      nonlocal start_line
+      if start_line == current_line:
+        return
+      seal_candidate(current_line)
+      start_line = current_line
+
+    def match_header(compiled_regex: re.Pattern[str], text: str,
+                     **kwargs) -> re.Match[str] | None:
+      match = compiled_regex.match(text)
+      if not match:
+        return None
+      start_candidate()
+      return self.update_state_on_match(
+          compiled_regex, text, state, match=match, **kwargs)
+
+    for line_idx, line in enumerate(split_crash_stacktrace):
+      current_line = line_idx
+
       if should_ignore_line_for_crash_processing(line, state):
         continue
 
@@ -466,27 +586,30 @@ class StackParser:
       # However if we already have a kernel crash, we don't want to
       # replace it with the ASSERT.
       if not state.crash_type.startswith('Kernel failure'):
-        self.match_assert(line, state, ASSERT_REGEX)
-        self.match_assert(line, state, ASSERT_REGEX_GOOGLE, group=2)
-        self.match_assert(line, state, ASSERT_REGEX_GLIBC)
-        self.match_assert(line, state, ASSERT_REGEX_GLIBC_SUFFIXED)
-        self.match_assert(line, state, RUST_ASSERT_REGEX)
+        for assert_regex, assert_group in (
+            (ASSERT_REGEX, 1),
+            (ASSERT_REGEX_GOOGLE, 2),
+            (ASSERT_REGEX_GLIBC, 1),
+            (ASSERT_REGEX_GLIBC_SUFFIXED, 1),
+            (RUST_ASSERT_REGEX, 1),
+        ):
+          if assert_regex.match(line):
+            start_candidate()
+            self.match_assert(line, state, assert_regex, group=assert_group)
 
       # ASSERT_NOT_REACHED prints a single line error then triggers a crash. We
       # set the crash state here, but look for the stack after a crash on an
       # unknown address.
-      self.update_state_on_match(
+      match_header(
           ASSERT_NOT_REACHED_REGEX,
           line,
-          state,
           new_type='ASSERT_NOT_REACHED',
           reset=True)
 
       # Platform specific: Linux gdb crash type format.
-      self.update_state_on_match(
+      match_header(
           LINUX_GDB_CRASH_TYPE_REGEX,
           line,
-          state,
           type_from_group=1,
           type_filter=lambda s: s.upper())
 
@@ -506,10 +629,9 @@ class StackParser:
           MAC_GDB_CRASH_ADDRESS_REGEX, line, state, address_from_group=1)
 
       # Platform specific: Windows cdb style crash type and address format.
-      if self.update_state_on_match(
+      if match_header(
           WINDOWS_CDB_CRASH_TYPE_ADDRESS_REGEX,
           line,
-          state,
           type_from_group=1,
           address_from_group=2,
           type_filter=lambda s: s.upper()):
@@ -519,10 +641,9 @@ class StackParser:
       # MemorySanitizer / ThreadSanitizer crashes.
       # Make sure to skip the end marker |SUMMARY:|.
       if ' suppressions' not in line and ' warnings' not in line:
-        self.update_state_on_match(
+        match_header(
             MSAN_TSAN_REGEX,
             line,
-            state,
             reset=True,
             type_from_group=2,
             type_filter=lambda s: s.capitalize())
@@ -619,8 +740,7 @@ class StackParser:
       # it uses the same pattern of "runtime error:".
       if state.is_golang:
         for golang_crash_regex, golang_crash_type in GOLANG_CRASH_TYPES_MAP:
-          if self.update_state_on_match(
-              golang_crash_regex, line, state, new_type=golang_crash_type):
+          if match_header(golang_crash_regex, line, new_type=golang_crash_type):
             state.found_golang_crash = True
             state.crash_state = ''
             state.frame_count = 0
@@ -648,10 +768,9 @@ class StackParser:
         state.frame_count = 0
 
       # AddressSanitizer for memory overlap crash.
-      self.update_state_on_match(
+      match_header(
           ASAN_MEMCPY_OVERLAP_REGEX,
           line,
-          state,
           new_type='Memcpy-param-overlap',
           reset=True,
           address_from_group=2)
@@ -659,25 +778,21 @@ class StackParser:
       # Python stacktraces.
       if state.is_python:
         for python_crash_regex, python_crash_type in PYTHON_CRASH_TYPES_MAP:
-          if self.update_state_on_match(
-              python_crash_regex, line, state, new_type=python_crash_type):
+          if match_header(python_crash_regex, line, new_type=python_crash_type):
             state.found_python_crash = True
             state.crash_state = ''
             state.frame_count = 0
             continue
 
       if state.is_js:
-        if self.update_state_on_match(
-            JAZZER_JS_UNCAUGHT_EXCEPTION,
-            line,
-            state,
-            new_type='Uncaught exception'):
+        if match_header(
+            JAZZER_JS_UNCAUGHT_EXCEPTION, line, new_type='Uncaught exception'):
           state.found_python_crash = True
           state.crash_state = ''
           state.frame_count = 0
           continue
 
-      if state.is_trusty:
+      if state.is_trusty and not state.crash_type:
         state.crash_type = 'Trusted app crash'
 
       # Sanitizer SEGV crashes.
@@ -685,15 +800,15 @@ class StackParser:
       if segv_match:
         temp_crash_address = segv_match.group(3)
         if 'ASSERT' in state.crash_type:
-          # We usually use the last crash from the stacktrace for the crash
-          # state, but when we see an UNKNOWN crash triggered by an ASSERT, we
-          # don't want to overwrite the type, state, and address.
+          # When an ASSERT triggers an expected SEGV trap, keep collecting its
+          # stack frames on the ASSERT candidate instead of starting a new one.
           int_crash_address = crash_analyzer.address_to_integer(
               temp_crash_address)
           if (crash_analyzer.is_assert_crash_address(int_crash_address) or
               SAN_SIGNAL_REGEX.match(stacktrace)):
             continue
 
+        start_candidate()
         self.update_crash_type(state, 'UNKNOWN')
         state.crash_address = temp_crash_address
         state.crash_state = ''
@@ -701,32 +816,26 @@ class StackParser:
         continue
 
       # AddressSanitizer free on non malloc()-ed address.
-      if self.update_state_on_match(
+      if match_header(
           ASAN_INVALID_FREE_REGEX,
           line,
-          state,
           new_type='Invalid-free',
           reset=True,
           address_from_group=1):
         continue
 
       # AddressSanitizer double free crash.
-      if self.update_state_on_match(
+      if match_header(
           ASAN_DOUBLE_FREE_REGEX,
           line,
-          state,
           new_type='Heap-double-free',
           reset=True,
           address_from_group=3):
         continue
 
       # Sanitizer floating point exception.
-      if self.update_state_on_match(
-          SAN_FPE_REGEX,
-          line,
-          state,
-          new_type='Floating-point-exception',
-          reset=True):
+      if match_header(
+          SAN_FPE_REGEX, line, new_type='Floating-point-exception', reset=True):
         continue
 
       # Sanitizer regular crash (includes ills, abrt, etc).
@@ -734,10 +843,9 @@ class StackParser:
       # this with sanitizer signal handler failure.
       if (not state.crash_type.startswith('Kernel failure') and
           not state.found_golang_crash and not state.found_python_crash):
-        self.update_state_on_match(
+        match_header(
             SAN_ADDR_REGEX,
             line,
-            state,
             type_from_group=2,
             address_from_group=4,
             reset=True,
@@ -745,8 +853,7 @@ class StackParser:
 
       # Windows formats and surfaces ILL differently from Linux/Posix
       # Update crash type for consistency.
-      self.update_state_on_match(
-          WINDOWS_SAN_ILL_REGEX, line, state, new_type='Ill', reset=False)
+      match_header(WINDOWS_SAN_ILL_REGEX, line, new_type='Ill', reset=False)
 
       # Overwrite Unknown-crash type with more generic UNKNOWN type.
       if state.crash_type == 'Unknown-crash':
@@ -760,44 +867,49 @@ class StackParser:
           state.crash_type += ' ' + segv_type
 
       # Sanitizer crash type and address format.
-      if not state.is_kasan:
+      if (not state.is_kasan and state.crash_type and
+          '\n' not in state.crash_type):
         crash_type_and_address_match = self.update_state_on_match(
             SAN_CRASH_TYPE_ADDRESS_REGEX, line, state, address_from_group=3)
-        if crash_type_and_address_match and not state.crash_type.startswith(
-            'UNKNOWN'):
+        if (crash_type_and_address_match and
+            not state.crash_type.startswith('UNKNOWN')):
           state.crash_type += '\n%s %s' % (crash_type_and_address_match.group(
               1).upper(), crash_type_and_address_match.group(2))
 
-      # Android SEGVs.
-      # Exclude fatal signal lines from resetting state when we already have
-      # one.  Fatal signal lines can often follow the same stack we already
-      # processed before. If we process these, we will lose the crash state.
-      state_needs_change = (not state.crash_type.startswith('UNKNOWN') or
-                            'Fatal signal' not in line)
-      if state_needs_change:
-        android_segv_match = self.update_state_on_match(
-            ANDROID_SEGV_REGEX, line, state, new_type='UNKNOWN', reset=True)
-        if android_segv_match:
-          state.found_java_exception = False
+      # Android SEGVs. Start a fresh candidate per header; selection prefers
+      # debuggerd tombstones over "Fatal signal" summaries on equal-rank ties.
+      android_segv_match = ANDROID_SEGV_REGEX.match(line)
+      if android_segv_match:
+        start_candidate()
+        is_android_fatal = 'Fatal signal' in line
+        self.update_state_on_match(
+            ANDROID_SEGV_REGEX,
+            line,
+            state,
+            new_type='UNKNOWN',
+            reset=True,
+            match=android_segv_match)
+        state.found_java_exception = False
 
-          # If the line indicates an MTE SEGV (SEGV_MTESERR), extract the
-          # access type using regex and set crash_type to "Tag-mismatch"
-          # with the access type (defaulting to empty if absent).
-          if 'SEGV_MTESERR' in line:
-            mte_match = ANDROID_SEGV_REGEX.search(line)
-            state.crash_type = f"Tag-mismatch{(mte_match.group(2) or '')}"
+        # If the line indicates an MTE SEGV (SEGV_MTESERR), extract the
+        # access type using regex and set crash_type to "Tag-mismatch"
+        # with the access type (defaulting to empty if absent).
+        if 'SEGV_MTESERR' in line:
+          suffix = '' if is_android_fatal else (android_segv_match.group(2) or
+                                                '')
+          self.update_crash_type(state, f'Tag-mismatch{suffix}')
 
-          # Set the crash address for SEGVs.
-          if 'SIGSEGV' in line:
-            state.crash_address = android_segv_match.group(1)
-            if not state.crash_address.startswith('0x'):
-              state.crash_address = '0x%s' % state.crash_address
+        # Set the crash address for SEGVs.
+        if 'SIGSEGV' in line:
+          state.crash_address = android_segv_match.group(1)
+          if not state.crash_address.startswith('0x'):
+            state.crash_address = '0x%s' % state.crash_address
 
-          # Set process name (if available).
-          process_name_match = ANDROID_PROCESS_NAME_REGEX.match(
-              android_segv_match.group(2))
-          if process_name_match:
-            state.process_name = process_name_match.group(1).capitalize()
+        # Set process name (if available).
+        process_name_match = ANDROID_PROCESS_NAME_REGEX.match(
+            android_segv_match.group(2))
+        if process_name_match:
+          state.process_name = process_name_match.group(1).capitalize()
 
       if (state.crash_type not in
           IGNORE_CRASH_TYPES_FOR_ABRT_BREAKPOINT_AND_ILLS):
@@ -818,12 +930,8 @@ class StackParser:
             new_address='')
 
       #Android Abort handling
-      android_abort_match = self.update_state_on_match(
-          ANDROID_ABORT_REGEX,
-          line,
-          state,
-          new_type='CHECK failure',
-          new_address='')
+      android_abort_match = match_header(
+          ANDROID_ABORT_REGEX, line, new_type='CHECK failure', new_address='')
       if android_abort_match:
         state.found_java_exception = True
         abort_string = android_abort_match.group(1)
@@ -843,38 +951,34 @@ class StackParser:
       # Otherwise, we might overwrite the KASan report which contains more
       # useful information.
       if not state.is_kasan:
-        self.update_state_on_match(
+        match_header(
             ANDROID_KERNEL_ERROR_REGEX,
             line,
-            state,
             new_type='Kernel failure',
             reset=True,
             type_from_group=3,
             type_filter=get_fault_description_for_android_kernel)
 
         # Kernel Panic
-        self.update_state_on_match(
+        match_header(
             KERNEL_PANIC,
             line,
-            state,
             new_type='Kernel failure',
             reset=True,
             type_from_group=1,
             type_filter=filter_kernel_panic_crash_type)
 
-      self.update_state_on_match(
+      match_header(
           KERNEL_BUG,
           line,
-          state,
           new_type='Kernel failure',
           type_from_group=1,
           type_filter=filter_kasan_crash_type)
 
       # Generic KASan errors.
-      if self.update_state_on_match(
+      if match_header(
           KASAN_CRASH_TYPE_ADDRESS_REGEX,
           line,
-          state,
           new_type='Kernel failure',
           type_from_group=1,
           address_from_group=4,
@@ -882,10 +986,9 @@ class StackParser:
         state.crash_address = f'0x{state.crash_address}'
 
       # Generic KASan errors with an address range.
-      if self.update_state_on_match(
+      if match_header(
           KASAN_CRASH_TYPE_ADDRESS_RANGE_REGEX,
           line,
-          state,
           new_type='Kernel failure',
           type_from_group=1,
           address_from_group=3,
@@ -893,55 +996,48 @@ class StackParser:
         state.crash_address = state.crash_address
 
       # Generic KASan errors without an address.
-      self.update_state_on_match(
+      match_header(
           KASAN_CRASH_TYPE_FUNCTION_REGEX,
           line,
-          state,
           new_type='Kernel failure',
           type_from_group=1,
           type_filter=filter_kasan_crash_type)
 
       # KASan GPFs.
-      self.update_state_on_match(
+      match_header(
           KASAN_GPF_REGEX,
           line,
-          state,
           new_type='Kernel failure\nGeneral-protection-fault')
 
       # Command injection bugs detected by extra sanitizers.
-      self.update_state_on_match(
+      match_header(
           EXTRA_SANITIZERS_COMMAND_INJECTION_REGEX,
           line,
-          state,
           new_type='Command injection')
 
       # Arbitrary file open detected by extra sanitizers.
-      self.update_state_on_match(
+      match_header(
           EXTRA_SANITIZERS_ARBITRARY_FILE_OPEN_REGEX,
           line,
-          state,
           new_type='Arbitrary file open')
 
       # Arbitrary DNS resolution detected by extra sanitizers.
-      self.update_state_on_match(
+      match_header(
           EXTRA_SANITIZERS_ARBITRARY_DNS,
           line,
-          state,
           new_type='Arbitrary DNS resolution')
 
       # Issue detected by PySecSan
-      self.update_state_on_match(
-          EXTRA_SANITIZERS_PYSECSAN, line, state, new_type='PySecSan')
+      match_header(EXTRA_SANITIZERS_PYSECSAN, line, new_type='PySecSan')
 
       # For KASan crashes, additional information about a bad access may come
       # from a later line. Update the type and address if this happens.
       update_kasan_crash_details(state, line)
 
       # Sanitizer tool check failure.
-      san_check_match = self.update_state_on_match(
+      san_check_match = match_header(
           SAN_CHECK_FAILURE_REGEX,
           line,
-          state,
           new_type='Sanitizer CHECK failure',
           new_address='',
           new_frame_count=MAX_CRASH_STATE_FRAMES)
@@ -951,33 +1047,46 @@ class StackParser:
         continue
 
       # Security check failures.
-      self.update_state_on_check_failure(
-          state, line, SECURITY_CHECK_FAILURE_REGEX, 'Security CHECK failure')
-      self.update_state_on_check_failure(
-          state, line, SECURITY_DCHECK_FAILURE_REGEX, 'Security DCHECK failure')
+      for check_regex, check_type in (
+          (SECURITY_CHECK_FAILURE_REGEX, 'Security CHECK failure'),
+          (SECURITY_DCHECK_FAILURE_REGEX, 'Security DCHECK failure'),
+      ):
+        if check_regex.match(line):
+          start_candidate()
+          self.update_state_on_check_failure(state, line, check_regex,
+                                             check_type)
 
       # Timeout/OOM detected by libFuzzer and Centipede.
       if self.detect_ooms_and_hangs:
         for timeout_regex in [LIBFUZZER_TIMEOUT_REGEX, CENTIPEDE_TIMEOUT_REGEX]:
+          match_header(timeout_regex, line, new_type='Timeout', reset=True)
+        oom_match = OUT_OF_MEMORY_REGEX.match(line)
+        if oom_match and state.crash_type not in ('Out-of-memory', 'Timeout'):
+          # Refine the active candidate in place (e.g. PartitionAlloc TRAP
+          # ending in OnNoMemoryInternal or a sanitizer internal-allocator OOM
+          # after an access violation), matching the unconditional bailout when
+          # detect_ooms_and_hangs is disabled while keeping Timeout above OOM.
+          is_android_fatal = False
           self.update_state_on_match(
-              timeout_regex, line, state, new_type='Timeout', reset=True)
-        self.update_state_on_match(
-            OUT_OF_MEMORY_REGEX,
-            line,
-            state,
-            new_type='Out-of-memory',
-            reset=True)
+              OUT_OF_MEMORY_REGEX,
+              line,
+              state,
+              new_type='Out-of-memory',
+              reset=True,
+              match=oom_match)
 
       # Stack overflow detected by Centipede.
-      self.update_state_on_match(
-          CENTIPEDE_STACK_LIMIT_REGEX, line, state, new_type='Stack-overflow')
+      match_header(CENTIPEDE_STACK_LIMIT_REGEX, line, new_type='Stack-overflow')
 
-      # V8 sandbox violations.
-      self.update_state_on_match(
-          V8_SANDBOX_VIOLATION_REGEX,
-          line,
-          state,
-          new_type='V8 sandbox violation')
+      # V8 sandbox violations. Seal any active crash so a following header
+      # (including inside |if not state.crash_type:|) starts cleanly; because
+      # banners carry no PID, the winning candidate is relabeled before
+      # finalization below.
+      if V8_SANDBOX_VIOLATION_REGEX.match(line):
+        if first_v8_banner_line is None:
+          first_v8_banner_line = line_idx
+        seal_candidate(line_idx)
+        continue
 
       # The following parsing signatures don't lead to crash state overwrites.
       if not state.crash_type:
@@ -1178,6 +1287,9 @@ class StackParser:
             state_from_group=2,
             reset=True)
 
+      if state.crash_type and start_line is None:
+        start_line = line_idx
+
       if state.fatal_error_occurred:
         error_line_match = self.update_state_on_match(
             FATAL_ERROR_LINE_REGEX, line, state, new_type='Fatal error')
@@ -1370,6 +1482,29 @@ class StackParser:
       if state.is_trusty and self.add_frame_on_match(
           TRUSTY_STACK_FRAME_REGEX, line, state, group=4):
         continue
+
+    seal_candidate(len(split_crash_stacktrace))
+    winner = self._select_best_candidate(candidates, split_crash_stacktrace)
+    if winner is not None:
+      state = winner.info
+    if first_v8_banner_line is not None:
+      suffix = ''
+      if winner is not None and first_v8_banner_line < winner.start_line:
+        _, sep, rest = state.crash_type.partition('\n')
+        suffix = sep + rest
+        # UNKNOWN skips appending READ/WRITE above during parsing, whereas a
+        # preceding V8 sandbox banner turns unknown-crash into a typed violation
+        # that retains its access suffix.
+        if (not suffix and not state.is_kasan and
+            state.crash_type.startswith('UNKNOWN')):
+          for candidate_line in split_crash_stacktrace[winner.start_line:
+                                                       winner.end_line]:
+            rw_match = SAN_CRASH_TYPE_ADDRESS_REGEX.match(candidate_line)
+            if rw_match:
+              suffix = '\n%s %s' % (rw_match.group(1).upper(),
+                                    rw_match.group(2))
+              break
+      state.crash_type = 'V8 sandbox violation' + suffix
 
     # Add label if majority of crash_state arises from fuzzing directories.
     if state.fuzzer_dir_frames >= state.frame_count / 2:

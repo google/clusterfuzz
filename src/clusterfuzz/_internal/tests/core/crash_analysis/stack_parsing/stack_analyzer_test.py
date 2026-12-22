@@ -2020,9 +2020,11 @@ class StackAnalyzerTestcase(unittest.TestCase):
   def test_gsignal_at_first_stack_frame(self):
     """Test that gsignal is at the first stack frame."""
     data = self._read_test_data('gsignal_at_first_stack_frame.txt')
-    expected_type = 'UNKNOWN'
-    expected_address = '0x5668a000177a5'
-    expected_state = 'AbbreviatedMonthsMap\nget\nGetInstance\n'
+    expected_type = 'CHECK failure'
+    expected_address = ''
+    expected_state = ('1 == map_[ASCIIToUTF16("jan") in ftp_util.cc\n'
+                      'net::FtpUtil::AbbreviatedMonthToNumber\n'
+                      'net::FtpUtil::LsDateListingToTime\n')
     expected_stacktrace = data
     expected_security_flag = False
 
@@ -4147,9 +4149,12 @@ class StackAnalyzerTestcase(unittest.TestCase):
     expected_type = 'Timeout'
     expected_address = ''
     expected_state = (
-        'gwp_asan::GuardedPoolAllocator::allocate\n'
-        'android::hardware::bluetooth::V1_0::implementation::UartController::ReportSocFai\n'
-        '__stpcpy_aarch64\n')
+        'android::automotive::computepipe::graph::'
+        'StreamSetObserver::~StreamSetObserver\n'
+        'android::automotive::computepipe::graph::'
+        'StreamSetObserver::~StreamSetObserver\n'
+        'std::__1::default_delete<android::automotive::computepipe::graph::'
+        'StreamSetObser\n')
     expected_stacktrace = data
     expected_security_flag = False
     expected_categories = {'Fuzzer-exit'}
@@ -4434,3 +4439,514 @@ class StackAnalyzerTestcase(unittest.TestCase):
     self.assertEqual(
         [(f.module_name, f.function_name) for f in parsed.frames[0]],
         [('my_fuzzer', 'Foo::operator!='), (None, 'operator!=')])
+
+  def test_use_after_poison_not_overwritten_by_null_deref(self):
+    """Earlier memory-safety crash beats a later teardown null dereference."""
+    data = ('==100==ERROR: AddressSanitizer: use-after-poison on address '
+            '0x621000012345 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x621000012345 thread T0\n'
+            '    #0 0x1 in renderer_foo() src/renderer.cc:10:1\n'
+            '    #1 0x2 in renderer_bar() src/renderer.cc:20:1\n'
+            'SUMMARY: AddressSanitizer: use-after-poison\n'
+            '==200==ERROR: AddressSanitizer: SEGV on unknown address '
+            '0x000000000998 (pc 0x4 bp 0x5 sp 0x6 T0)\n'
+            '==200==The signal is caused by a READ memory access.\n'
+            '    #0 0x4 in browser_teardown() src/browser.cc:30:1\n'
+            '    #1 0x5 in browser_cleanup() src/browser.cc:40:1\n')
+    self._validate_get_crash_data(data, 'Use-after-poison\nREAD 8',
+                                  '0x621000012345',
+                                  'renderer_foo\nrenderer_bar\n', data, True)
+    parsed = StackParser().parse(data)
+    self.assertEqual([f.function_name for f in parsed.frames[0]],
+                     ['renderer_foo()', 'renderer_bar()'])
+
+  def test_null_deref_overwritten_by_later_use_after_poison(self):
+    """Later memory-safety crash beats an earlier null dereference."""
+    data = ('==100==ERROR: AddressSanitizer: SEGV on unknown address '
+            '0x000000000998 (pc 0x4 bp 0x5 sp 0x6 T0)\n'
+            '==100==The signal is caused by a READ memory access.\n'
+            '    #0 0x4 in null_fn() src/a.cc:1:1\n'
+            '==200==ERROR: AddressSanitizer: use-after-poison on address '
+            '0x621000012345 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x621000012345 thread T0\n'
+            '    #0 0x1 in poison_fn() src/b.cc:2:1\n')
+    self._validate_get_crash_data(data, 'Use-after-poison\nREAD 8',
+                                  '0x621000012345', 'poison_fn\n', data, True)
+
+  def test_partial_frames_not_contaminated_and_first_wins_ties(self):
+    """First crash keeps its partial stack without bleeding from later ones."""
+    data = ('==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+            '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x602000000010 thread T0\n'
+            '    #0 0x1 in first_uaf() src/uaf.cc:1:1\n'
+            '==2==ERROR: AddressSanitizer: SEGV on unknown address '
+            '0x000000000000 (pc 0x4 bp 0x5 sp 0x6 T0)\n'
+            '    #0 0x4 in segv_one() src/s.cc:1:1\n'
+            '    #1 0x5 in segv_two() src/s.cc:2:1\n'
+            '==3==ERROR: AddressSanitizer: heap-buffer-overflow on address '
+            '0x603000000020 at pc 0x7 bp 0x8 sp 0x9\n'
+            'WRITE of size 4 at 0x603000000020 thread T0\n'
+            '    #0 0x7 in second_hbo() src/hbo.cc:1:1\n'
+            '    #1 0x8 in second_caller() src/hbo.cc:2:1\n')
+    self._validate_get_crash_data(data, 'Heap-use-after-free\nREAD 8',
+                                  '0x602000000010', 'first_uaf\n', data, True)
+
+  def test_empty_security_crash_beats_null_deref_but_loses_tie_to_frames(self):
+    """Higher tier wins even with no frames; same-tier tie prefers frames."""
+    vs_null = ('==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+               '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+               '==2==ERROR: AddressSanitizer: SEGV on unknown address '
+               '0x000000000000 (pc 0x4 bp 0x5 sp 0x6 T0)\n'
+               '    #0 0x4 in segv_one() src/s.cc:1:1\n')
+    self._validate_get_crash_data(vs_null, 'Heap-use-after-free',
+                                  '0x602000000010', 'NULL', vs_null, True)
+
+    vs_hbo = ('==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+              '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+              '==2==ERROR: AddressSanitizer: heap-buffer-overflow on address '
+              '0x603000000020 at pc 0x7 bp 0x8 sp 0x9\n'
+              'WRITE of size 4 at 0x603000000020 thread T0\n'
+              '    #0 0x7 in hbo_fn() src/hbo.cc:1:1\n')
+    self._validate_get_crash_data(vs_hbo, 'Heap-buffer-overflow\nWRITE 4',
+                                  '0x603000000020', 'hbo_fn\n', vs_hbo, True)
+
+  def test_security_crash_beats_later_timeout(self):
+    """A later timeout cannot overwrite an earlier memory-safety crash."""
+    os.environ['REPORT_OOMS_AND_HANGS'] = 'True'
+    data = ('==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+            '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x602000000010 thread T0\n'
+            '    #0 0x1 in uaf_fn() src/uaf.cc:1:1\n'
+            '==1== ERROR: libFuzzer: timeout after 60 seconds\n'
+            '    #0 0x2 in hang_fn() src/h.cc:1:1\n')
+    self._validate_get_crash_data(data, 'Heap-use-after-free\nREAD 8',
+                                  '0x602000000010', 'uaf_fn\n', data, True)
+
+  def test_security_crash_beats_later_abrt_and_sanitizer_check(self):
+    """Later ABRT and Sanitizer CHECK failure do not hide or contaminate UAF."""
+    # Calls StackParser directly because crash_analyzer.is_security_issue still
+    # scans the full log for "Sanitizer: ABRT" (tracked separately).
+    data = ('==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+            '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x602000000010 thread T0\n'
+            '    #0 0x1 in uaf_fn() src/uaf.cc:1:1\n'
+            '==2==ERROR: AddressSanitizer: ABRT on unknown address '
+            '0x000000000001 (pc 0x4 bp 0x5 sp 0x6 T0)\n'
+            '    #0 0x4 in abrt_fn() src/a.cc:1:1\n'
+            '==3==AddressSanitizer CHECK failed: asan.cpp:10 "ok"\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'Heap-use-after-free\nREAD 8')
+    self.assertEqual(parsed.crash_address, '0x602000000010')
+    self.assertEqual(parsed.crash_state, 'uaf_fn\n')
+
+  def test_sanitizer_check_not_dropped_by_later_oom_when_oom_disabled(self):
+    """process_died still ignores trailing OOM when OOM detection is off."""
+    data = ('==1==AddressSanitizer CHECK failed: asan.cpp:10 "ok"\n'
+            '==2== ERROR: libFuzzer: out-of-memory (malloc(999999999))\n')
+    parsed = StackParser(detect_ooms_and_hangs=False).parse(data)
+    self.assertEqual(parsed.crash_type, 'Sanitizer CHECK failure')
+    self.assertEqual(parsed.crash_state, '"ok"\n')
+
+  def test_v8_sandbox_violation_not_overwritten_by_later_segv(self):
+    """V8 sandbox violation keeps its address and frames after a later SEGV."""
+    trailing_segv = ('==2==ERROR: AddressSanitizer: SEGV on unknown address '
+                     '0x000000000998 (pc 0x9 bp 0xa sp 0xb T0)\n'
+                     '    #0 0x9 in teardown() src/t.cc:1:1\n')
+
+    banner_after = (
+        '==1==ERROR: AddressSanitizer: global-buffer-overflow on address '
+        '0x5765f349d5e8 at pc 0x1 bp 0x2 sp 0x3\n'
+        'READ of size 8 at 0x5765f349d5e8 thread T0\n'
+        '    #0 0x1 in v8_gbo() src/v8.cc:1:1\n'
+        '## V8 sandbox violation detected!\n' + trailing_segv)
+    parsed_after = StackParser().parse(banner_after)
+    self.assertEqual(parsed_after.crash_type, 'V8 sandbox violation')
+    self.assertEqual(parsed_after.crash_address, '0x5765f349d5e8')
+    self.assertEqual(parsed_after.crash_state, 'v8_gbo\n')
+
+    banner_before = ('## V8 sandbox violation detected!\n'
+                     '==1==ERROR: AddressSanitizer: SEGV on unknown address '
+                     '0x414141414141 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+                     '    #0 0x1 in v8_segv() src/v8.cc:2:1\n' + trailing_segv)
+    parsed_before = StackParser().parse(banner_before)
+    self.assertEqual(parsed_before.crash_type, 'V8 sandbox violation')
+    self.assertEqual(parsed_before.crash_address, '0x414141414141')
+    self.assertEqual(parsed_before.crash_state, 'v8_segv\n')
+
+    banner_before_asan = (
+        '## V8 sandbox violation detected!\n'
+        '==1==ERROR: AddressSanitizer: use-after-poison on address '
+        '0x621000012345 at pc 0x1 bp 0x2 sp 0x3\n'
+        'READ of size 8 at 0x621000012345 thread T0\n'
+        '    #0 0x1 in v8_uap() src/v8.cc:3:1\n' + trailing_segv)
+    parsed_before_asan = StackParser().parse(banner_before_asan)
+    self.assertEqual(parsed_before_asan.crash_type,
+                     'V8 sandbox violation\nREAD 8')
+    self.assertEqual(parsed_before_asan.crash_address, '0x621000012345')
+    self.assertEqual(parsed_before_asan.crash_state, 'v8_uap\n')
+
+    banner_before_unknown = (
+        '## V8 sandbox violation detected!\n'
+        '==1==ERROR: AddressSanitizer: unknown-crash on address '
+        '0x621000012345 at pc 0x1 bp 0x2 sp 0x3\n'
+        'READ of size 1 at 0x621000012345 thread T0\n'
+        '    #0 0x1 in v8_unknown() src/v8.cc:4:1\n')
+    parsed_before_unknown = StackParser().parse(banner_before_unknown)
+    self.assertEqual(parsed_before_unknown.crash_type,
+                     'V8 sandbox violation\nREAD 1')
+    self.assertEqual(parsed_before_unknown.crash_address, '0x621000012345')
+    self.assertEqual(parsed_before_unknown.crash_state, 'v8_unknown\n')
+
+    banner_only = StackParser().parse('## V8 sandbox violation detected!\n')
+    self.assertEqual(banner_only.crash_type, 'V8 sandbox violation')
+
+  def test_v8_sandbox_banner_relabels_higher_ranked_segv(self):
+    """A banner in the log relabels the winning V8 SEGV, not an earlier crash."""
+    for earlier in (
+        '[1:1:0101/000000:FATAL:foo.cc(10)] Check failed: ok.\n'
+        '    #0 0x1 in check_fn() src/foo.cc:10:1\n',
+        '==1==ERROR: AddressSanitizer: SEGV on unknown address '
+        '0x000000000000 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+        '    #0 0x1 in null_fn() src/n.cc:1:1\n',
+    ):
+      data = (
+          earlier + '## V8 sandbox violation detected!\n'
+          '==2==ERROR: AddressSanitizer: SEGV on unknown address '
+          '0x414141414141 (pc 0x2 bp 0x3 sp 0x4 T0)\n'
+          '    #0 0x2 in v8_fn() src/v8.cc:1:1\n')
+      parsed = StackParser().parse(data)
+      self.assertEqual(parsed.crash_type, 'V8 sandbox violation')
+      self.assertEqual(parsed.crash_address, '0x414141414141')
+      self.assertEqual(parsed.crash_state, 'v8_fn\n')
+
+  def test_oom_refines_active_candidate_in_place(self):
+    """OOM markers refine TRAP and access-violation candidates in place."""
+    os.environ['REPORT_OOMS_AND_HANGS'] = 'True'
+    for sanitizer in ('UndefinedBehaviorSanitizer', 'AddressSanitizer'):
+      trap_oom = (
+          f'==1==ERROR: {sanitizer}: TRAP on unknown address '
+          '0x000000000000 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+          '    #0 0x1 in partition_alloc::internal::OnNoMemoryInternal(unsigned'
+          ' long) base/oom.cc:86:3\n'
+          '    #1 0x2 in caller() src/c.cc:10:1\n')
+      self._validate_get_crash_data(
+          trap_oom, 'Out-of-memory', '',
+          'partition_alloc::internal::OnNoMemoryInternal\ncaller\n', trap_oom,
+          False)
+
+    os.environ['FUZZ_TARGET'] = 'my_fuzzer'
+    win_asan_oom = (
+        '==1==ERROR: AddressSanitizer: access-violation on unknown address '
+        '0x042640806000 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+        '==1==The signal is caused by a WRITE memory access.\n'
+        '==1==FATAL: AddressSanitizer: internal allocator is out of memory '
+        'trying to allocate 0x70 bytes\n')
+    self._validate_get_crash_data(win_asan_oom, 'Out-of-memory', '',
+                                  'my_fuzzer\n', win_asan_oom, False)
+
+    timeout_then_oom = (
+        '==1== ERROR: libFuzzer: timeout after 33 seconds\n'
+        '==1==FATAL: AddressSanitizer: internal allocator is out of memory '
+        'trying to allocate 0x70 bytes\n')
+    self._validate_get_crash_data(timeout_then_oom, 'Timeout', '',
+                                  'my_fuzzer\n', timeout_then_oom, False)
+
+  def test_dcheck_beaten_by_later_heap_use_after_free(self):
+    """Concrete memory corruption outranks an earlier DCHECK failure."""
+    data = ('# Fatal error in ../../src/foo.cc, line 10\n'
+            '# Debug check failed: x > 0.\n'
+            '==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+            '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x602000000010 thread T0\n'
+            '    #0 0x1 in uaf_fn() src/uaf.cc:1:1\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'Heap-use-after-free\nREAD 8')
+    self.assertEqual(parsed.crash_state, 'uaf_fn\n')
+
+  def test_check_failure_vs_null_and_wild_segv(self):
+    """Framed CHECK keeps first-wins over null deref; wild SEGV beats CHECK."""
+    check_block = ('[1:1:0101/000000:FATAL:foo.cc(10)] Check failed: ok.\n'
+                   '    #0 0x1 in check_fn() src/foo.cc:10:1\n')
+    null_block = ('==2==ERROR: AddressSanitizer: SEGV on unknown address '
+                  '0x000000000010 (pc 0x2 bp 0x3 sp 0x4 T0)\n'
+                  '    #0 0x2 in null_fn() src/n.cc:1:1\n')
+    wild_block = ('==2==ERROR: AddressSanitizer: SEGV on unknown address '
+                  '0x414141414141 (pc 0x2 bp 0x3 sp 0x4 T0)\n'
+                  '==2==The signal is caused by a READ memory access.\n'
+                  '    #0 0x2 in wild_fn() src/w.cc:1:1\n')
+
+    parsed_null = StackParser().parse(check_block + null_block)
+    self.assertEqual(parsed_null.crash_type, 'CHECK failure')
+    self.assertEqual(parsed_null.crash_state, 'ok in foo.cc\ncheck_fn\n')
+
+    parsed_wild = StackParser().parse(check_block + wild_block)
+    self.assertEqual(parsed_wild.crash_type, 'UNKNOWN READ')
+    self.assertEqual(parsed_wild.crash_address, '0x414141414141')
+    self.assertEqual(parsed_wild.crash_state, 'wild_fn\n')
+
+  def test_assert_beats_null_deref_without_stealing_frames(self):
+    """Unrelated null-deref SEGV after ASSERT does not attach to ASSERT."""
+    data = ('ASSERTION FAILED: x > 0\n'
+            '==2==ERROR: AddressSanitizer: SEGV on unknown address '
+            '0x000000000998 (pc 0x2 bp 0x3 sp 0x4 T0)\n'
+            '    #0 0x2 in unrelated_fn() src/u.cc:1:1\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'ASSERT')
+    self.assertEqual(parsed.crash_state, 'x > 0\n')
+
+  def test_android_null_fatal_signal_does_not_hide_mte_or_wild_segv(self):
+    """An earlier Android null Fatal signal hides neither MTE nor wild SEGV."""
+    null_line = (
+        'Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), fault addr 0x0 '
+        'in tid 1 (proc_a), pid 1 (proc_a)\n')
+    mte = (
+        null_line + 'Fatal signal 11 (SIGSEGV), code 9 (SEGV_MTESERR), '
+        'fault addr 0x7df3228300 in tid 2 (proc_b), pid 2 (proc_b)\n'
+        'signal 11 (SIGSEGV), code 9 (SEGV_MTESERR), '
+        'fault addr 0x0000007df3228300 (read)\n')
+    parsed_mte = StackParser().parse(mte)
+    self.assertEqual(parsed_mte.crash_type, 'Tag-mismatch (read)')
+    self.assertEqual(parsed_mte.crash_address, '0x007df3228300')
+
+    wild = (
+        null_line + 'Fatal signal 11 (SIGSEGV), code 1 (SEGV_MAPERR), '
+        'fault addr 0x41414141 in tid 2 (proc_b), pid 2 (proc_b)\n')
+    parsed_wild = StackParser().parse(wild)
+    self.assertEqual(parsed_wild.crash_type, 'UNKNOWN')
+    self.assertEqual(parsed_wild.crash_address, '0x41414141')
+    self.assertEqual(parsed_wild.crash_state, 'Proc_b\n')
+
+  def test_same_line_sanitizer_and_android_abort_precedence(self):
+    """MSan/TSan signals and Android abort assertions preserve precedence."""
+    msan_segv = ('==1==ERROR: MemorySanitizer: SEGV on unknown address '
+                 '0x000000000998 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+                 '==1==The signal is caused by a READ memory access.\n'
+                 '    #0 0x1 in msan_fn() src/m.cc:1:1\n')
+    self._validate_get_crash_data(msan_segv, 'Null-dereference READ',
+                                  '0x000000000998', 'msan_fn\n', msan_segv,
+                                  False)
+
+    tsan_segv = msan_segv.replace('MemorySanitizer', 'ThreadSanitizer')
+    self._validate_get_crash_data(tsan_segv, 'Null-dereference READ',
+                                  '0x000000000998', 'msan_fn\n', tsan_segv,
+                                  False)
+
+    msan_so = ('==1==ERROR: MemorySanitizer: stack-overflow on address '
+               '0x7fff12345678 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+               '    #0 0x1 in recurse() src/r.cc:1:1\n')
+    self._validate_get_crash_data(msan_so, 'Stack-overflow', '0x7fff12345678',
+                                  'recurse\n', msan_so, False)
+
+    abort_assert = (
+        'Abort message: frameworks/av/foo.cpp:42: assertion x > 0 failed\n')
+    self._validate_get_crash_data(abort_assert, 'CHECK failure', '',
+                                  'assertion x > 0 failed in foo.cpp\n',
+                                  abort_assert, False)
+
+  def test_oom_frame_line_still_parses_stack_frame(self):
+    """Frame lines matching OUT_OF_MEMORY_REGEX remain in the crash state."""
+    data = (
+        '==1==ERROR: AddressSanitizer: SEGV on unknown address '
+        '0x000000000000 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+        '    #0 0x1 in base::(anonymous namespace)::OnNoMemory() src/m.cc:1:1\n'
+        '    #1 0x2 in caller() src/c.cc:2:1\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'Out-of-memory')
+    self.assertEqual(parsed.crash_state, 'base::OnNoMemory\ncaller\n')
+
+    check_with_frame = (
+        '[1:1:0101/000000:FATAL:foo.cc(10)] Check failed: ok.\n'
+        '    #0 0x1 in helper() src/h.cc:1:1\n'
+        '    #1 0x2 in base::(anonymous namespace)::OnNoMemory() src/m.cc:1:1\n'
+        '    #2 0x3 in caller() src/c.cc:2:1\n')
+    parsed_check = StackParser().parse(check_with_frame)
+    self.assertEqual(parsed_check.crash_type, 'Out-of-memory')
+    self.assertEqual(parsed_check.crash_state, 'base::OnNoMemory\ncaller\n')
+
+  def test_get_rank_respects_candidate_trace_markers(self):
+    """get_rank delegates null-PC, gsignal, and MiraclePtr checks to slice."""
+    parser = StackParser()
+    non_sec = parser.get_rank('CHECK failure')
+    generic_sec = parser.get_rank('UNKNOWN READ', '0x414141414141')
+    self.assertEqual(parser.get_rank('Abort'), non_sec)
+    self.assertEqual(parser.get_rank('V8 API error'), non_sec)
+    self.assertGreater(parser.get_rank('SIGTRAP'), parser.get_rank('Timeout'))
+    self.assertEqual(parser.get_rank('SIGSEGV', ''), generic_sec)
+    self.assertEqual(parser.get_rank('SIGSEGV', '0x0'), generic_sec)
+    self.assertEqual(
+        parser.get_rank('UNKNOWN', '0x414141414141',
+                        '    #0 0x1 in gsignal raise.c:56'), non_sec)
+    self.assertEqual(
+        parser.get_rank('Segv on unknown address', '',
+                        'MiraclePtr Status: PROTECTED'), non_sec)
+    self.assertEqual(
+        parser.get_rank('Segv on unknown address', '',
+                        '    #0 0x1 in gsignal raise.c:56'), non_sec)
+    self.assertEqual(
+        parser.get_rank('UNKNOWN', '0x000000000000', 'pc 0x000000000000 '),
+        generic_sec)
+    self.assertGreater(
+        parser.get_rank('Abort', '', 'FuzzerSecurityIssueHigh'), non_sec)
+
+  def test_v8_api_error_gpu_and_wild_segv_beaten_by_later_uaf(self):
+    """Earlier V8 API error, GPU failure, or wild SEGV yields to a later UAF."""
+    uaf = ('==2==ERROR: AddressSanitizer: heap-use-after-free on address '
+           '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+           'READ of size 8 at 0x602000000010 thread T0\n'
+           '    #0 0x1 in uaf_fn() src/uaf.cc:1:1\n')
+    v8_err = ('[1:1:0101/000000:FATAL:v8.cc(10)] '
+              'V8 error: Empty MaybeLocal. (v8::ToLocalChecked).\n'
+              '    #0 0x2 in api_fn() src/api.cc:2:1\n')
+    bp = ('==1==ERROR: AddressSanitizer: breakpoint on unknown address '
+          '0x7fff00000001 (pc 0x3 bp 0x4 sp 0x5 T0)\n')
+    gpu = ('[1:1:0101/000000:ERROR:gpu_process_host.cc(1)] '
+           'GPU process exited unexpectedly: exit_code=-1\n'
+           '    #0 0x2 in gpu_fn() src/gpu.cc:1:1\n')
+    wild = ('==1==ERROR: AddressSanitizer: SEGV on unknown address '
+            '0x414141414141 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+            '    #0 0x2 in wild_fn() src/w.cc:1:1\n')
+    for earlier in (v8_err, v8_err + bp, gpu, wild):
+      parsed = StackParser().parse(earlier + uaf)
+      self.assertEqual(parsed.crash_type, 'Heap-use-after-free\nREAD 8')
+      self.assertEqual(parsed.crash_state, 'uaf_fn\n')
+
+  def test_null_pc_ill_beats_later_timeout(self):
+    """A null-PC ILL retains security rank over a later timeout."""
+    data = ('==1==ERROR: AddressSanitizer: ILL on unknown address '
+            '0x000000000000 (pc 0x000000000000 bp 0x2 sp 0x3 T0)\n'
+            '    #0 0x1 in call_null() src/a.cc:1:1\n'
+            '==1== ERROR: libFuzzer: timeout after 60 seconds\n'
+            '    #0 0x2 in hang_fn() src/h.cc:1:1\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'Ill')
+    self.assertEqual(parsed.crash_state, 'call_null\n')
+
+  def test_v8_sandbox_banner_resolution(self):
+    """A V8 sandbox banner relabels the winning candidate before finalization."""
+    banner_before_fatal = ('## V8 sandbox violation detected!\n'
+                           '# Fatal error in ../../src/foo.cc, line 10\n'
+                           '# Check failed: x > 0.\n'
+                           '    #0 0x1 in v8_fn() src/foo.cc:10:1\n')
+    self._validate_get_crash_data(banner_before_fatal, 'V8 sandbox violation',
+                                  '', 'x > 0 in foo.cc\nv8_fn\n',
+                                  banner_before_fatal, True)
+
+    banner_before_assert = (
+        '## V8 sandbox violation detected!\n'
+        'ASSERTION FAILED: x > 0\n'
+        '==1==ERROR: AddressSanitizer: SEGV on unknown address '
+        '0x0000bbadbeef (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+        '    #0 0x1 in check_caller() src/foo.cc:10:1\n')
+    parsed_assert = StackParser().parse(banner_before_assert)
+    self.assertEqual(parsed_assert.crash_type, 'V8 sandbox violation')
+    self.assertEqual(parsed_assert.crash_state, 'x > 0\ncheck_caller\n')
+
+    for intervening in (
+        '==1== ERROR: libFuzzer: deadly signal\n',
+        '[1:1:0101/000000:ERROR:gpu_process_host.cc(1)] '
+        'GPU process exited unexpectedly: exit_code=-1\n',
+    ):
+      data = ('## V8 sandbox violation detected!\n' + intervening +
+              '==1==ERROR: AddressSanitizer: SEGV on unknown address '
+              '0x414141414141 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+              '    #0 0x2 in v8_fn() src/v8.cc:1:1\n')
+      parsed = StackParser().parse(data)
+      self.assertEqual(parsed.crash_type, 'V8 sandbox violation')
+      self.assertEqual(parsed.crash_address, '0x414141414141')
+      self.assertEqual(parsed.crash_state, 'v8_fn\n')
+
+    preamble_marker = ('FuzzerSecurityIssueHigh\n'
+                       '## V8 sandbox violation detected!\n'
+                       '# Fatal error in foo.cc, line 10\n'
+                       '==1==ERROR: AddressSanitizer: SEGV on unknown address '
+                       '0x414141414141 (pc 0x1 bp 0x2 sp 0x3 T0)\n'
+                       '    #0 0x2 in v8_fn() src/v8.cc:1:1\n')
+    parsed_preamble = StackParser().parse(preamble_marker)
+    self.assertEqual(parsed_preamble.crash_type, 'V8 sandbox violation')
+    self.assertEqual(parsed_preamble.crash_state, 'v8_fn\n')
+
+    trailing_after_timeout = (
+        '==1== ERROR: libFuzzer: timeout after 60 seconds\n'
+        '    #0 0x1 in hang_fn() src/h.cc:1:1\n'
+        '## V8 sandbox violation detected!\n')
+    parsed_timeout = StackParser(
+        fuzz_target='my_fuzzer').parse(trailing_after_timeout)
+    self.assertEqual(parsed_timeout.crash_type, 'V8 sandbox violation')
+    self.assertEqual(parsed_timeout.crash_state, 'hang_fn\n')
+
+    trailing_after_dcheck = ('# Fatal error in ../../src/foo.cc, line 10\n'
+                             '# Debug check failed: x > 0.\n'
+                             '    #0 0x1 in v8_fn() src/foo.cc:10:1\n'
+                             '## V8 sandbox violation detected!\n')
+    parsed_dcheck = StackParser().parse(trailing_after_dcheck)
+    self.assertEqual(parsed_dcheck.crash_type, 'V8 sandbox violation')
+    self.assertEqual(parsed_dcheck.crash_state, 'x > 0 in foo.cc\nv8_fn\n')
+
+    uaf_then_null_then_banner = (
+        '==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+        '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+        'READ of size 8 at 0x602000000010 thread T0\n'
+        '    #0 0x1 in uaf_fn() src/uaf.cc:1:1\n'
+        '==2==ERROR: AddressSanitizer: SEGV on unknown address '
+        '0x000000000000 (pc 0x2 bp 0x3 sp 0x4 T0)\n'
+        '    #0 0x2 in null_fn() src/n.cc:1:1\n'
+        '## V8 sandbox violation detected!\n')
+    parsed_uaf_banner = StackParser().parse(uaf_then_null_then_banner)
+    self.assertEqual(parsed_uaf_banner.crash_type, 'V8 sandbox violation')
+    self.assertEqual(parsed_uaf_banner.crash_address, '0x602000000010')
+    self.assertEqual(parsed_uaf_banner.crash_state, 'uaf_fn\n')
+
+  def test_android_distinct_non_segv_signals_do_not_merge(self):
+    """Android SIGFPE Fatal signal is not merged with a later SIGBUS line."""
+    data = ('Fatal signal 8 (SIGFPE), code -6, fault addr 0x6157 '
+            'in tid 1 (proc_fpe), pid 1 (proc_fpe)\n'
+            'signal 7 (SIGBUS), code 2, fault addr 0x6157\n'
+            '    #0 0x1 in bus_fn() src/bus.cc:1:1\n')
+    parsed = StackParser().parse(data)
+    self.assertIsNone(parsed.process_name)
+    self.assertEqual(parsed.crash_state, 'bus_fn\n')
+
+  def test_preamble_gsignal_does_not_demote_first_uaf(self):
+    """Stray gsignal lines before the first header stay outside its slice."""
+    data = ('    #0 0x1 in gsignal raise.c:56\n'
+            '==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+            '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x602000000010 thread T0\n'
+            '    #0 0x1 in uaf_fn() src/uaf.cc:1:1\n'
+            '==2==ERROR: AddressSanitizer: SEGV on unknown address '
+            '0x414141414141 (pc 0x2 bp 0x3 sp 0x4 T0)\n'
+            '    #0 0x2 in segv_fn() src/s.cc:1:1\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'Heap-use-after-free\nREAD 8')
+    self.assertEqual(parsed.crash_state, 'uaf_fn\n')
+
+  def test_android_interleaved_fatal_signals_pick_tombstone(self):
+    """A debuggerd MTE tombstone still wins after interleaved Fatal signals."""
+    data = ('Fatal signal 11 (SIGSEGV), code 9 (SEGV_MTESERR), '
+            'fault addr 0x7df3228300 in tid 1 (proc_a), pid 1 (proc_a)\n'
+            'Fatal signal 11 (SIGSEGV), code 9 (SEGV_MTESERR), '
+            'fault addr 0x7df3228400 in tid 2 (proc_b), pid 2 (proc_b)\n'
+            'signal 11 (SIGSEGV), code 9 (SEGV_MTESERR), '
+            'fault addr 0x0000007df3228300 (read)\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'Tag-mismatch (read)')
+    self.assertEqual(parsed.crash_address, '0x007df3228300')
+
+    no_suffix = ('Fatal signal 11 (SIGSEGV), code 9 (SEGV_MTESERR), '
+                 'fault addr 0x7df3228300 in tid 1 (proc_a), pid 1 (proc_a)\n'
+                 'signal 11 (SIGSEGV), code 9 (SEGV_MTESERR), '
+                 'fault addr 0x0000007df3228300\n')
+    self.assertEqual(StackParser().parse(no_suffix).crash_type, 'Tag-mismatch')
+
+  def test_fuzzer_exit_not_leaked_from_losing_candidate(self):
+    """Fuzzer-exit on a lower-ranked crash does not tag the winning crash."""
+    data = ('==1==ERROR: AddressSanitizer: heap-use-after-free on address '
+            '0x602000000010 at pc 0x1 bp 0x2 sp 0x3\n'
+            'READ of size 8 at 0x602000000010 thread T0\n'
+            '    #0 0x1 in app_fn() src/app.cc:1:1\n'
+            '==2==ERROR: AddressSanitizer: SEGV on unknown address '
+            '0x000000000000 (pc 0x2 bp 0x3 sp 0x4 T0)\n'
+            '    #0 0x2 in fuzzer::Fuzzer::CrashCallback() src/fuzzer/f.cc:1\n')
+    parsed = StackParser().parse(data)
+    self.assertEqual(parsed.crash_type, 'Heap-use-after-free\nREAD 8')
+    self.assertNotIn('Fuzzer-exit', parsed.crash_categories)
