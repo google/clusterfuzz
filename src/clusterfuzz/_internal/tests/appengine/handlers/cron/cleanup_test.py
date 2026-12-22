@@ -21,6 +21,8 @@ import unittest
 from clusterfuzz._internal.cron import cleanup
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.issue_management import issue_tracker_policy
+from clusterfuzz._internal.issue_management.google_issue_tracker import \
+    issue_tracker as google_issue_tracker
 from clusterfuzz._internal.metrics import events
 from clusterfuzz._internal.tests.test_libs import appengine_test_utils
 from clusterfuzz._internal.tests.test_libs import helpers
@@ -2493,3 +2495,38 @@ class UpdateSeverityLabelsTest(unittest.TestCase):
     self.assertNotIn('Security_Severity-High', self.issue.labels)
     self.assertIn('Security_Severity-Medium', self.issue.labels)
     self.assertIn('different from what was assigned', result)
+
+  def test_native_severity_prevents_overwrite(self):
+    """Test native severity (S0-S3) is respected instead of overwritten."""
+    for field_value, tc_severity, expect_comment in [
+        ('S2', data_types.SecuritySeverity.LOW, True),
+        ('S0', data_types.SecuritySeverity.HIGH, True),
+        ('S2', data_types.SecuritySeverity.MEDIUM, False),
+    ]:
+      with self.subTest(field_value=field_value, tc_severity=tc_severity):
+        issue = google_issue_tracker.Issue({
+            'issueState': {
+                'severity': field_value
+            }
+        }, False, None)
+        self.testcase.security_severity = tc_severity
+        result = cleanup._update_issue_security_severity_and_get_comment(
+            self.policy, self.testcase, issue)
+        self.assertEqual(list(issue.labels), [])
+        if expect_comment:
+          self.assertIn('different from what was assigned', result)
+        else:
+          self.assertEqual(result, '')
+
+  def test_native_severity_unset_adds_label(self):
+    """Test S4 native severity still gets a recommended label added."""
+    issue = google_issue_tracker.Issue({
+        'issueState': {
+            'severity': 'S4'
+        }
+    }, False, None)
+    self.testcase.security_severity = data_types.SecuritySeverity.LOW
+    result = cleanup._update_issue_security_severity_and_get_comment(
+        self.policy, self.testcase, issue)
+    self.assertIn('Security_Severity-Low', issue.labels)
+    self.assertIn('A recommended severity was added to this bug.', result)
