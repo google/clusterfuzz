@@ -865,12 +865,17 @@ class ResolveApkFrameTest(unittest.TestCase):
 
   def test_returns_empty_when_app_path_is_not_apk(self):
     """Returns '' when APP_PATH is not an APK."""
+    test_helpers.patch(self, [
+        'clusterfuzz._internal.platforms.android.apk_symbol_resolver.'
+        'find_library_at_offset',
+    ])
     device_apk = '/data/app/com.example.app-1/base.apk'
     os.environ['PKG_NAME'] = 'com.example.app'
     os.environ['APP_PATH'] = os.path.join(self.build_dir, 'native_fuzzer')
 
     self.assertEqual('', symbols_downloader.resolve_apk_frame(
         device_apk, 0x1000))
+    self.mock.find_library_at_offset.assert_not_called()
 
   def test_returns_empty_when_offset_is_unmapped(self):
     """Returns '' when find_library_at_offset returns None."""
