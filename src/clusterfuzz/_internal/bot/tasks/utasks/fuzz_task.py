@@ -14,6 +14,7 @@
 """Fuzz task for handling fuzzing."""
 
 import collections
+from concurrent import futures
 import datetime
 import itertools
 import json
@@ -88,6 +89,10 @@ THREAD_WAIT_TIMEOUT = 1
 MAX_CRASHES_UPLOADED = 64
 
 ENGINE_OUTPUT_LIMIT = 10 * 2**20
+LOG_UPLOAD_THREADS = 8
+# Reuse the main thread's warm GCS client for small batches (e.g. engine
+# fuzzing with 1-2 rounds) and only spin up a thread pool for larger batches.
+LOG_UPLOAD_POOL_THRESHOLD = 4
 
 
 class FuzzTaskError(Exception):
@@ -2667,8 +2672,11 @@ def _add_build_metadata_to_output(
 
 def _upload_fuzzer_run_output(fuzzer_run_output,
                               fuzzer_name,
-                              header_prefix=None):
+                              header_prefix=None,
+                              cancel_event=None):
   """Uploads a single deferred fuzzer run log and optional crash testcase."""
+  if cancel_event and cancel_event.is_set():
+    return
   timestamp = uworker_io.proto_timestamp_to_timestamp(
       fuzzer_run_output.timestamp)
   testcase_manager.upload_log(
@@ -2677,8 +2685,61 @@ def _upload_fuzzer_run_output(fuzzer_run_output,
       timestamp,
       fuzzer_name=fuzzer_name,
       header_prefix=header_prefix)
+  if cancel_event and cancel_event.is_set():
+    return
   testcase_manager.upload_testcase(
       None, fuzzer_run_output.testcase, timestamp, fuzzer_name=fuzzer_name)
+
+
+def _upload_fuzzer_run_outputs(fuzzer_run_outputs, fuzzer_name, header_prefix):
+  """Uploads deferred fuzzer run outputs, using a thread pool for large batches.
+
+  Cancels pending uploads on the first failure so a failing bucket does not keep
+  retrying queued outputs.
+  """
+  try:
+    max_threads = environment.get_int('FUZZ_LOG_UPLOAD_THREADS',
+                                      LOG_UPLOAD_THREADS)
+  except ValueError as e:
+    logs.warning(f'Invalid FUZZ_LOG_UPLOAD_THREADS ({e}); '
+                 f'falling back to {LOG_UPLOAD_THREADS}.')
+    max_threads = LOG_UPLOAD_THREADS
+  if max_threads <= 1 or len(fuzzer_run_outputs) <= LOG_UPLOAD_POOL_THRESHOLD:
+    for fuzzer_run_output in fuzzer_run_outputs:
+      _upload_fuzzer_run_output(
+          fuzzer_run_output, fuzzer_name, header_prefix=header_prefix)
+    return
+
+  # Shared cancellation flag in addition to shutdown(cancel_futures=True):
+  # without this, the worker that just failed can dequeue and start another
+  # queued upload (triggering another ~8.5 min retry loop) before the main
+  # thread runs shutdown(), and already-running workers would still proceed to
+  # upload_testcase().
+  cancel_event = threading.Event()
+
+  def _upload_one(run_output):
+    try:
+      _upload_fuzzer_run_output(
+          run_output,
+          fuzzer_name,
+          header_prefix=header_prefix,
+          cancel_event=cancel_event)
+    except Exception:
+      cancel_event.set()
+      raise
+
+  max_workers = min(max_threads, len(fuzzer_run_outputs))
+  executor = futures.ThreadPoolExecutor(max_workers=max_workers)
+  try:
+    pending = [
+        executor.submit(_upload_one, run_output)
+        for run_output in fuzzer_run_outputs
+    ]
+    for future in futures.as_completed(pending):
+      future.result()
+  finally:
+    cancel_event.set()
+    executor.shutdown(wait=True, cancel_futures=True)
 
 
 def _utask_postprocess(output):
@@ -2698,10 +2759,11 @@ def _utask_postprocess(output):
   fuzzer_run_outputs = output.fuzz_task_output.fuzzer_run_outputs
   if fuzzer_run_outputs and environment.get_value('FUZZ_LOGS_BUCKET'):
     fuzzer_name = output.fuzz_task_output.fully_qualified_fuzzer_name
+    # Must be computed on the main thread before starting the upload pool:
+    # get_log_header_prefix() queries NDB via revisions.get_component_list(),
+    # and worker threads do not inherit the NDB context.
     header_prefix = testcase_manager.get_log_header_prefix()
-    for fuzzer_run_output in fuzzer_run_outputs:
-      _upload_fuzzer_run_output(
-          fuzzer_run_output, fuzzer_name, header_prefix=header_prefix)
+    _upload_fuzzer_run_outputs(fuzzer_run_outputs, fuzzer_name, header_prefix)
 
 
 def utask_postprocess(output):

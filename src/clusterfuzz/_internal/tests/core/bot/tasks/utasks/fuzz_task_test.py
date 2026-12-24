@@ -2834,21 +2834,185 @@ class PostprocessFuzzerRunOutputsTest(unittest.TestCase):
     self.mock.upload_testcase.assert_not_called()
     self.mock.get_component_list.assert_not_called()
 
-  def test_postprocess_computes_header_once_and_uploads(self):
+  def test_postprocess_uploads_sequentially_for_small_batch(self):
     """Verify _utask_postprocess computes and forwards header_prefix once
-    across all uploaded fuzzer run outputs."""
-    output = self._create_output(2)
+    without spinning up a thread pool for small batches."""
+    count = fuzz_task.LOG_UPLOAD_POOL_THRESHOLD
+    output = self._create_output(count)
     os.environ['FUZZ_LOGS_BUCKET'] = 'fake-logs-bucket'
     os.environ['APP_REVISION'] = '100'
     os.environ['BOT_NAME'] = 'bot-1'
 
-    fuzz_task._utask_postprocess(output)
+    with mock.patch.object(
+        fuzz_task.futures,
+        'ThreadPoolExecutor',
+        wraps=fuzz_task.futures.ThreadPoolExecutor) as mock_executor:
+      fuzz_task._utask_postprocess(output)
 
+    mock_executor.assert_not_called()
     self.assertEqual(1, self.mock.get_component_list.call_count)
-    self.assertEqual(2, self.mock.upload_log.call_count)
-    self.assertEqual(2, self.mock.upload_testcase.call_count)
+    self.assertEqual(count, self.mock.upload_log.call_count)
+    self.assertEqual(count, self.mock.upload_testcase.call_count)
+    self.assertCountEqual(
+        [f'out{i}' for i in range(count)],
+        [c.args[0] for c in self.mock.upload_log.call_args_list])
     for call in self.mock.upload_log.call_args_list:
       self.assertIn('Bot name: bot-1', call.kwargs['header_prefix'])
+
+  def test_postprocess_uploads_concurrently_for_large_batch(self):
+    """Verify _utask_postprocess computes header_prefix once and uploads
+    concurrently when outputs exceed LOG_UPLOAD_POOL_THRESHOLD."""
+    count = fuzz_task.LOG_UPLOAD_POOL_THRESHOLD + 1
+    output = self._create_output(count)
+    os.environ['FUZZ_LOGS_BUCKET'] = 'fake-logs-bucket'
+    os.environ['APP_REVISION'] = '100'
+    os.environ['BOT_NAME'] = 'bot-1'
+
+    with mock.patch.object(
+        fuzz_task.futures,
+        'ThreadPoolExecutor',
+        wraps=fuzz_task.futures.ThreadPoolExecutor) as mock_executor:
+      fuzz_task._utask_postprocess(output)
+
+    mock_executor.assert_called_once_with(max_workers=count)
+    self.assertEqual(1, self.mock.get_component_list.call_count)
+    self.assertEqual(count, self.mock.upload_log.call_count)
+    self.assertEqual(count, self.mock.upload_testcase.call_count)
+    self.assertCountEqual(
+        [f'out{i}' for i in range(count)],
+        [c.args[0] for c in self.mock.upload_log.call_args_list])
+    for call in self.mock.upload_log.call_args_list:
+      self.assertIn('Bot name: bot-1', call.kwargs['header_prefix'])
+
+  def test_postprocess_respects_env_upload_threads(self):
+    """Verify FUZZ_LOG_UPLOAD_THREADS overrides the pool size and disables
+    pooling when set to 1."""
+    count = fuzz_task.LOG_UPLOAD_POOL_THRESHOLD + 1
+    output = self._create_output(count)
+    os.environ['FUZZ_LOGS_BUCKET'] = 'fake-logs-bucket'
+    os.environ['APP_REVISION'] = '100'
+    os.environ['BOT_NAME'] = 'bot-1'
+    os.environ['FUZZ_LOG_UPLOAD_THREADS'] = '1'
+
+    with mock.patch.object(
+        fuzz_task.futures,
+        'ThreadPoolExecutor',
+        wraps=fuzz_task.futures.ThreadPoolExecutor) as mock_executor:
+      fuzz_task._utask_postprocess(output)
+
+    mock_executor.assert_not_called()
+    self.assertCountEqual(
+        [f'out{i}' for i in range(count)],
+        [c.args[0] for c in self.mock.upload_log.call_args_list])
+
+    self.mock.upload_log.reset_mock()
+    self.mock.upload_testcase.reset_mock()
+    os.environ['FUZZ_LOG_UPLOAD_THREADS'] = '2'
+
+    with mock.patch.object(
+        fuzz_task.futures,
+        'ThreadPoolExecutor',
+        wraps=fuzz_task.futures.ThreadPoolExecutor) as mock_executor:
+      fuzz_task._utask_postprocess(output)
+
+    mock_executor.assert_called_once_with(max_workers=2)
+    self.assertCountEqual(
+        [f'out{i}' for i in range(count)],
+        [c.args[0] for c in self.mock.upload_log.call_args_list])
+
+  def test_postprocess_falls_back_on_malformed_env_upload_threads(self):
+    """Verify malformed FUZZ_LOG_UPLOAD_THREADS values log a warning and fall
+    back to LOG_UPLOAD_THREADS instead of failing postprocess."""
+    count = fuzz_task.LOG_UPLOAD_THREADS + 2
+    output = self._create_output(count)
+    os.environ['FUZZ_LOGS_BUCKET'] = 'fake-logs-bucket'
+    os.environ['APP_REVISION'] = '100'
+    os.environ['BOT_NAME'] = 'bot-1'
+
+    for bad_value in ('', '8.0', 'abc', 'True'):
+      with self.subTest(bad_value=bad_value):
+        self.mock.upload_log.reset_mock()
+        self.mock.upload_testcase.reset_mock()
+        os.environ['FUZZ_LOG_UPLOAD_THREADS'] = bad_value
+
+        with mock.patch.object(fuzz_task.logs, 'warning') as mock_warning, \
+             mock.patch.object(
+                 fuzz_task.futures,
+                 'ThreadPoolExecutor',
+                 wraps=fuzz_task.futures.ThreadPoolExecutor) as mock_executor:
+          fuzz_task._utask_postprocess(output)
+
+        mock_warning.assert_called_once()
+        mock_executor.assert_called_once_with(
+            max_workers=fuzz_task.LOG_UPLOAD_THREADS)
+        self.assertCountEqual(
+            [f'out{i}' for i in range(count)],
+            [c.args[0] for c in self.mock.upload_log.call_args_list])
+
+  def test_postprocess_cancels_pending_uploads_on_first_failure(self):
+    """Verify a failing upload cancels pending outputs and skips follow-up
+    testcase uploads instead of draining the queue."""
+    count = 8
+    output = self._create_output(count)
+    os.environ['FUZZ_LOGS_BUCKET'] = 'fake-logs-bucket'
+    os.environ['APP_REVISION'] = '100'
+    os.environ['BOT_NAME'] = 'bot-1'
+
+    worker0_started = threading.Event()
+    all_submitted = threading.Event()
+    shutdown_started = threading.Event()
+    shutdown_calls = []
+    real_executor_cls = fuzz_task.futures.ThreadPoolExecutor
+
+    class TrackingExecutor(real_executor_cls):
+      """ThreadPoolExecutor spy that tracks submission and shutdown."""
+
+      def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._submitted = 0
+
+      def submit(self, fn, /, *args, **kwargs):
+        future = super().submit(fn, *args, **kwargs)
+        self._submitted += 1
+        if self._submitted == count:
+          all_submitted.set()
+        return future
+
+      def shutdown(self, wait=True, *, cancel_futures=False):
+        shutdown_calls.append({
+            'wait': wait,
+            'cancel_futures': cancel_futures,
+        })
+        shutdown_started.set()
+        return super().shutdown(wait=wait, cancel_futures=cancel_futures)
+
+    def upload_log_side_effect(symbolized_output, *_args, **_kwargs):
+      if symbolized_output == 'out0':
+        worker0_started.set()
+        self.assertTrue(shutdown_started.wait(timeout=5))
+        return
+      if symbolized_output == 'out1':
+        self.assertTrue(worker0_started.wait(timeout=5))
+        self.assertTrue(all_submitted.wait(timeout=5))
+        raise RuntimeError('GCS failure')
+
+    self.mock.upload_log.side_effect = upload_log_side_effect
+
+    with mock.patch.object(fuzz_task, 'LOG_UPLOAD_THREADS', 2), \
+         mock.patch.object(
+             fuzz_task.futures,
+             'ThreadPoolExecutor',
+             side_effect=TrackingExecutor) as mock_executor:
+      with self.assertRaisesRegex(RuntimeError, 'GCS failure'):
+        fuzz_task._utask_postprocess(output)
+
+    mock_executor.assert_called_once_with(max_workers=2)
+    self.assertEqual([{
+        'wait': True,
+        'cancel_futures': True,
+    }], shutdown_calls)
+    self.assertEqual(2, self.mock.upload_log.call_count)
+    self.mock.upload_testcase.assert_not_called()
 
 
 class UntrustedRunEngineFuzzerTest(
