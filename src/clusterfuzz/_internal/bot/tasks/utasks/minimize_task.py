@@ -1305,13 +1305,13 @@ def supports_ipc_minimization(file_path):
 
 def can_minimize_file(file_path):
   """Check to see if we support minimization for this file."""
-  # If this is not a binary file, we should be able to minimize it in some way.
-  if not utils.is_binary_file(file_path):
-    return True
-
   # Attempt to minimize IPC dumps.
   if file_path.endswith(testcase_manager.IPCDUMP_EXTENSION):
     return supports_ipc_minimization(file_path)
+
+  # If this is not a binary file, we should be able to minimize it in some way.
+  if not utils.is_binary_file(file_path):
+    return True
 
   # Other binary file formats are not supported.
   return False
