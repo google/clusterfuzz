@@ -30,6 +30,25 @@ from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
 
 
+class IsBinaryFileTest(unittest.TestCase):
+  """Tests for is_binary_file."""
+
+  def _is_binary_file(self, contents):
+    # The file name has no known extension, so the contents decide.
+    with tempfile.NamedTemporaryFile(suffix='.txt') as f:
+      f.write(contents)
+      f.flush()
+      return utils.is_binary_file(f.name)
+
+  def test_text(self):
+    """Test that a text file is not binary."""
+    self.assertFalse(self._is_binary_file(b'SELECT 1;\r\n\tFROM a;\n'))
+
+  def test_binary(self):
+    """Test that a file with many non-text bytes is binary."""
+    self.assertTrue(self._is_binary_file(b'\x00\x01\x02\xffabc'))
+
+
 class GetSizeStringTest(unittest.TestCase):
   """Test get_size_string."""
 
