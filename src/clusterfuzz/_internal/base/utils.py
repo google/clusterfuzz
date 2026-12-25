@@ -583,7 +583,7 @@ def is_binary_file(file_path, bytes_to_read=1024):
   if file_extension in TEXT_EXTENSIONS:
     return False
 
-  text_characters = list(map(chr, list(range(32, 128)))) + ['\r', '\n', '\t']
+  text_characters = bytes(range(32, 128)) + b'\r\n\t'
   try:
     with open(file_path, 'rb') as file_handle:
       data = file_handle.read(bytes_to_read)
