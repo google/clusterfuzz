@@ -16,6 +16,7 @@
 # pylint: disable=protected-access
 
 import datetime
+import json
 import os
 import shutil
 import tempfile
@@ -765,22 +766,43 @@ class CrashProcessingTest(unittest.TestCase, BaseTest):
      self.corpus_crashes_upload_url) = blobs.get_blob_signed_upload_url()
     self.temp_dir = tempfile.mkdtemp()
 
-  def _make_crash_output(self, crashes, blob_name=None):
+  def _make_crash_output(self,
+                         crashes,
+                         blob_name=None,
+                         job_type='libfuzzer_asan_job',
+                         fuzzer_name='libFuzzer_test_fuzzer',
+                         fuzzer_binary_name='test_fuzzer',
+                         issue_metadata='',
+                         platform='',
+                         platform_id=''):
     """Builds a minimal Output proto for _process_corpus_crashes tests."""
     if blob_name is None:
       blob_name = self.corpus_crashes_blob_name
     uworker_input = uworker_msg_pb2.Input(
-        job_type='libfuzzer_asan_job',
-        fuzzer_name='libFuzzer_test_fuzzer',
+        job_type=job_type,
+        fuzzer_name=fuzzer_name,
         corpus_pruning_task_input=uworker_msg_pb2.CorpusPruningTaskInput(
             corpus_crashes_blob_name=blob_name,
             corpus_crashes_upload_url=self.corpus_crashes_upload_url))
     return uworker_msg_pb2.Output(
         uworker_input=uworker_input,
+        issue_metadata=issue_metadata,
+        platform=platform,
+        platform_id=platform_id,
         corpus_pruning_task_output=uworker_msg_pb2.CorpusPruningTaskOutput(
-            fuzzer_binary_name='test_fuzzer',
+            fuzzer_binary_name=fuzzer_binary_name,
             crash_revision=1337,
             crashes=crashes))
+
+  def _write_crashes_zip(self, members, blob_name=None):
+    """Writes a zip archive with |members| ({name: bytes}) to the blob."""
+    if blob_name is None:
+      blob_name = self.corpus_crashes_blob_name
+    zip_path = os.path.join(self.temp_dir, f'{blob_name}.zip')
+    with zipfile.ZipFile(zip_path, 'w') as zf:
+      for name, content in members.items():
+        zf.writestr(name, content)
+    storage.copy_file_to(zip_path, blobs.get_gcs_path(blob_name))
 
   def test_upload_corpus_crashes_zip(self):
     """Test that _upload_corpus_crashes_zip works as expected."""
@@ -1462,6 +1484,449 @@ class CrashProcessingTest(unittest.TestCase, BaseTest):
         data_types.TaskState.FINISHED)
     self.assertIsNotNone(
         storage.get(blobs.get_gcs_path(self.corpus_crashes_blob_name)))
+
+  def test_process_corpus_crashes_windows_unit_path_on_linux(self):
+    """Test Windows uworker paths resolve to zip basenames on Linux tworkers."""
+    sha1 = '7acd6a2b3fe3c5ec97fa37e5a980c106367491fa'
+    self._write_crashes_zip({sha1: b'windows_crash_bytes'})
+
+    crashes = [
+        uworker_msg_pb2.CrashInfo(
+            crash_state='WinCrash\nfoo.cc\n',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace_win',
+            unit_path=rf'C:\fuzz_inputs_disk\test_fuzzer_quarantine\{sha1}',
+            security_flag=False),
+        uworker_msg_pb2.CrashInfo(
+            crash_state='BadTraversal\nfoo.cc\n',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace_bad1',
+            unit_path=r'C:\fuzz_inputs_disk\..',
+            security_flag=False),
+        uworker_msg_pb2.CrashInfo(
+            crash_state='BadTrailing\nfoo.cc\n',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace_bad2',
+            unit_path='C:\\fuzz_inputs_disk\\',
+            security_flag=False),
+        uworker_msg_pb2.CrashInfo(
+            crash_state='BadDriveOnly\nfoo.cc\n',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace_bad3',
+            unit_path='C:',
+            security_flag=False),
+    ]
+    output = self._make_crash_output(crashes)
+    corpus_pruning_task._process_corpus_crashes(output)
+
+    testcases = list(data_types.Testcase.query())
+    self.assertEqual(1, len(testcases))
+    self.assertEqual('WinCrash\nfoo.cc\n', testcases[0].crash_state)
+    self.assertEqual(b'windows_crash_bytes',
+                     blobs.read_key(testcases[0].fuzzed_keys))
+
+    # _extract_crash_blob must reject invalid basenames, backslashes, and colons
+    # before calling zip_reader.open().
+    class UnexpectedOpenReader:
+
+      def open(self, member):
+        raise AssertionError(f'Unexpected open({member!r})')
+
+    reader = UnexpectedOpenReader()
+    for bad_unit in ('..', '', r'sub\unit', 'C:foo', 'foo:bar'):
+      self.assertIsNone(
+          corpus_pruning_task._extract_crash_blob(reader, bad_unit,
+                                                  self.bot_tmpdir))
+    self.assertEqual([], os.listdir(self.bot_tmpdir))
+
+  def test_process_corpus_crashes_dedup_only_same_target(self):
+    """Test DEDUP_ONLY_SAME_TARGET passes fully qualified target name."""
+    os.environ['DEDUP_ONLY_SAME_TARGET'] = 'True'
+    # Existing open testcase for the same target (should deduplicate).
+    data_types.Testcase(
+        project_name='test-project',
+        crash_type='Null-dereference WRITE',
+        crash_state='SameTarget\ntest_fuzzer.cc\n',
+        security_flag=False,
+        status='Processed',
+        open=True,
+        fuzzer_name='libFuzzer',
+        overridden_fuzzer_name='libFuzzer_test_fuzzer').put()
+    # Existing open testcase for a different target (must NOT deduplicate).
+    data_types.Testcase(
+        project_name='test-project',
+        crash_type='Null-dereference WRITE',
+        crash_state='OtherTarget\nother_fuzzer.cc\n',
+        security_flag=False,
+        status='Processed',
+        open=True,
+        fuzzer_name='libFuzzer',
+        overridden_fuzzer_name='libFuzzer_other_fuzzer').put()
+
+    self._write_crashes_zip({
+        'unit_dup': b'dup_bytes',
+        'unit_new': b'new_bytes',
+    })
+    crashes = [
+        uworker_msg_pb2.CrashInfo(
+            crash_state='SameTarget\ntest_fuzzer.cc\n',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace1',
+            unit_path='/tmp/q/unit_dup',
+            security_flag=False),
+        uworker_msg_pb2.CrashInfo(
+            crash_state='OtherTarget\nother_fuzzer.cc\n',
+            crash_type='Null-dereference WRITE',
+            crash_address='0x0',
+            crash_stacktrace='trace2',
+            unit_path='/tmp/q/unit_new',
+            security_flag=False),
+    ]
+    output = self._make_crash_output(crashes)
+    corpus_pruning_task._process_corpus_crashes(output)
+
+    same_target_tcs = list(
+        data_types.Testcase.query(
+            data_types.Testcase.crash_state == 'SameTarget\ntest_fuzzer.cc\n'))
+    self.assertEqual(1, len(same_target_tcs))
+
+    other_target_tcs = list(
+        data_types.Testcase.query(data_types.Testcase.crash_state ==
+                                  'OtherTarget\nother_fuzzer.cc\n'))
+    self.assertEqual(2, len(other_target_tcs))
+    created = [
+        tc for tc in other_target_tcs
+        if tc.overridden_fuzzer_name == 'libFuzzer_test_fuzzer'
+    ]
+    self.assertEqual(1, len(created))
+    self.assertEqual(b'new_bytes', blobs.read_key(created[0].fuzzed_keys))
+
+    # Also cover OSS-Fuzz project-prefixed targets under DEDUP_ONLY_SAME_TARGET.
+    data_types.Job(
+        name='libfuzzer_ffmpeg_asan',
+        environment_string='PROJECT_NAME = ffmpeg\n').put()
+    data_types.FuzzTarget(
+        engine='libFuzzer', binary='test_fuzzer', project='ffmpeg').put()
+    data_types.Testcase(
+        project_name='ffmpeg',
+        crash_type='Null-dereference WRITE',
+        crash_state='PrefixedTarget\nffmpeg.cc\n',
+        security_flag=False,
+        status='Processed',
+        open=True,
+        fuzzer_name='libFuzzer',
+        overridden_fuzzer_name='libFuzzer_ffmpeg_test_fuzzer').put()
+
+    blob_oss, _ = blobs.get_blob_signed_upload_url()
+    self._write_crashes_zip({'unit_oss_dup': b'oss_bytes'}, blob_name=blob_oss)
+    oss_crash = uworker_msg_pb2.CrashInfo(
+        crash_state='PrefixedTarget\nffmpeg.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_oss',
+        unit_path='/tmp/q/unit_oss_dup',
+        security_flag=False)
+    oss_output = self._make_crash_output(
+        [oss_crash],
+        blob_name=blob_oss,
+        job_type='libfuzzer_ffmpeg_asan',
+        fuzzer_name='libFuzzer_ffmpeg_test_fuzzer')
+    corpus_pruning_task._process_corpus_crashes(oss_output)
+    oss_tcs = list(
+        data_types.Testcase.query(
+            data_types.Testcase.crash_state == 'PrefixedTarget\nffmpeg.cc\n'))
+    self.assertEqual(1, len(oss_tcs))
+
+  def test_process_corpus_crashes_propagates_platform_and_platform_id(self):
+    """Test uworker platform and platform_id are stored on created testcases."""
+    self._write_crashes_zip({'unit_android': b'android_bytes'})
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='AndroidCrash\nf.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_android',
+        unit_path='/tmp/q/unit_android',
+        security_flag=False)
+    output = self._make_crash_output(
+        [crash], platform='android', platform_id='android:pixel6:userdebug')
+    corpus_pruning_task._process_corpus_crashes(output)
+
+    # Also verify empty platform/platform_id falls back to environment defaults.
+    blob2, _ = blobs.get_blob_signed_upload_url()
+    self._write_crashes_zip({'unit_default': b'default_bytes'}, blob_name=blob2)
+    crash2 = uworker_msg_pb2.CrashInfo(
+        crash_state='DefaultPlatformCrash\nf.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_default',
+        unit_path='/tmp/q/unit_default',
+        security_flag=False)
+    output2 = self._make_crash_output([crash2], blob_name=blob2)
+    corpus_pruning_task._process_corpus_crashes(output2)
+
+    android_tc = data_types.Testcase.query(
+        data_types.Testcase.crash_state == 'AndroidCrash\nf.cc\n').get()
+    self.assertEqual('android', android_tc.platform)
+    self.assertEqual('android:pixel6:userdebug', android_tc.platform_id)
+
+    # Android sub-platforms (e.g. android_emulator) pair with 'android:...' ids.
+    blob_sub, _ = blobs.get_blob_signed_upload_url()
+    self._write_crashes_zip({'unit_emu': b'emu_bytes'}, blob_name=blob_sub)
+    crash_sub = uworker_msg_pb2.CrashInfo(
+        crash_state='AndroidEmuCrash\nf.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_emu',
+        unit_path='/tmp/q/unit_emu',
+        security_flag=False)
+    output_sub = self._make_crash_output(
+        [crash_sub],
+        blob_name=blob_sub,
+        platform='android_emulator',
+        platform_id='android:sdk_gphone64_x86_64:35')
+    corpus_pruning_task._process_corpus_crashes(output_sub)
+
+    emu_tc = data_types.Testcase.query(
+        data_types.Testcase.crash_state == 'AndroidEmuCrash\nf.cc\n').get()
+    self.assertEqual('android_emulator', emu_tc.platform)
+    self.assertEqual('android:sdk_gphone64_x86_64:35', emu_tc.platform_id)
+
+    default_tc = data_types.Testcase.query(
+        data_types.Testcase.crash_state ==
+        'DefaultPlatformCrash\nf.cc\n').get()
+    self.assertEqual(environment.platform().lower(), default_tc.platform)
+    self.assertEqual(environment.get_platform_id(), default_tc.platform_id)
+
+    # Mismatched or malformed platform values fall back cleanly to defaults.
+    for idx, (bad_platform, bad_platform_id) in enumerate([
+        ('windows', 'android:pixel6:userdebug'),
+        ('', ':foo'),
+        ('linux\ninjected', ''),
+    ]):
+      blob_bad, _ = blobs.get_blob_signed_upload_url()
+      self._write_crashes_zip(
+          {
+              f'unit_badp_{idx}': b'bytes'
+          }, blob_name=blob_bad)
+      state = f'BadPlatform{idx}\nf.cc\n'
+      bad_crash = uworker_msg_pb2.CrashInfo(
+          crash_state=state,
+          crash_type='Null-dereference WRITE',
+          crash_address='0x0',
+          crash_stacktrace='trace',
+          unit_path=f'/tmp/q/unit_badp_{idx}',
+          security_flag=False)
+      bad_output = self._make_crash_output(
+          [bad_crash],
+          blob_name=blob_bad,
+          platform=bad_platform,
+          platform_id=bad_platform_id)
+      corpus_pruning_task._process_corpus_crashes(bad_output)
+      tc = data_types.Testcase.query(
+          data_types.Testcase.crash_state == state).get()
+      self.assertEqual(environment.platform().lower(), tc.platform)
+      self.assertEqual(environment.get_platform_id(), tc.platform_id)
+
+  def test_process_corpus_crashes_trusted_binary_name_and_issue_metadata(self):
+    """Test fuzzer_binary_name comes from FuzzTarget and bad metadata is safe."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.events.emit',
+    ])
+    # 1) Untrusted fuzzer_binary_name, disallowed control keys, and wrong-typed
+    # values are rejected while valid allowlisted issue metadata is preserved.
+    self._write_crashes_zip({'unit_meta': b'meta_bytes'})
+    crash1 = uworker_msg_pb2.CrashInfo(
+        crash_state='MetaCrash\nf.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_meta',
+        unit_path='/tmp/q/unit_meta',
+        security_flag=False)
+    output1 = self._make_crash_output(
+        [crash1],
+        fuzzer_binary_name='spoofed_output_binary',
+        issue_metadata=json.dumps({
+            'fuzzer_binary_name': 'spoofed_metadata_binary',
+            'env': {
+                'LD_PRELOAD': '/tmp/evil.so'
+            },
+            'app_launch_command': 'evil-cmd',
+            'additional_required_app_args': '--evil',
+            'skip_minimization': True,
+            'fuzzer_was_deleted': True,
+            'issue_labels': 'label1,label2',
+            'issue_components': 123,
+            'issue_owners': ['not-a-string@example.com'],
+            'issue_metadata': {
+                'additional_fields': {
+                    'Acknowledgements': ['Alice', 'Bob'],
+                    'Answer': 42,
+                },
+                'assignee': 'dev@example.com',
+            },
+        }))
+    corpus_pruning_task._process_corpus_crashes(output1)
+
+    tc1 = data_types.Testcase.query(
+        data_types.Testcase.crash_state == 'MetaCrash\nf.cc\n').get()
+    self.assertIsNotNone(tc1)
+    self.assertEqual('test_fuzzer', tc1.get_metadata('fuzzer_binary_name'))
+    self.assertEqual('label1,label2', tc1.get_metadata('issue_labels'))
+    self.assertEqual({
+        'additional_fields': {
+            'Acknowledgements': ['Alice', 'Bob'],
+            'Answer': 42,
+        },
+        'assignee': 'dev@example.com',
+    }, tc1.get_metadata('issue_metadata'))
+    for disallowed_key in ('env', 'app_launch_command',
+                           'additional_required_app_args', 'skip_minimization',
+                           'fuzzer_was_deleted', 'issue_components',
+                           'issue_owners'):
+      self.assertIsNone(tc1.get_metadata(disallowed_key))
+    self.mock.create_tasks.assert_called_once_with(tc1)
+    self.mock.emit.assert_called_once()
+
+    # 2) Malformed, overflowing, deeply nested, or wrong-typed nested JSON must
+    # not raise, create zombie testcases, or skip create_tasks / event emit.
+    bad_metadata_cases = [
+        ('BadJsonCrash', '{not-valid-json'),
+        ('OverflowCrash', '{"last_tested_revision": 1e500}'),
+        ('NestedOverflowCrash',
+         '{"issue_metadata": {"additional_fields": {"x": 1e500}}}'),
+        ('NestedDepthCrash', '{"issue_metadata": {"additional_fields": {"x": ' +
+         '[' * 40 + '1' + ']' * 40 + '}}}'),
+        ('InfinityCrash',
+         '{"issue_metadata": {"additional_fields": {"x": Infinity}}}'),
+        ('NanCrash', '{"issue_metadata": {"additional_fields": {"x": NaN}}}'),
+        ('DeepNestedCrash', '[' * 2000 + ']' * 2000),
+        ('NonDictNestedCrash', json.dumps({
+            'issue_metadata': 'not-a-dict'
+        })),
+        ('BadNestedFieldsCrash',
+         json.dumps({
+             'issue_metadata': {
+                 'additional_fields': ['not-a-dict'],
+                 'assignee': 123,
+             }
+         })),
+    ]
+    for idx, (state_prefix, raw_metadata) in enumerate(bad_metadata_cases):
+      self.mock.create_tasks.reset_mock()
+      self.mock.emit.reset_mock()
+      blob_i, _ = blobs.get_blob_signed_upload_url()
+      self._write_crashes_zip(
+          {
+              f'unit_badmeta_{idx}': b'bytes'
+          }, blob_name=blob_i)
+      state = f'{state_prefix}\nf.cc\n'
+      crash_i = uworker_msg_pb2.CrashInfo(
+          crash_state=state,
+          crash_type='Null-dereference WRITE',
+          crash_address='0x0',
+          crash_stacktrace='trace_badmeta',
+          unit_path=f'/tmp/q/unit_badmeta_{idx}',
+          security_flag=False)
+      output_i = self._make_crash_output(
+          [crash_i], blob_name=blob_i, issue_metadata=raw_metadata)
+      corpus_pruning_task._process_corpus_crashes(output_i)
+
+      tc = data_types.Testcase.query(
+          data_types.Testcase.crash_state == state).get()
+      self.assertIsNotNone(tc)
+      self.assertEqual('test_fuzzer', tc.get_metadata('fuzzer_binary_name'))
+      self.assertIsNone(tc.get_metadata('issue_metadata'))
+      self.assertIsNone(tc.get_metadata('last_tested_revision'))
+      self.mock.create_tasks.assert_called_once_with(tc)
+      self.mock.emit.assert_called_once()
+
+  def test_process_corpus_crashes_uses_uworker_input_job_type(self):
+    """Test job_type comes from uworker_input rather than ambient JOB_NAME."""
+    data_types.Job(
+        name='custom_project_job',
+        environment_string='PROJECT_NAME = custom-project\n').put()
+    os.environ['JOB_NAME'] = 'stale_tworker_job'
+    self._write_crashes_zip({'unit_job': b'job_bytes'})
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='JobTypeCrash\nf.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_job',
+        unit_path='/tmp/q/unit_job',
+        security_flag=False)
+    output = self._make_crash_output([crash], job_type='custom_project_job')
+    corpus_pruning_task._process_corpus_crashes(output)
+
+    tc = data_types.Testcase.query(
+        data_types.Testcase.crash_state == 'JobTypeCrash\nf.cc\n').get()
+    self.assertIsNotNone(tc)
+    self.assertEqual('custom_project_job', tc.job_type)
+    self.assertEqual('custom-project', tc.project_name)
+
+    # Empty job_type should skip processing and clean up the orphaned blob.
+    blob2, _ = blobs.get_blob_signed_upload_url()
+    self._write_crashes_zip({'unit_empty_job': b'bytes'}, blob_name=blob2)
+    crash2 = uworker_msg_pb2.CrashInfo(
+        crash_state='EmptyJobCrash\nf.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_empty_job',
+        unit_path='/tmp/q/unit_empty_job',
+        security_flag=False)
+    output2 = self._make_crash_output([crash2], blob_name=blob2, job_type='')
+    with patch('clusterfuzz._internal.google_cloud_utils.storage.copy_file_from'
+              ) as mock_copy:
+      corpus_pruning_task._process_corpus_crashes(output2)
+      mock_copy.assert_not_called()
+    self.assertIsNone(
+        data_types.Testcase.query(
+            data_types.Testcase.crash_state == 'EmptyJobCrash\nf.cc\n').get())
+    self.assertIsNone(storage.get(blobs.get_gcs_path(blob2)))
+
+    # If the blob is already absent when job_type is empty, skip delete_blob.
+    with patch('clusterfuzz._internal.google_cloud_utils.blobs.delete_blob'
+              ) as mock_delete:
+      corpus_pruning_task._process_corpus_crashes(output2)
+      mock_delete.assert_not_called()
+
+  def test_process_corpus_crashes_missing_fuzz_target(self):
+    """Test missing FuzzTarget skips crash processing and cleans up blob."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.datastore.data_handler.update_task_status',
+    ])
+    self._write_crashes_zip({'unit_deleted': b'deleted_target_bytes'})
+    crash = uworker_msg_pb2.CrashInfo(
+        crash_state='DeletedTargetCrash\nf.cc\n',
+        crash_type='Null-dereference WRITE',
+        crash_address='0x0',
+        crash_stacktrace='trace_deleted',
+        unit_path='/tmp/q/unit_deleted',
+        security_flag=False)
+    output = self._make_crash_output(
+        [crash], fuzzer_name='libFuzzer_deleted_target')
+
+    with patch('clusterfuzz._internal.google_cloud_utils.storage.copy_file_from'
+              ) as mock_copy:
+      corpus_pruning_task.utask_postprocess(output)
+      mock_copy.assert_not_called()
+
+    self.assertEqual(0, len(list(data_types.Testcase.query())))
+    self.assertIsNone(
+        storage.get(blobs.get_gcs_path(self.corpus_crashes_blob_name)))
+    self.mock.update_task_status.assert_called_once_with(
+        'corpus_pruning_libFuzzer_deleted_target_libfuzzer_asan_job',
+        data_types.TaskState.FINISHED)
+
+    # If the blob is already absent when fuzz_target is missing, skip delete.
+    with patch('clusterfuzz._internal.google_cloud_utils.blobs.delete_blob'
+              ) as mock_delete:
+      corpus_pruning_task._process_corpus_crashes(output)
+      mock_delete.assert_not_called()
 
   def tearDown(self):
     """Tear Down."""
