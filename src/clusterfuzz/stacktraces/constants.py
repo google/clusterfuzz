@@ -66,14 +66,15 @@ ASSERT_REGEX_GOOGLE = re.compile(GOOGLE_LOG_FATAL_PREFIX +
                                  r'.*assertion failed at\s.*\sin\s*.*: (.*)')
 ASSERT_REGEX_GLIBC = re.compile(
     r'.*:\s*assertion [`\'"]?(.*?)[`\'"]? failed\.?$', re.IGNORECASE)
-# The 'assertion .* failed' is suffixed with the failure reason. E.g.,
-# 'assertion __dest < len() failed: sample_array[] index out of bounds',
-# 'assertion !full() failed: sample_function() called on an empty vector'
-# Add the lookahead group to prevent DoS, see
-# https://github.com/google/clusterfuzz/issues/3978.
+# The 'assertion .* failed' is suffixed with the failure reason, with an
+# optional 'libc++ Hardening ' prefix (LLVM PR #150560) and optional directory
+# components in the file path (bare header names from __FILE_NAME__, or
+# POSIX/Windows paths). E.g.:
+# 'string_view:436: libc++ Hardening assertion __n <= size() failed: ...'
+# 'third_party/.../vector:559:assertion !full() failed: ...'
 ASSERT_REGEX_GLIBC_SUFFIXED = re.compile(
-    r'(?=.*assertion .* failed:.).*.*\S.*\/.*:\d+:\s*assertion .* failed:\s*(\S.*)'  # pylint: disable=line-too-long
-)
+    r'^(?:[A-Za-z]:[\\/])?[^\s:\'"\x00]+:\d+:\s*'
+    r'(?:libc\+\+ Hardening )?assertion .+? failed:\s*(\S.*)')
 ASSERT_NOT_REACHED_REGEX = re.compile(r'^\s*SHOULD NEVER BE REACHED\s*$')
 CENTIPEDE_TIMEOUT_REGEX = re.compile(r'(?:%s)' % '|'.join([
     r'========= Timeout of \d+ seconds exceeded; exiting',
