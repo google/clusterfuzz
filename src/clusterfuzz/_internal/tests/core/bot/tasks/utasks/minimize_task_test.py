@@ -942,3 +942,18 @@ class CalculatePerTestTimeoutTest(unittest.TestCase):
         max_timeout=10.0)
 
     self.assertEqual(timeout, 10.0 + 1)
+
+
+class CanMinimizeFileTest(unittest.TestCase):
+  """Tests for can_minimize_file."""
+
+  def setUp(self):
+    helpers.patch(self, ['clusterfuzz._internal.system.environment.platform'])
+
+  def test_text_ipcdump_on_unsupported_platform(self):
+    """Test that a text IPC dump is refused without IPC minimization support."""
+    self.mock.platform.return_value = 'MAC'
+    with tempfile.NamedTemporaryFile(suffix='.ipcdump') as f:
+      f.write(b'text\n')
+      f.flush()
+      self.assertFalse(minimize_task.can_minimize_file(f.name))
