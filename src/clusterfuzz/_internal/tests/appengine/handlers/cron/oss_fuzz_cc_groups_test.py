@@ -70,8 +70,8 @@ class OssFuzzCcGroupsTest(unittest.TestCase):
             'External CCs in OSS-Fuzz issue tracker for project: project1'))
 
     # project2 check
-    self.mock.add_member_to_group.assert_called_with('group2_id',
-                                                     'member3@example.com')
+    self.mock.add_member_to_group.assert_called_with(
+        'project2-ccs@oss-fuzz.com', 'member3@example.com')
     self.mock.delete_google_group_membership.assert_called_with(
         'group2_id', 'member1@example.com', 'membership1')
 
@@ -92,7 +92,7 @@ class OssFuzzCcGroupsTest(unittest.TestCase):
     self.mock.set_oss_fuzz_access_settings.assert_called_once_with(
         'project1-ccs@oss-fuzz.com')
     self.mock.add_member_to_group.assert_called_once_with(
-        '1', 'member2@example.com')
+        'project1-ccs@oss-fuzz.com', 'member2@example.com')
     self.mock.delete_google_group_membership.assert_not_called()
 
   def test_create_fail(self):
