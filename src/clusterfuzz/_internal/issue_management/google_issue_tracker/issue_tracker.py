@@ -50,6 +50,16 @@ _SEVERITY_LABEL_PREFIX = 'Security_Severity-'
 _DEFAULT_SEVERITY = 'S4'
 _DEFAULT_PRIORITY = 'P4'
 
+_SEVERITY_LABEL_TO_FIELD = {
+    'critical': 'S0',
+    'high': 'S1',
+    'medium': 'S2',
+    'low': 'S3',
+}
+_SEVERITY_FIELD_TO_LABEL = {
+    field: label for label, field in _SEVERITY_LABEL_TO_FIELD.items()
+}
+
 
 class IssueAccessLevel(str, enum.Enum):
   LIMIT_NONE = 'LIMIT_NONE'
@@ -246,17 +256,7 @@ def _get_severity_from_labels(labels: Sequence[str]) -> Optional[str]:
 
 def _get_severity_from_label_value(value):
   """Convert a severity label value into a Google issue tracker severity."""
-  value = value.lower()
-  if value == 'critical':
-    return 'S0'
-  if value == 'high':
-    return 'S1'
-  if value == 'medium':
-    return 'S2'
-  if value == 'low':
-    return 'S3'
-  # Default case.
-  return _DEFAULT_SEVERITY
+  return _SEVERITY_LABEL_TO_FIELD.get(value.lower(), _DEFAULT_SEVERITY)
 
 
 def _parse_date_label(date_value: str) -> Tuple[int, int, int]:
@@ -303,6 +303,12 @@ class Issue(issue_tracker.Issue):
     access_limit = self._data['issueState'].get('accessLimit',
                                                 {}).get('accessLevel')
     return access_limit == IssueAccessLevel.LIMIT_NONE
+
+  @property
+  def severity(self):
+    """Severity name from issueState.severity, or None if unset or S4."""
+    return _SEVERITY_FIELD_TO_LABEL.get(
+        self._data['issueState'].get('severity'))
 
   def _get_component_tags(self):
     """Returns the value of the Component Tags custom field."""
