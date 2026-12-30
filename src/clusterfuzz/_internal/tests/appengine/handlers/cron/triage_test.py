@@ -15,17 +15,25 @@
 """Tests for triage task."""
 
 import datetime
+import os
 import unittest
 from unittest import mock
 
 from clusterfuzz._internal.base import errors
+from clusterfuzz._internal.crash_analysis import crash_analyzer
 from clusterfuzz._internal.cron import triage
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
+from clusterfuzz._internal.issue_management import \
+    issue_tracker as issue_tracker_lib
 from clusterfuzz._internal.metrics import events
+from clusterfuzz._internal.metrics import monitor
+from clusterfuzz._internal.metrics import monitoring_metrics
 from clusterfuzz._internal.tests.test_libs import appengine_test_utils
 from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
+from handlers.cron import triage as triage_handler
+from libs import helpers as appengine_helpers
 
 
 @test_utils.with_cloud_emulators('datastore')
@@ -281,6 +289,37 @@ class CheckAndUpdateSimilarBug(unittest.TestCase):
     self.assertEqual(
         False,
         triage._check_and_update_similar_bug(self.testcase, self.issue_tracker))
+
+  def test_similar_testcase_get_issue_error_delays_filing(self):
+    """Tests transient retrieval error raises and records delay message."""
+    similar_testcase = test_utils.create_generic_testcase()
+    similar_testcase.bug_information = '42'
+    similar_testcase.put()
+
+    with mock.patch.object(
+        self.issue_tracker,
+        'get_issue_or_raise',
+        side_effect=issue_tracker_lib.IssueTrackerError('HTTP 429')):
+      with self.assertRaises(issue_tracker_lib.IssueTrackerError):
+        triage._check_and_update_similar_bug(self.testcase, self.issue_tracker)
+
+    refreshed = data_handler.get_testcase_by_id(self.testcase.key.id())
+    self.assertIn('42', refreshed.get_metadata(triage.TRIAGE_MESSAGE_KEY))
+
+  def test_similar_testcase_permission_error_is_skipped(self):
+    """Tests permanent 403 permission errors do not permanently block filing."""
+    similar_testcase = test_utils.create_generic_testcase()
+    similar_testcase.bug_information = '43'
+    similar_testcase.put()
+
+    with mock.patch.object(
+        self.issue_tracker,
+        'get_issue_or_raise',
+        side_effect=issue_tracker_lib.IssueTrackerPermissionError('HTTP 403')):
+      self.assertEqual(
+          False,
+          triage._check_and_update_similar_bug(self.testcase,
+                                               self.issue_tracker))
 
   def test_similar_testcase_is_reproducible_and_open(self):
     """Tests result is true when there is a similar testcase which is
@@ -944,3 +983,401 @@ class ReproducibleCrashFreshnessGateTest(unittest.TestCase):
         throttler=triage.Throttler())
 
     self.mock._file_issue.assert_not_called()
+
+  def test_similar_issue_read_error_delays_without_clearing_stuck(self):
+    """Tests IssueTrackerError skips filing, preserves stuck, and re-raises."""
+    testcase = self._make_ready_testcase(created_days_ago=1)
+    testcase.stuck_in_triage = True
+    testcase.put()
+    self.mock._check_and_update_similar_bug.side_effect = (
+        issue_tracker_lib.IssueTrackerError('HTTP 429'))
+
+    with self.assertRaises(issue_tracker_lib.IssueTrackerError):
+      triage._triage_testcase(
+          testcase,
+          excluded_jobs=[],
+          all_jobs=[testcase.job_type],
+          throttler=triage.Throttler())
+
+    self.mock._file_issue.assert_not_called()
+    refreshed = data_handler.get_testcase_by_id(testcase.key.id())
+    self.assertTrue(refreshed.stuck_in_triage)
+    self.mock._emit_untriaged_testcase_age_metric.assert_called_once_with(
+        testcase, triage.PENDING_FILING)
+    self.mock._increment_untriaged_testcase_count.assert_called_once_with(
+        testcase.job_type, triage.PENDING_FILING)
+
+
+@test_utils.with_cloud_emulators('datastore')
+class TriageMainTest(unittest.TestCase):
+  """Tests per-testcase exception isolation in triage.main."""
+
+  def setUp(self):
+    self.addCleanup(monitor.metrics_store().reset_for_testing)
+    monitor.metrics_store().reset_for_testing()
+    helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.python_gc',
+        'clusterfuzz._internal.cron.grouper.group_testcases',
+        'clusterfuzz._internal.cron.triage._emit_untriaged_testcase_count_metric',
+        'clusterfuzz._internal.cron.triage._get_excluded_jobs',
+        'clusterfuzz._internal.cron.triage._triage_testcase',
+        'clusterfuzz._internal.datastore.data_handler.get_all_job_type_names',
+    ])
+    self.mock._get_excluded_jobs.return_value = []
+    self.mock.get_all_job_type_names.return_value = ['test_job']
+
+  def test_single_testcase_exception_does_not_abort_run(self):
+    """Ensure a single failed testcase read does not abort triage.main."""
+    tc1 = test_utils.create_generic_testcase()
+    tc2 = test_utils.create_generic_testcase()
+    triaged_ids = []
+
+    def triage_side_effect(testcase, *unused_args):
+      if testcase.key.id() == tc1.key.id():
+        raise BrokenPipeError(32, 'Broken pipe')
+      triaged_ids.append(testcase.key.id())
+
+    self.mock._triage_testcase.side_effect = triage_side_effect
+
+    self.assertTrue(triage.main())
+    self.assertEqual([tc2.key.id()], triaged_ids)
+    self.mock.group_testcases.assert_called_once()
+
+  def test_aborts_after_consecutive_failure_limit(self):
+    """Ensure triage.main aborts on sustained consecutive failures."""
+    for _ in range(3):
+      test_utils.create_generic_testcase()
+
+    self.mock._triage_testcase.side_effect = RuntimeError('outage')
+
+    with mock.patch.object(triage, 'MAX_CONSECUTIVE_TRIAGE_FAILURES', 2):
+      self.assertFalse(triage.main())
+    self.assertEqual(2, self.mock._triage_testcase.call_count)
+    self.mock._emit_untriaged_testcase_count_metric.assert_not_called()
+
+  def test_aborts_after_total_failure_limit(self):
+    """Ensure triage.main aborts on sustained non-consecutive failures."""
+    testcases = [test_utils.create_generic_testcase() for _ in range(4)]
+    failing_ids = {testcases[0].key.id(), testcases[2].key.id()}
+
+    def triage_side_effect(testcase, *unused_args):
+      if testcase.key.id() in failing_ids:
+        raise RuntimeError('outage')
+
+    self.mock._triage_testcase.side_effect = triage_side_effect
+
+    with mock.patch.object(
+        triage, 'MAX_CONSECUTIVE_TRIAGE_FAILURES', 10), mock.patch.object(
+            triage, 'MAX_TOTAL_TRIAGE_FAILURES', 2):
+      self.assertFalse(triage.main())
+    self.assertEqual(3, self.mock._triage_testcase.call_count)
+    self.mock._emit_untriaged_testcase_count_metric.assert_not_called()
+
+  def test_success_resets_consecutive_failure_count(self):
+    """Ensure intermittent failures separated by a success do not abort."""
+    testcases = [test_utils.create_generic_testcase() for _ in range(3)]
+    failing_ids = {testcases[0].key.id(), testcases[2].key.id()}
+
+    def triage_side_effect(testcase, *unused_args):
+      if testcase.key.id() in failing_ids:
+        raise RuntimeError('transient')
+
+    self.mock._triage_testcase.side_effect = triage_side_effect
+
+    with mock.patch.object(triage, 'MAX_CONSECUTIVE_TRIAGE_FAILURES', 2):
+      self.assertTrue(triage.main())
+    self.assertEqual(3, self.mock._triage_testcase.call_count)
+
+  def test_unclassified_failure_skips_stuck_count_metric(self):
+    """Ensure non-IssueTrackerError failures do not zero out stuck counts."""
+    tc = test_utils.create_generic_testcase()
+    monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.set(
+        3, labels={
+            'security': False,
+            'step': triage.PENDING_FILING,
+        })
+    self.mock._triage_testcase.side_effect = BrokenPipeError(32, 'Broken pipe')
+
+    self.assertTrue(triage.main())
+    self.assertEqual(
+        3,
+        monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.get(labels={
+            'security': False,
+            'step': triage.PENDING_FILING,
+        }))
+    self.assertEqual(1, self.mock._triage_testcase.call_count)
+    self.assertEqual(tc.key.id(),
+                     self.mock._triage_testcase.call_args[0][0].key.id())
+
+  def test_issue_tracker_error_updates_stuck_count_metric(self):
+    """Ensure classified IssueTrackerError failures still emit stuck counts."""
+    tc = test_utils.create_generic_testcase()
+    tc.security_flag = True
+    tc.put()
+    self.mock._triage_testcase.side_effect = (
+        issue_tracker_lib.IssueTrackerError('HTTP 429'))
+
+    with mock.patch.object(
+        triage, '_is_stuck_untriaged_testcase', return_value=True):
+      self.assertTrue(triage.main())
+
+    self.assertEqual(
+        1,
+        monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.get(labels={
+            'security': True,
+            'step': triage.PENDING_FILING,
+        }))
+    self.assertEqual(
+        0,
+        monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT.get(labels={
+            'security': False,
+            'step': triage.PENDING_FILING,
+        }))
+
+  def test_appengine_handler_raises_500_when_main_fails(self):
+    """Ensure App Engine triage cron handler returns 500 if main() fails."""
+    handler = triage_handler.Handler()
+    with mock.patch.object(
+        handler, 'is_cron', return_value=True), mock.patch.object(
+            triage, 'main', return_value=True):
+      self.assertEqual('OK', handler.get())
+
+    with mock.patch.object(
+        handler, 'is_cron', return_value=True), mock.patch.object(
+            triage, 'main', return_value=False):
+      with self.assertRaises(appengine_helpers.EarlyExitError) as cm:
+        handler.get()
+      self.assertEqual(500, cm.exception.status)
+
+
+@test_utils.with_cloud_emulators('datastore')
+class StuckUntriagedTestcaseMetricTest(unittest.TestCase):
+  """Tests for the stuck untriaged testcase liveness gauge."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    os.environ.pop('ISSUE_TRACKER', None)
+    self.addCleanup(monitor.metrics_store().reset_for_testing)
+    self.addCleanup(triage.untriaged_testcases.clear)
+    monitor.metrics_store().reset_for_testing()
+    triage.untriaged_testcases.clear()
+
+    helpers.patch(self, [
+        'clusterfuzz._internal.base.utils.utcnow',
+        'clusterfuzz._internal.config.local_config.IssueTrackerConfig.get',
+        'clusterfuzz._internal.cron.grouper.group_testcases',
+        'clusterfuzz._internal.cron.triage._check_and_update_similar_bug',
+        'clusterfuzz._internal.cron.triage._file_issue',
+        'clusterfuzz._internal.cron.triage.issue_filer.notify_issue_update',
+        'clusterfuzz._internal.issue_management.issue_tracker_utils.get_issue_tracker',
+        'clusterfuzz._internal.metrics.events.emit',
+        'clusterfuzz._internal.metrics.logs.warning',
+    ])
+    self.mock.utcnow.return_value = test_utils.CURRENT_TIME
+    self.mock.get.return_value = {}
+    self.mock._check_and_update_similar_bug.return_value = False
+    self.mock._file_issue.return_value = False
+
+    self.issue_tracker = mock.MagicMock()
+    self.issue_tracker.project = 'test-project'
+
+    def fake_get_issue_tracker(project_name=None):
+      if project_name == 'test-project':
+        return self.issue_tracker
+      raise ValueError(f'Issue tracker for {project_name} does not exist')
+
+    self.mock.get_issue_tracker.side_effect = fake_get_issue_tracker
+
+    data_types.Job(
+        name='test_content_shell_drt',
+        environment_string='ISSUE_TRACKER = test-project\n').put()
+
+  def _make_testcase(self,
+                     created_days_ago=12,
+                     security_flag=False,
+                     regression='1:2',
+                     ran_grouper=True,
+                     **kwargs):
+    """Creates a reproducible testcase with configurable age and triage state."""
+    testcase = test_utils.create_generic_testcase(
+        created_days_ago=created_days_ago)
+    testcase.security_flag = security_flag
+    testcase.regression = regression
+    testcase.is_impact_set_flag = True
+    for key, value in kwargs.items():
+      setattr(testcase, key, value)
+    testcase.put()
+    if ran_grouper:
+      testcase.set_metadata('ran_grouper', True)
+    return testcase
+
+  def _get_stuck_counts(self):
+    """Reads all 12 stuck-testcase gauge buckets directly from metrics_store."""
+    store = monitor.metrics_store()
+    return {(security, step): store.get(
+        monitoring_metrics.STUCK_UNTRIAGED_TESTCASE_COUNT, {
+            'security': security,
+            'step': step,
+        }).value for security in (False, True)
+            for step in triage.UNTRIAGED_STEPS}
+
+  def test_is_stuck_untriaged_testcase_filters(self):
+    """Tests deadline boundary and eligibility exclusions for stuck testcases."""
+    self.assertTrue(
+        triage._is_stuck_untriaged_testcase(
+            self._make_testcase(created_days_ago=11)))
+
+    at_deadline = self._make_testcase(created_days_ago=10)
+    self.assertFalse(triage._is_stuck_untriaged_testcase(at_deadline))
+    at_deadline.timestamp -= datetime.timedelta(seconds=1)
+    self.assertTrue(triage._is_stuck_untriaged_testcase(at_deadline))
+
+    missing_ts = self._make_testcase(created_days_ago=12)
+    missing_ts.created = None
+    missing_ts.timestamp = None
+    self.assertFalse(triage._is_stuck_untriaged_testcase(missing_ts))
+
+    created_wins = self._make_testcase(created_days_ago=1)
+    created_wins.created = test_utils.CURRENT_TIME - datetime.timedelta(days=11)
+    self.assertTrue(triage._is_stuck_untriaged_testcase(created_wins))
+
+    data_types.Job(
+        name='disabled_job',
+        environment_string='ISSUE_TRACKER = disabled\n').put()
+    data_types.Job(
+        name='blank_job', environment_string='ISSUE_TRACKER = \n').put()
+    data_types.Job(name='unset_job', environment_string='').put()
+    data_types.Job(
+        name='unconfigured_job',
+        environment_string='ISSUE_TRACKER = missing-tracker\n').put()
+
+    filed_bug_tc = self._make_testcase(created_days_ago=12)
+    data_types.FiledBug(testcase_id=filed_bug_tc.key.id()).put()
+
+    excluded = [
+        ('bug_information', self._make_testcase(bug_information='123')),
+        ('filed_bug', filed_bug_tc),
+        ('group_bug_information',
+         self._make_testcase(group_bug_information=456)),
+        ('github_issue_num', self._make_testcase(github_issue_num=789)),
+        ('one_time_crasher', self._make_testcase(one_time_crasher_flag=True)),
+        ('fixed', self._make_testcase(fixed='10:20')),
+        ('duplicate_status', self._make_testcase(status='Duplicate')),
+        ('pending_upload',
+         self._make_testcase(status='Pending', analyze_pending=True)),
+        ('closed', self._make_testcase(open=False)),
+        ('experimental_crash',
+         self._make_testcase(
+             crash_type=crash_analyzer.EXPERIMENTAL_CRASH_TYPES[0])),
+        ('disabled_tracker', self._make_testcase(job_type='disabled_job')),
+        ('blank_tracker', self._make_testcase(job_type='blank_job')),
+        ('unset_tracker', self._make_testcase(job_type='unset_job')),
+        ('unconfigured_tracker',
+         self._make_testcase(job_type='unconfigured_job')),
+    ]
+    for reason, testcase in excluded:
+      with self.subTest(reason=reason):
+        self.assertFalse(triage._is_stuck_untriaged_testcase(testcase))
+
+    self.mock.warning.assert_called_once()
+    self.assertIn('missing-tracker', self.mock.warning.call_args.args[0])
+
+  def test_triage_testcase_returns_blocking_step(self):
+    """Tests _triage_testcase returns each blocking step and None otherwise."""
+    throttler = triage.Throttler()
+    all_jobs = ['test_content_shell_drt', 'unconfigured_job']
+
+    progression = self._make_testcase()
+    progression.set_metadata('progression_pending', True)
+    self.assertEqual(
+        triage._triage_testcase(progression, [], all_jobs, throttler),
+        triage.PENDING_PROGRESSION)
+
+    analyze = self._make_testcase(regression='', analyze_pending=True)
+    self.assertEqual(
+        triage._triage_testcase(analyze, [], all_jobs, throttler),
+        triage.PENDING_ANALYZE)
+
+    critical = self._make_testcase(regression='', analyze_pending=False)
+    self.assertEqual(
+        triage._triage_testcase(critical, [], all_jobs, throttler),
+        triage.PENDING_CRITICAL_TASKS)
+
+    grouping = self._make_testcase(ran_grouper=False)
+    self.assertEqual(
+        triage._triage_testcase(grouping, [], all_jobs, throttler),
+        triage.PENDING_GROUPING)
+
+    stale = self._make_testcase(created_days_ago=20)
+    self.assertEqual(
+        triage._triage_testcase(stale, [], all_jobs, throttler),
+        triage.STALE_UNVERIFIED)
+
+    filing_failed = self._make_testcase(created_days_ago=12)
+    self.assertEqual(
+        triage._triage_testcase(filing_failed, [], all_jobs, throttler),
+        triage.PENDING_FILING)
+
+    filed = self._make_testcase(bug_information='123')
+    self.assertIsNone(triage._triage_testcase(filed, [], all_jobs, throttler))
+
+    self.mock._check_and_update_similar_bug.return_value = True
+    self.assertIsNone(
+        triage._triage_testcase(self._make_testcase(), [], all_jobs, throttler))
+    self.mock._check_and_update_similar_bug.return_value = False
+
+    data_types.Job(
+        name='unconfigured_job',
+        environment_string='ISSUE_TRACKER = missing-tracker\n').put()
+    self.assertIsNone(
+        triage._triage_testcase(
+            self._make_testcase(
+                created_days_ago=20, job_type='unconfigured_job'), [], all_jobs,
+            throttler))
+
+  def test_main_emits_stuck_counts_logs_warnings_and_resets_to_zero(self):
+    """Tests triage.main emits all 12 buckets, logs warnings, and resets to 0."""
+    stuck_non_sec = self._make_testcase(
+        created_days_ago=12, security_flag=False, regression='')
+    stuck_sec = self._make_testcase(created_days_ago=20, security_flag=True)
+    self._make_testcase(created_days_ago=5, security_flag=False, regression='')
+    self._make_testcase(
+        created_days_ago=15, status='Pending', analyze_pending=True)
+    filed_in_prog = self._make_testcase(
+        created_days_ago=15, bug_information='999')
+    filed_in_prog.set_metadata('progression_pending', True)
+
+    self.assertTrue(triage.main())
+
+    expected = {(security, step): 0 for security in (False, True)
+                for step in triage.UNTRIAGED_STEPS}
+    expected[(False, triage.PENDING_CRITICAL_TASKS)] = 1
+    expected[(True, triage.STALE_UNVERIFIED)] = 1
+    self.assertEqual(self._get_stuck_counts(), expected)
+    self.assertCountEqual(self.mock.warning.call_args_list, [
+        mock.call(
+            f'Testcase {stuck_non_sec.key.id()} is stuck unfiled past '
+            f'{triage.STUCK_TESTCASE_DEADLINE_DAYS}d.',
+            step=triage.PENDING_CRITICAL_TASKS,
+            security=False,
+            job=stuck_non_sec.job_type),
+        mock.call(
+            f'Testcase {stuck_sec.key.id()} is stuck unfiled past '
+            f'{triage.STUCK_TESTCASE_DEADLINE_DAYS}d.',
+            step=triage.STALE_UNVERIFIED,
+            security=True,
+            job=stuck_sec.job_type),
+    ])
+
+    # Resolving stuck testcases must overwrite prior non-zero buckets to 0
+    # without resetting metrics_store between runs.
+    stuck_non_sec.open = False
+    stuck_non_sec.put()
+    stuck_sec.bug_information = '555'
+    stuck_sec.put()
+
+    self.assertTrue(triage.main())
+
+    expected[(False, triage.PENDING_CRITICAL_TASKS)] = 0
+    expected[(True, triage.STALE_UNVERIFIED)] = 0
+    self.assertEqual(self._get_stuck_counts(), expected)

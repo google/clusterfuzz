@@ -86,6 +86,8 @@ def get_package_name(apk_path=None):
       environment.get_platform_resources_directory(), 'aapt')
   aapt_command = '%s dump badging %s' % (aapt_binary_path, apk_path)
   output = adb.execute_command(aapt_command, timeout=AAPT_CMD_TIMEOUT)
+  if not output:
+    return None
   match = re.match('.*package: name=\'([^\']+)\'', output, re.DOTALL)
   if not match:
     return None

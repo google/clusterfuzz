@@ -483,6 +483,16 @@ UNTRIAGED_TESTCASE_COUNT = monitor.GaugeMetric(
     ],
 )
 
+STUCK_UNTRIAGED_TESTCASE_COUNT = monitor.GaugeMetric(
+    'issues/stuck_untriaged_testcase_count',
+    description='Number of open, unfiled, reproducible testcases stuck in '
+    'triage past the liveness deadline.',
+    field_spec=[
+        monitor.BooleanField('security'),
+        monitor.StringField('step'),
+    ],
+)
+
 # Grouper-related metrics
 
 TESTCASE_GROUP_OVERFLOW_COUNT = monitor.GaugeMetric(

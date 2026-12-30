@@ -49,7 +49,9 @@ class LibFuzzerMinimizeTaskTest(unittest.TestCase):
     helpers.patch(self, [
         'clusterfuzz._internal.bot.tasks.utasks.minimize_task._run_libfuzzer_testcase',
         'clusterfuzz._internal.bot.tasks.utasks.minimize_task._run_libfuzzer_tool',
+        'clusterfuzz._internal.system.environment.platform',
     ])
+    self.mock.platform.return_value = 'LINUX'
 
     test_utils.setup_pubsub(utils.get_application_id())
 
@@ -104,6 +106,270 @@ class LibFuzzerMinimizeTaskTest(unittest.TestCase):
         '+----------------------------------------Release Build Stacktrace'
         '----------------------------------------+\n%s' % stacktrace,
         crash_result_dict['crash_stacktrace'])
+
+  def test_libfuzzer_minimization_pins_windows_asan_options(self):
+    """Test that Windows minimization keeps handle_sigill and symbolize in
+    ASAN_OPTIONS while still minimizing other options."""
+    from clusterfuzz._internal.crash_analysis.crash_result import CrashResult
+
+    data_types.Job(name='libfuzzer_asan_job').put()
+    testcase = data_types.Testcase(
+        minimized_keys='',
+        fuzzed_keys='FUZZED_KEY',
+        job_type='libfuzzer_asan_job',
+        security_flag=True)
+    testcase.put()
+
+    stacktrace = (
+        '==14970==ERROR: AddressSanitizer: heap-buffer-overflow on address '
+        '0x61b00001f7d0 at pc 0x00000064801b bp 0x7ffce478dbd0 sp '
+        '0x7ffce478dbc8 READ of size 4 at 0x61b00001f7d0 thread T0\n'
+        '#0 0x64801a in frame0() src/test.cpp:1819:15\n'
+        '#1 0x647ac5 in frame1() src/test.cpp:1954:25\n'
+        '#2 0xb1dee7 in frame2() src/test.cpp:160:9\n')
+    self.mock._run_libfuzzer_testcase.return_value = CrashResult(  # pylint: disable=protected-access
+        1, 1.0, stacktrace)
+    self.mock._run_libfuzzer_tool.return_value = (None, None, None)  # pylint: disable=protected-access
+
+    environment.set_value(
+        'ASAN_OPTIONS', 'alloc_dealloc_mismatch=0:handle_sigill=1:symbolize=0')
+
+    minimize_task_input = uworker_msg_pb2.MinimizeTaskInput()
+    self.mock.platform.return_value = 'WINDOWS'
+    output = minimize_task.do_libfuzzer_minimization(
+        None, minimize_task_input, testcase, '/testcase_file_path')
+
+    self.assertEqual(
+        'handle_sigill=1:symbolize=0',
+        output.minimize_task_output.memory_tool_options['ASAN_OPTIONS'])
+    self.assertEqual({
+        'handle_sigill': 1,
+        'symbolize': 0
+    },
+                     testcase.get_metadata('env')['ASAN_OPTIONS'])
+    self.assertEqual('handle_sigill=1:symbolize=0', os.environ['ASAN_OPTIONS'])
+    # Initial crash run + one run testing removal of alloc_dealloc_mismatch.
+    self.assertEqual(2, self.mock._run_libfuzzer_testcase.call_count)  # pylint: disable=protected-access
+
+  def test_libfuzzer_minimization_minimizes_options_outside_windows_asan(self):
+    """Test that handle_sigill and symbolize are still minimized on non-Windows
+    and in non-ASAN_OPTIONS variables on Windows."""
+    from clusterfuzz._internal.crash_analysis.crash_result import CrashResult
+
+    data_types.Job(name='libfuzzer_asan_job').put()
+    stacktrace = (
+        '==14970==ERROR: AddressSanitizer: heap-buffer-overflow on address '
+        '0x61b00001f7d0 at pc 0x00000064801b bp 0x7ffce478dbd0 sp '
+        '0x7ffce478dbc8 READ of size 4 at 0x61b00001f7d0 thread T0\n'
+        '#0 0x64801a in frame0() src/test.cpp:1819:15\n'
+        '#1 0x647ac5 in frame1() src/test.cpp:1954:25\n'
+        '#2 0xb1dee7 in frame2() src/test.cpp:160:9\n')
+    self.mock._run_libfuzzer_testcase.return_value = CrashResult(  # pylint: disable=protected-access
+        1, 1.0, stacktrace)
+    self.mock._run_libfuzzer_tool.return_value = (None, None, None)  # pylint: disable=protected-access
+
+    for platform_name, options_env_var in (
+        ('LINUX', 'ASAN_OPTIONS'),
+        ('WINDOWS', 'UBSAN_OPTIONS'),
+    ):
+      with self.subTest(
+          platform=platform_name, options_env_var=options_env_var):
+        os.environ.pop('ASAN_OPTIONS', None)
+        os.environ.pop('UBSAN_OPTIONS', None)
+        self.mock._run_libfuzzer_testcase.reset_mock()  # pylint: disable=protected-access
+        self.mock.platform.return_value = platform_name
+        environment.set_value(options_env_var, 'handle_sigill=1:symbolize=0')
+        testcase = data_types.Testcase(
+            minimized_keys='',
+            fuzzed_keys='FUZZED_KEY',
+            job_type='libfuzzer_asan_job',
+            security_flag=True)
+        testcase.put()
+
+        output = minimize_task.do_libfuzzer_minimization(
+            None, uworker_msg_pb2.MinimizeTaskInput(), testcase,
+            '/testcase_file_path')
+
+        self.assertEqual(
+            '',
+            output.minimize_task_output.memory_tool_options[options_env_var])
+        self.assertEqual({}, testcase.get_metadata('env')[options_env_var])
+        self.assertEqual('', os.environ[options_env_var])
+        # Initial crash run + one run per removed option.
+        self.assertEqual(3, self.mock._run_libfuzzer_testcase.call_count)  # pylint: disable=protected-access
+
+  def _setup_deadline_test_case(self,
+                                asan_options=None,
+                                ubsan_options=None,
+                                rounds=2):
+    """Creates a testcase and configured env for deadline tests."""
+    from clusterfuzz._internal.crash_analysis.crash_result import CrashResult
+
+    data_types.Job(name='libfuzzer_asan_job').put()
+    testcase = data_types.Testcase(
+        minimized_keys='',
+        fuzzed_keys='FUZZED_KEY',
+        job_type='libfuzzer_asan_job',
+        security_flag=False)
+    testcase.put()
+
+    if asan_options is not None:
+      environment.set_memory_tool_options('ASAN_OPTIONS', asan_options)
+    if ubsan_options is not None:
+      environment.set_memory_tool_options('UBSAN_OPTIONS', ubsan_options)
+    environment.set_value('LIBFUZZER_MINIMIZATION_TIMEOUT', 100)
+    environment.set_value('LIBFUZZER_MINIMIZATION_ROUNDS', rounds)
+
+    stacktrace = (
+        '==14970==ERROR: AddressSanitizer: SEGV on unknown address 0x0\n'
+        '#0 0x1 in frame0() src/test.cpp:1:1\n')
+    return testcase, CrashResult(1, 1.0, stacktrace)
+
+  def test_libfuzzer_options_minimization_respects_deadline(self):
+    """Options loop stops past deadline and skips remaining tools."""
+    testcase, crash = self._setup_deadline_test_case(
+        asan_options={
+            'opt_a': '1',
+            'opt_b': '2',
+            'opt_c': '3'
+        },
+        ubsan_options={'u_opt': '1'},
+        rounds=2)
+
+    clock = [0.0]
+
+    def run_testcase(*unused_args, **unused_kwargs):
+      if self.mock._run_libfuzzer_testcase.call_count >= 2:  # pylint: disable=protected-access
+        clock[0] = 950.0  # Past options_deadline (1000 - 100 = 900).
+      return crash
+
+    self.mock._run_libfuzzer_testcase.side_effect = run_testcase  # pylint: disable=protected-access
+    self.mock._run_libfuzzer_tool.return_value = (  # pylint: disable=protected-access
+        '/minimized_path', crash, 'MIN_KEY')
+
+    with mock.patch(
+        'clusterfuzz._internal.base.tasks.get_task_completion_deadline',
+        return_value=1000.0), mock.patch(
+            'clusterfuzz._internal.bot.tasks.utasks.minimize_task.time.time',
+            side_effect=lambda: clock[0]
+        ), mock.patch(
+            'clusterfuzz._internal.system.shell.clear_testcase_directories'):
+      output = minimize_task.do_libfuzzer_minimization(
+          None, uworker_msg_pb2.MinimizeTaskInput(), testcase,
+          '/testcase_file_path')
+
+    self.assertEqual(output.error_type, uworker_msg_pb2.ErrorType.NO_ERROR)
+    self.assertEqual(output.minimize_task_output.minimized_keys, 'MIN_KEY')
+    asan_opts = output.minimize_task_output.memory_tool_options['ASAN_OPTIONS']
+    self.assertNotIn('opt_a', asan_opts)
+    self.assertIn('opt_b=2', asan_opts)
+    self.assertIn('opt_c=3', asan_opts)
+    self.assertEqual(
+        output.minimize_task_output.memory_tool_options['UBSAN_OPTIONS'],
+        'u_opt=1')
+    # 1 initial check + 1 test for opt_a; opt_b/opt_c and UBSAN_OPTIONS skipped.
+    self.assertEqual(self.mock._run_libfuzzer_testcase.call_count, 2)  # pylint: disable=protected-access
+    self.assertEqual(self.mock._run_libfuzzer_tool.call_count, 2)  # pylint: disable=protected-access
+
+  def test_libfuzzer_mid_retry_option_deadline_preserves_option(self):
+    """Mid-retry timeout restores interrupted option and still minimizes."""
+    from clusterfuzz._internal.crash_analysis.crash_result import CrashResult
+
+    testcase, crash = self._setup_deadline_test_case(
+        asan_options={
+            'opt_a': '1',
+            'opt_b': '2'
+        }, rounds=2)
+    no_crash = CrashResult(0, 1.0, '')
+
+    clock = [0.0]
+
+    def run_testcase(*unused_args, **unused_kwargs):
+      call_num = self.mock._run_libfuzzer_testcase.call_count  # pylint: disable=protected-access
+      if call_num == 1:
+        return crash
+      # Retry #1 of opt_a runs, misses repro, and crosses options_deadline=900
+      # so retry #2 aborts before running and restores opt_a=1.
+      clock[0] = 950.0
+      return no_crash
+
+    self.mock._run_libfuzzer_testcase.side_effect = run_testcase  # pylint: disable=protected-access
+    self.mock._run_libfuzzer_tool.return_value = (  # pylint: disable=protected-access
+        '/minimized_path', crash, 'MIN_KEY')
+
+    with mock.patch(
+        'clusterfuzz._internal.base.tasks.get_task_completion_deadline',
+        return_value=1000.0), mock.patch(
+            'clusterfuzz._internal.bot.tasks.utasks.minimize_task.time.time',
+            side_effect=lambda: clock[0]
+        ), mock.patch(
+            'clusterfuzz._internal.system.shell.clear_testcase_directories'):
+      output = minimize_task.do_libfuzzer_minimization(
+          None, uworker_msg_pb2.MinimizeTaskInput(), testcase,
+          '/testcase_file_path')
+
+    self.assertEqual(output.error_type, uworker_msg_pb2.ErrorType.NO_ERROR)
+    opts = output.minimize_task_output.memory_tool_options['ASAN_OPTIONS']
+    self.assertIn('opt_a=1', opts)
+    self.assertIn('opt_b=2', opts)
+    self.assertEqual(self.mock._run_libfuzzer_testcase.call_count, 2)  # pylint: disable=protected-access
+    self.assertEqual(self.mock._run_libfuzzer_tool.call_count, 2)  # pylint: disable=protected-access
+
+  def test_libfuzzer_rounds_stop_past_task_deadline(self):
+    """Minimization round loop exits cleanly once task_deadline expires."""
+    testcase, crash = self._setup_deadline_test_case(rounds=3)
+
+    clock = [500.0]
+
+    def run_tool(*unused_args, **unused_kwargs):
+      clock[0] = 1050.0
+      return ('/minimized_path', crash, 'MIN_KEY')
+
+    self.mock._run_libfuzzer_testcase.return_value = crash  # pylint: disable=protected-access
+    self.mock._run_libfuzzer_tool.side_effect = run_tool  # pylint: disable=protected-access
+
+    with mock.patch(
+        'clusterfuzz._internal.base.tasks.get_task_completion_deadline',
+        return_value=1000.0), mock.patch(
+            'clusterfuzz._internal.bot.tasks.utasks.minimize_task.time.time',
+            side_effect=lambda: clock[0]
+        ), mock.patch(
+            'clusterfuzz._internal.system.shell.clear_testcase_directories'):
+      output = minimize_task.do_libfuzzer_minimization(
+          None, uworker_msg_pb2.MinimizeTaskInput(), testcase,
+          '/testcase_file_path')
+
+    self.assertEqual(output.error_type, uworker_msg_pb2.ErrorType.NO_ERROR)
+    self.assertEqual(self.mock._run_libfuzzer_tool.call_count, 1)  # pylint: disable=protected-access
+
+  def test_libfuzzer_all_rounds_skipped_past_task_deadline(self):
+    """Returns clean failure metadata if task_deadline already passed pre-round."""
+    testcase, crash = self._setup_deadline_test_case(
+        asan_options={'opt_a': '1'}, rounds=2)
+
+    clock = [500.0]
+
+    def run_testcase(*unused_args, **unused_kwargs):
+      clock[0] = 1050.0
+      return crash
+
+    self.mock._run_libfuzzer_testcase.side_effect = run_testcase  # pylint: disable=protected-access
+
+    with mock.patch(
+        'clusterfuzz._internal.base.tasks.get_task_completion_deadline',
+        return_value=1000.0), mock.patch(
+            'clusterfuzz._internal.bot.tasks.utasks.minimize_task.time.time',
+            side_effect=lambda: clock[0]):
+      output = minimize_task.do_libfuzzer_minimization(
+          None, uworker_msg_pb2.MinimizeTaskInput(), testcase,
+          '/testcase_file_path')
+
+    self.assertEqual(output.error_type,
+                     uworker_msg_pb2.ErrorType.LIBFUZZER_MINIMIZATION_FAILED)
+    self.assertEqual(
+        output.minimize_task_output.memory_tool_options['ASAN_OPTIONS'],
+        'opt_a=1')
+    self.assertEqual(self.mock._run_libfuzzer_tool.call_count, 0)  # pylint: disable=protected-access
 
 
 class MinimizeTaskTestUntrusted(
@@ -482,7 +748,11 @@ class UpdateTestcaseMemoryToolOptionsTest(unittest.TestCase):
 
   def setUp(self):
     helpers.patch_environ(self)
-    helpers.patch(self, ['clusterfuzz._internal.metrics.logs.error'])
+    helpers.patch(self, [
+        'clusterfuzz._internal.metrics.logs.error',
+        'clusterfuzz._internal.system.environment.platform',
+    ])
+    self.mock.platform.return_value = 'LINUX'
     self.testcase = data_types.Testcase()
     self.environ_before = dict(os.environ)
 

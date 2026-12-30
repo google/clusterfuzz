@@ -196,7 +196,10 @@ class EntityMigrator:
     for entity in self._target_cls.query():
       entity_name = getattr(entity, 'name', None)
       if not entity_name:
-        raise ValueError('Expected entity name to be present, it is not.')
+        logs.warning(
+            f'Expected entity name to be present for {self._entity_type}, '
+            f'ignoring key: {entity.key}')
+        continue
       self._export_entity(entity, entity_bucket_prefix, entity_name)
       entity_names.add(entity_name)
     self._export_entity_names(entity_names, entity_bucket_prefix)

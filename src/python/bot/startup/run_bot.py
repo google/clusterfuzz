@@ -217,7 +217,11 @@ def task_loop():
 
       if environment.is_uworker():
         # Batch/Swarming tasks only run one at a time.
-        sys.exit(utasks.uworker_bot_main())
+        uworker_exit_code = utasks.uworker_bot_main()
+        if uworker_exit_code == 0:
+          clean_exit = True
+          break
+        sys.exit(uworker_exit_code)
 
       if environment.get_value('SCHEDULE_UTASK_MAINS'):
         # If the bot is configured to schedule utask_mains, don't run any other
@@ -403,6 +407,10 @@ if __name__ == '__main__':
     sys.stdout.flush()
     sys.stderr.flush()
     exit_code = 1
+
+  # Flush logging (including Cloud Logging's background worker) before os._exit
+  # bypasses atexit hooks.
+  logs.shutdown()
 
   # Prevent python GIL deadlocks on shutdown. See https://crbug.com/744680.
   os._exit(exit_code)  # pylint: disable=protected-access

@@ -850,20 +850,26 @@ class FuchsiaBuild(RegularBuild):
     if not result:
       return result
 
-    # Verify that undercoat is available in this build
-    fuchsia.undercoat.validate_api_version()
+    try:
+      # Verify that undercoat is available in this build.
+      fuchsia.undercoat.validate_api_version()
 
-    # Kill any stale undercoat instances (currently, this is in fact the only
-    # path through which instances are shut down)
-    fuchsia.undercoat.stop_all()
+      # Kill any stale undercoat instances (currently, this is in fact the
+      # only path through which instances are shut down).
+      fuchsia.undercoat.stop_all()
 
-    logs.info('Starting Fuchsia instance.')
-    handle = fuchsia.undercoat.start_instance()
-    environment.set_value('FUCHSIA_INSTANCE_HANDLE', handle)
+      logs.info('Starting Fuchsia instance.')
+      handle = fuchsia.undercoat.start_instance()
+      environment.set_value('FUCHSIA_INSTANCE_HANDLE', handle)
 
-    # Select a fuzzer, now that a list is available
-    fuzz_targets = fuchsia.undercoat.list_fuzzers(handle)
-    self._fuzz_targets = list(fuzz_targets)
+      # Select a fuzzer, now that a list is available.
+      fuzz_targets = fuchsia.undercoat.list_fuzzers(handle)
+      self._fuzz_targets = list(fuzz_targets)
+    except fuchsia.undercoat.UndercoatError as e:
+      logs.error(f'Failed to set up Fuchsia build r{self.revision}: {e}')
+      environment.remove_key('FUCHSIA_INSTANCE_HANDLE')
+      return False
+
     return True
 
 

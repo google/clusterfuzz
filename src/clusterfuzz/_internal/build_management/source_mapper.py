@@ -13,6 +13,7 @@
 # limitations under the License.
 """Helper functions for fetch source links."""
 
+import html
 import re
 
 from clusterfuzz._internal.base import utils
@@ -226,7 +227,8 @@ class StackFrameLinkifier:
     return f' in {method} {path}.java:{line}'
 
   def linkify_stack_frame(self, stack_frame):
-    """Linkify a stack frame with source links to its repo."""
+    """Linkify a stack frame with source links to its repo. |stack_frame| must
+    already be html escaped."""
     stack_frame = self.convert_java_stack_frame(stack_frame)
     match = STACK_FRAME_PATH_LINE_REGEX.search(stack_frame)
     if not match:
@@ -250,14 +252,16 @@ class StackFrameLinkifier:
       # If we don't support the vcs, bail out.
       return stack_frame
 
+    url = vcs_viewer.get_source_url_for_revision_path_and_line(
+        revision, html.unescape(component_path.relative_path), line)
+    if not url:
+      return stack_frame
+
     link_html = r'<a href="{url}">{path}:{line}</a>'.format(
-        url=vcs_viewer.get_source_url_for_revision_path_and_line(
-            revision, component_path.relative_path, line),
-        path=component_path.display_path,
-        line=line)
+        url=html.escape(url), path=component_path.display_path, line=line)
 
     linkified_stack_frame = STACK_FRAME_PATH_LINE_REGEX.sub(
-        link_html, stack_frame)
+        lambda _: link_html, stack_frame)
 
     return linkified_stack_frame
 

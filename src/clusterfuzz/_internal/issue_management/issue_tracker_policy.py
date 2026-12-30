@@ -41,6 +41,7 @@ class NewIssuePolicy:
   def __init__(self):
     self.status = ''
     self.ccs = []
+    self.non_accountable_ccs = []
     self.labels = []
     self.issue_body_footer = ''
 
@@ -51,6 +52,18 @@ class NewIssuePolicy:
 def _to_str_list(values):
   """Convert a list to a list of strs."""
   return [str(value) for value in values]
+
+
+def _parse_cc_list(values, field_name):
+  """Validates and normalizes a list of CC email strings."""
+  if not isinstance(values, list):
+    raise ConfigurationError(f'Expected list for {field_name}.')
+  parsed = []
+  for item in values:
+    if not isinstance(item, str) or not item.strip():
+      raise ConfigurationError(f'Invalid CC entry in {field_name}: {item!r}.')
+    parsed.append(item.strip())
+  return parsed
 
 
 class IssueTrackerPolicy:
@@ -174,6 +187,12 @@ class IssueTrackerPolicy:
 
     if 'ccs' in issue_type:
       policy.ccs.extend(issue_type['ccs'])
+
+    if 'non_accountable_ccs' in issue_type:
+      non_accountable_ccs = issue_type['non_accountable_ccs']
+      if non_accountable_ccs is not None:
+        policy.non_accountable_ccs.extend(
+            _parse_cc_list(non_accountable_ccs, 'non_accountable_ccs'))
 
     labels = issue_type.get('labels')
     if labels:

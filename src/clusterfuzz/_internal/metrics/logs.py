@@ -607,6 +607,38 @@ def configure(name, extras=None):
   sys.excepthook = uncaught_exception_handler
 
 
+def shutdown():
+  """Flush logging handlers and stop Cloud Logging background workers.
+
+  Should be called before os._exit(), which bypasses atexit hooks that
+  BackgroundThreadTransport relies on to flush trailing log records.
+  """
+  grace_period = int(os.getenv('LOGGING_CLOUD_GRACE_PERIOD', '15'))
+  root_logger = logging.getLogger()
+  handlers = list(root_logger.handlers)
+  if _logger and _logger is not root_logger:
+    for handler in _logger.handlers:
+      if handler not in handlers:
+        handlers.append(handler)
+
+  for handler in handlers:
+    try:
+      transport = getattr(handler, 'transport', None)
+      worker = getattr(transport, 'worker', None)
+      if worker is not None and hasattr(worker, 'stop'):
+        worker.stop(grace_period=grace_period)
+      elif transport is not None and hasattr(transport, 'flush'):
+        transport.flush()
+      handler.flush()
+    except Exception:
+      pass
+
+  try:
+    logging.shutdown()
+  except Exception:
+    pass
+
+
 def get_logger():
   """Return logger. We need this method because we need to mock logger."""
   if _logger:

@@ -683,6 +683,10 @@ def get_start_and_end_revision(revision_range):
 
 def format_revision_list(revisions, use_html=True):
   """Converts component revision list to html."""
+
+  def escape(value):
+    return html.escape(str(value)) if use_html else value
+
   result = ''
   for revision in revisions:
     if revision['component']:

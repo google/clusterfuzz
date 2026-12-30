@@ -38,7 +38,10 @@
           'preview',
           () => {
             $.panel.info = {
-              regression: '<b>a</b>',
+              regression: 'a: <a target="_blank" href="https://b/c">d</a>' +
+                          '<img src=1 onerror=alert(1)><b>e</b>' +
+                          '<a href="javascript:alert(2)">f</a>' +
+                          '<a href="//g">h</a>',
               fixed: 'YES',
               last_tested: 'name: 0:1234<br />',
               metadata: {
@@ -48,7 +51,9 @@
           },
           () => {
             const cols = $.selectAll('.body td');
-            expect(cols[1].innerHTML.trim()).to.be.eql('<b>a</b>');
+            expect(cols[1].innerHTML.trim()).to.be.eql(
+                'a: <a target="_blank" href="https://b/c">d</a>e<a>f</a>' +
+                '<a>h</a>');
 
             const spans = cols[0].querySelectorAll('span');
             expect(spans).to.have.lengthOf(2);

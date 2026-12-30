@@ -19,6 +19,7 @@ import time
 from clusterfuzz._internal.metrics import logs
 
 from . import adb
+from . import constants
 
 
 def clear_log():
@@ -84,12 +85,16 @@ def filter_log_output(output):
       if not frame_address.startswith('0x'):
         frame_address = '0x%s' % frame_address
 
-      # Separate out the function argument.
+      # Separate out the function argument while preserving any mmap offset.
+      offset_match = constants.MMAP_OFFSET_REGEX.search(frame_binary)
       frame_binary = (frame_binary.split(' '))[0]
 
       # Normalize line into the same sanitizer tool format.
       filtered_line = ('    #%d %s (%s+%s)' % (frame_no, frame_address,
                                                frame_binary, frame_address))
+      if offset_match:
+        filtered_line += ' ' + (
+            constants.MMAP_OFFSET_FORMAT % offset_match.group('offset'))
 
     # Process Chrome crash stack frames and convert into sanitizer format.
     # Stack frames don't have paranthesis around frame binary and address, so

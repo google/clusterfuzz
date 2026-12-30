@@ -303,6 +303,12 @@ def get_additional_command_line_flags(testcase_path):
   additional_command_line_flags = (
       environment.get_value('ADDITIONAL_COMMAND_LINE_FLAGS', ''))
 
+  # Only fuzz tasks generate and read sibling flags-<suffix> files from disk;
+  # fuzz_task persists those flags into testcase.minimized_arguments for all
+  # subsequent tasks.
+  if environment.get_value('TASK_NAME') != 'fuzz':
+    return additional_command_line_flags.strip()
+
   # If we don't have a fuzz prefix, no need to look further for flags file.
   testcase_filename = os.path.basename(testcase_path)
   if not testcase_filename.startswith(FUZZ_PREFIX):
@@ -422,6 +428,12 @@ class FuzzerRunOutputData:
       self._output = self._output.decode('utf-8', errors='replace')
 
     return self._output
+
+  def cleanup(self) -> None:
+    """Removes any temporary backing file without reading its contents."""
+    if self._file_path:
+      shell.remove_file(self._file_path)
+      self._file_path = None
 
 
 @dataclasses.dataclass
@@ -573,10 +585,6 @@ def _do_run_testcase_and_return_result_in_queue(
     crash_output = _get_crash_output(output)
     crash_result = CrashResult(return_code, crash_time, crash_output)
 
-    # To provide consistency between stats and logs, we use timestamp taken
-    # from stats when uploading logs and testcase.
-    log_time = _get_testcase_time(file_path)
-
     crash = None
     if crash_result.is_crash():
       # Initialize resource list with the testcase path.
@@ -598,15 +606,25 @@ def _do_run_testcase_and_return_result_in_queue(
           gestures=gestures,
           stack_file_path=stack_file_path)
 
-    # Save raw, unsymbolized execution output for deferred postprocessing.
+    should_upload_output = bool(environment.get_value('FUZZ_LOGS_BUCKET'))
+    if not should_upload_output:
+      if crash:
+        crash_queue.put(TestcaseRunResult(crash=crash))
+      return
+
+    # To provide consistency between stats and logs, we use timestamp taken
+    # from stats when uploading logs and testcase.
+    log_time = _get_testcase_time(file_path)
+
+    # Save execution output for deferred postprocessing.
     crash_result_full = CrashResult(return_code, crash_time, output)
-    unsymbolized_output = crash_result_full.get_stacktrace()
+    symbolized_output = crash_result_full.get_stacktrace()
     crash_path = file_path if crash else None
     log_file_path = utils.create_temp_file(
         directory=environment.get_value('BOT_TMPDIR'),
         prefix='fuzzer_output_',
         suffix='.log')
-    utils.write_data_to_file(unsymbolized_output, log_file_path)
+    utils.write_data_to_file(symbolized_output, log_file_path)
     fuzzer_run_output_data = FuzzerRunOutputData.from_file_path(
         file_path=log_file_path,
         crash_path=crash_path,
@@ -931,9 +949,8 @@ def test_for_reproducibility(fuzz_target,
                                            expected_security_flag)
 
 
-def _prepare_log_for_upload(symbolized_output, return_code, app_revision):
-  """Prepare log for upload."""
-  # Add revision information to the logs.
+def get_log_header_prefix(app_revision=None) -> str:
+  """Returns the shared component-revisions and bot header for log uploads."""
   app_revision = app_revision or environment.get_value('APP_REVISION')
   job_name = environment.get_value('JOB_NAME')
   components = revisions.get_component_list(app_revision, job_name)
@@ -941,18 +958,27 @@ def _prepare_log_for_upload(symbolized_output, return_code, app_revision):
       revisions.format_revision_list(components, use_html=False) or
       'Not available.\n')
 
-  revisions_header =\
-  f'Component revisions (build r{app_revision}):\n{component_revisions}\n'
+  revisions_header = (
+      f'Component revisions (build r{app_revision}):\n{component_revisions}\n')
 
   bot_name = environment.get_value('BOT_NAME')
   bot_header = f'Bot name: {bot_name}\n'
   if environment.is_android():
     bot_header += f'Device serial: {environment.get_value("ANDROID_SERIAL")}\n'
 
-  return_code_header = f'Return code: {return_code}\n\n'
+  return revisions_header + bot_header
 
-  result = (
-      revisions_header + bot_header + return_code_header + symbolized_output)
+
+def _prepare_log_for_upload(symbolized_output,
+                            return_code,
+                            app_revision,
+                            header_prefix=None):
+  """Prepare log for upload."""
+  if header_prefix is None:
+    header_prefix = get_log_header_prefix(app_revision=app_revision)
+
+  return_code_header = f'Return code: {return_code}\n\n'
+  result = header_prefix + return_code_header + symbolized_output
   return result.encode('utf-8')
 
 
@@ -960,13 +986,15 @@ def upload_log(symbolized_output,
                return_code,
                log_time,
                app_revision=None,
-               fuzzer_name=None):
+               fuzzer_name=None,
+               header_prefix=None):
   """Upload the output into corresponding GCS logs bucket."""
-  log = _prepare_log_for_upload(symbolized_output, return_code, app_revision)
   fuzz_logs_bucket = environment.get_value('FUZZ_LOGS_BUCKET')
   if not fuzz_logs_bucket:
     return
 
+  log = _prepare_log_for_upload(
+      symbolized_output, return_code, app_revision, header_prefix=header_prefix)
   fuzzer_logs.upload_to_logs(
       fuzz_logs_bucket, log, time=log_time, fuzzer_name=fuzzer_name)
 
@@ -1097,7 +1125,8 @@ def get_command_line_for_application(file_to_run='',
     http_ip = '127.0.0.1'
     http_port_1 = environment.get_value('HTTP_PORT_1', 8000)
     relative_testcase_path = file_to_run[len(input_directory + os.path.sep):]
-    relative_testcase_path = relative_testcase_path.replace('\\', '/')
+    relative_testcase_path = utils.quote_url_path(
+        relative_testcase_path.replace('\\', '/'))
     testcase_http_url = 'http://%s:%d/%s' % (http_ip, http_port_1,
                                              relative_testcase_path)
 
@@ -1213,6 +1242,31 @@ def setup_user_profile_directory_if_needed(user_profile_directory):
                              extension_config_file_path)
 
 
+def _check_and_stop_android_app() -> bool:
+  """Checks whether an Android APK died during startup, then stops it.
+
+  Skips non-Android platforms and non-APK Android jobs (such as native
+  binaries), which have no package name to inspect.
+
+  Returns:
+    True if an Android APK package had no running process before stop() was
+    called, False otherwise.
+  """
+  if not environment.is_android():
+    return False
+
+  package_name = android.app.get_package_name()
+  if not package_name:
+    return False
+
+  try:
+    app_died = not android.util.is_package_running(package_name)
+  finally:
+    android.app.stop()
+
+  return app_died
+
+
 def check_for_bad_build(job_type: str,
                         crash_revision: int) -> uworker_msg_pb2.BuildData:  # pylint: disable=no-member
   """
@@ -1296,25 +1350,25 @@ def check_for_bad_build(job_type: str,
   return_code, crash_time, output = process_handler.run_process(
       command,
       timeout=fast_warmup_timeout,
-      current_working_directory=app_directory)
+      current_working_directory=app_directory,
+      # Keep the Android application running at the end of the run so that we
+      # can check below whether it is still alive. It is stopped right after the
+      # check.
+      dont_terminate_android_app=True)
+  android_app_died_during_test_execution = _check_and_stop_android_app()
   crash_result = CrashResult(return_code, crash_time, output)
   logs.info(
       f'Bad build check run_process completed: return_code={return_code}, '
       f'is_crash={crash_result.is_crash(ignore_state=True)}, '
       f'crash_type={crash_result.get_type()}')
 
-  # On Android, if we have an APK package and the application process is not
-  # running after startup, the build is bad.
-  if (environment.is_android() and
-      (package_name := android.app.get_package_name()) and
-      not android.adb.get_process_and_child_pids(package_name)):
+  if android_app_died_during_test_execution:
     is_bad_build = True
     build_run_console_output = utils.get_crash_stacktrace_output(
         command, output, output)
     logs.info(
         f'Bad build for {job_type} detected at r{crash_revision}: '
-        f'application process for {package_name} is not running after '
-        'startup.',
+        'Android application process is not running after startup.',
         raw_output=output,
         output=build_run_console_output)
   # 1. Need to account for startup crashes with no crash state. E.g. failed to

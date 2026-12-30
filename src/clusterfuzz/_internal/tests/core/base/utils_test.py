@@ -165,6 +165,13 @@ class FilePathToFileUrlTest(unittest.TestCase):
             'file:///c%3A%5Ctest%5Ctest2.html',  # On Posix.
         ])
 
+  def test_surrogateescape_and_unpaired_surrogate(self):
+    """Tests surrogateescape and unpaired surrogate paths do not raise."""
+    self.assertEqual('file:///input/fuzz-%FF.html',
+                     utils.file_path_to_file_url('/input/fuzz-\udcff.html'))
+    self.assertEqual('file:///input/fuzz-%ED%A0%80.html',
+                     utils.file_path_to_file_url('/input/fuzz-\ud800.html'))
+
 
 class NormalizePathTest(unittest.TestCase):
   """Tests normalize_path."""
@@ -744,3 +751,149 @@ class CreateTempFileTest(unittest.TestCase):
       self.assertTrue(file_path.startswith(tmpdir))
       self.assertIn('prefix_', file_path)
       self.assertTrue(file_path.endswith('_suffix'))
+
+
+class GetInstanceNameTest(unittest.TestCase):
+  """Tests for get_instance_name."""
+
+  def setUp(self):
+    patcher = mock.patch.dict(os.environ, {}, clear=True)
+    self.addCleanup(patcher.stop)
+    patcher.start()
+
+  def test_swarming_with_k8s_env_uses_bot_name(self):
+    """Swarming bots use BOT_NAME even when IS_K8S_ENV=True and HOSTNAME is
+    unset."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['BOT_NAME'] = 'mac-103-h527'
+    self.assertEqual(utils.get_instance_name(), 'mac-103-h527')
+
+  def test_swarming_with_k8s_env_prefers_bot_name_over_hostname(self):
+    """Swarming bots prefer BOT_NAME over HOSTNAME when IS_K8S_ENV=True."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['BOT_NAME'] = 'lin-30-h709'
+    os.environ['HOSTNAME'] = 'container-hostname'
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+  def test_swarming_falls_back_to_hostname_when_bot_name_unset_or_empty(self):
+    """Swarming bots fall back to HOSTNAME when BOT_NAME is unset or empty."""
+    os.environ['SWARMING_BOT'] = 'True'
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['HOSTNAME'] = 'lin-30-h709'
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+    os.environ['BOT_NAME'] = ''
+    self.assertEqual(utils.get_instance_name(), 'lin-30-h709')
+
+  def test_swarming_empty_when_bot_name_and_hostname_unset(self):
+    """Swarming bots return empty string when both BOT_NAME and HOSTNAME are
+    unset."""
+    os.environ['SWARMING_BOT'] = 'True'
+    self.assertEqual(utils.get_instance_name(), '')
+
+  def test_k8s_uses_hostname(self):
+    """Non-Swarming Kubernetes pods use HOSTNAME."""
+    os.environ['IS_K8S_ENV'] = 'True'
+    os.environ['HOSTNAME'] = 'k8s-pod-1'
+    os.environ['BOT_NAME'] = 'bot-1'
+    self.assertEqual(utils.get_instance_name(), 'k8s-pod-1')
+
+  def test_app_engine_uses_gae_instance(self):
+    """App Engine instances use GAE_INSTANCE."""
+    os.environ['GAE_ENV'] = 'standard'
+    os.environ['GAE_INSTANCE'] = 'gae-instance-1'
+    os.environ['BOT_NAME'] = 'bot-1'
+    self.assertEqual(utils.get_instance_name(), 'gae-instance-1')
+
+  def test_default_uses_bot_name(self):
+    """Standard bots fall back to BOT_NAME."""
+    os.environ['BOT_NAME'] = 'clusterfuzz-linux-0001'
+    self.assertEqual(utils.get_instance_name(), 'clusterfuzz-linux-0001')
+
+  def test_empty_when_unset(self):
+    """Returns empty string when no environment identity is set."""
+    self.assertEqual(utils.get_instance_name(), '')
+
+
+class FindBinaryByRelativePathTest(unittest.TestCase):
+  """Tests find_binary_by_relative_path and find_binary_path fallback."""
+
+  def setUp(self):
+    super().setUp()
+    temp_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(temp_dir.cleanup)
+    self.root_dir = os.path.realpath(temp_dir.name)
+
+  def test_finds_direct_relative_path(self):
+    """Returns <root>/<relative_path> when present directly under root."""
+    expected = os.path.join(self.root_dir, 'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(
+        self.root_dir, os.path.join('lib.unstripped', 'libchrome.so'))
+    self.assertEqual(expected, actual)
+
+  def test_finds_nested_relative_path_suffix(self):
+    """Returns nested <root>/<wrapper>/<relative_path> when wrapped in a dir."""
+    expected = os.path.join(self.root_dir, 'asan-android-release-1757332',
+                            'lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(
+        self.root_dir, os.path.join('lib.unstripped', 'libchrome.so'))
+    self.assertEqual(expected, actual)
+
+  def test_does_not_fall_back_to_bare_filename(self):
+    """Returns None when only a bare root filename exists, while
+    find_binary_path falls back to matching by filename."""
+    root_binary = os.path.join(self.root_dir, 'libchrome.so')
+    with open(root_binary, 'wb'):
+      pass
+
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    self.assertIsNone(
+        utils.find_binary_by_relative_path(self.root_dir, subpath))
+    self.assertEqual(root_binary, utils.find_binary_path(
+        self.root_dir, subpath))
+
+  def test_skips_directory_at_root_and_finds_nested_file(self):
+    """When <root>/<subpath> is a directory and a nested file matches
+    <subpath>, skips the directory and returns the nested file."""
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    os.makedirs(os.path.join(self.root_dir, subpath), exist_ok=True)
+    expected = os.path.join(self.root_dir, 'wrapper', subpath)
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(self.root_dir, subpath)
+    self.assertEqual(expected, actual)
+
+  def test_strips_leading_sep_and_does_not_probe_host_filesystem(self):
+    """When binary_file_subpath starts with os.sep, strips it so an absolute
+    host path outside app_directory is not returned, while a matching file
+    inside app_directory is found."""
+    outside_dir = tempfile.TemporaryDirectory()
+    self.addCleanup(outside_dir.cleanup)
+    outside_file = os.path.join(
+        os.path.realpath(outside_dir.name), 'libhost.so')
+    with open(outside_file, 'wb'):
+      pass
+
+    self.assertIsNone(
+        utils.find_binary_by_relative_path(self.root_dir, outside_file))
+
+    subpath = os.path.join('lib.unstripped', 'libchrome.so')
+    expected = os.path.join(self.root_dir, subpath)
+    os.makedirs(os.path.dirname(expected), exist_ok=True)
+    with open(expected, 'wb'):
+      pass
+
+    actual = utils.find_binary_by_relative_path(self.root_dir, os.sep + subpath)
+    self.assertEqual(expected, actual)

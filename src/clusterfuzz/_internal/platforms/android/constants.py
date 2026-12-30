@@ -38,6 +38,12 @@ LOW_MEMORY_REGEX = re.compile(
     r'lowmemorykiller: Killing|'
     r'to\s+free.*because\s+cache.*is\s+below\s+limit.*for\s+oom_', re.DOTALL)
 
+# Mmap offset emitted by Android's unwinder and preserved on normalized frames:
+# /data/app/com.example.app-1/base.apk (offset 0x1100) (BuildId: abcdef)
+MMAP_OFFSET_PATTERN = r'\(offset\s+(?P<offset>0x[0-9a-fA-F]+)\)'
+MMAP_OFFSET_REGEX = re.compile(MMAP_OFFSET_PATTERN)
+MMAP_OFFSET_FORMAT = '(offset %s)'
+
 # Various persistent cached values.
 BUILD_PROP_MD5_KEY = 'android_build_prop_md5'
 LAST_TEST_ACCOUNT_CHECK_KEY = 'android_last_test_account_check'

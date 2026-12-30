@@ -1,0 +1,104 @@
+<!--
+  Copyright 2026 Google LLC
+
+  Licensed under the Apache License, Version 2.0 (the "License");
+  you may not use this file except in compliance with the License.
+  You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+  Unless required by applicable law or agreed to in writing, software
+  distributed under the License is distributed on an "AS IS" BASIS,
+  WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+  See the License for the specific language governing permissions and
+  limitations under the License.
+-->
+<html>
+<head>
+  <meta charset="UTF-8">
+  <title>testcase-event-history tests</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0">
+
+  <script src="../../../bower_components/iron-test-helpers/mock-interactions.js"></script>
+  <script src="../../../bower_components/web-component-tester/browser.js"></script>
+  <script src="../../../bower_components/webcomponentsjs/webcomponents-lite.js"></script>
+  <script src="../../../javascripts/test-helpers.js"></script>
+
+  <link rel="import" href="../testcase-event-history.html">
+</head>
+<body>
+  <test-fixture id="panel">
+    <template>
+      <testcase-event-history></testcase-event-history>
+    </template>
+  </test-fixture>
+  <script>
+    suite2('<testcase-event-history>', ($) => {
+      const PAYLOAD = '<img src=x onerror=window.xss=1>';
+      // dom-if hides the rows of the inactive view instead of removing them.
+      const visibleRows = () => Array.from($.selectAll('tr.body'))
+          .filter(row => row.style.display != 'none');
+      const expectTextRows = (count) => {
+        const rows = visibleRows();
+        expect(rows).to.have.lengthOf(count);
+        rows.forEach(row => {
+          const cell = row.querySelector('.event-cell');
+          expect(cell.querySelectorAll('img')).to.have.lengthOf(0);
+          expect(cell.textContent).to.be.eql(
+              `{"task_comments": "${PAYLOAD}"}`);
+        });
+      };
+
+      test2(
+          'renders event keys and values as text, not HTML',
+          () => {
+            $.panel.info = {
+              testcase_event_history: [{
+                event_type: 'task_execution',
+                task_id: 't1',
+                task_comments: PAYLOAD,
+                '<i>k</i>': 1,
+                gcp_log_url: 'https://console.cloud.google.com/logs/viewer',
+              }],
+            };
+          },
+          () => {
+            const cell = $.select('.event-cell');
+            expect(cell.querySelectorAll('img, i')).to.have.lengthOf(0);
+            expect(cell.textContent).to.be.eql(
+                '{"<i>k</i>": 1, "event_type": "task_execution", ' +
+                `"task_comments": "${PAYLOAD}", "task_id": "t1"}`);
+
+            const bold = Array.from(cell.querySelectorAll('.bold'));
+            expect(bold.map(e => e.textContent)).to.be.eql(
+                ['"event_type"', '"task_execution"', '"task_id"', '"t1"']);
+
+            // Simulate a page refresh with a different event.
+            $.panel.info = {testcase_event_history: [{task_id: 't2'}]};
+          },
+          () => {
+            expect($.select('.event-cell').textContent).to.be.eql(
+                '{"task_id": "t2"}');
+          }
+      );
+
+      test2(
+          'renders text in both preview and expanded views',
+          () => {
+            const event = {task_comments: PAYLOAD};
+            $.panel.info = {
+              testcase_event_history: [event, event, event, event],
+            };
+          },
+          () => {
+            expectTextRows(3);
+            $.tap('paper-button');
+          },
+          () => {
+            expectTextRows(4);
+          }
+      );
+    });
+  </script>
+</body>
+</html>

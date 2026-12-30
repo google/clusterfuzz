@@ -16,6 +16,7 @@
 from clusterfuzz._internal.cron import triage
 from handlers import base_handler
 from libs import handler
+from libs import helpers
 
 
 class Handler(base_handler.Handler):
@@ -23,4 +24,5 @@ class Handler(base_handler.Handler):
 
   @handler.cron()
   def get(self):
-    triage.main()
+    if not triage.main():
+      raise helpers.EarlyExitError('Triage cron failed.', 500)

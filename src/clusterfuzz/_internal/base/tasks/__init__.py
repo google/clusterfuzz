@@ -17,6 +17,7 @@ import contextlib
 import datetime
 import functools
 import json
+import math
 import os
 import random
 import re
@@ -29,6 +30,7 @@ from google.cloud import monitoring_v3
 import yaml
 
 from clusterfuzz._internal import swarming
+from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import external_tasks
 from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import memoize
@@ -39,7 +41,6 @@ from clusterfuzz._internal.config import local_config
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.datastore import ndb_utils
 from clusterfuzz._internal.fuzzing import fuzzer_selection
-from clusterfuzz._internal.google_cloud_utils import compute_metadata
 from clusterfuzz._internal.google_cloud_utils import credentials
 from clusterfuzz._internal.google_cloud_utils import pubsub
 from clusterfuzz._internal.google_cloud_utils import storage
@@ -58,6 +59,15 @@ PROGRESSION_RETRY_METADATA_KEYS = (
     f'{PROGRESSION_RETRY_TASK_NAME}_retry',
     f'{PROGRESSION_BAD_MIN_BUILD_RETRY_TASK_NAME}_retry',
 )
+STUCK_RETRY_STAGE_KEY = 'retry_stuck_task_stage'
+STUCK_RETRY_ATTEMPT_COUNT_KEY = 'retry_stuck_task_attempt_count'
+STUCK_RETRY_LAST_ATTEMPT_TIME_KEY = 'retry_stuck_task_last_attempt_time'
+LAST_ANALYSIS_REDO_TIME_KEY = 'last_analysis_redo_time'
+STUCK_RETRY_METADATA_KEYS = (
+    STUCK_RETRY_STAGE_KEY,
+    STUCK_RETRY_ATTEMPT_COUNT_KEY,
+    STUCK_RETRY_LAST_ATTEMPT_TIME_KEY,
+)
 
 # Default task queue names for various job types. These will be different for
 # different platforms with the platform name added as suffix later.
@@ -73,20 +83,11 @@ MAX_TASKS_LIMIT = 100000
 MAX_PUBSUB_MESSAGES_PER_REQ = 250
 
 # Various variables for task leasing and completion times (in seconds).
-TASK_COMPLETION_BUFFER = 90 * 60
+TASK_COMPLETION_BUFFER = task_utils.TASK_COMPLETION_BUFFER
 TASK_CREATION_WAIT_INTERVAL = 2 * 60
 TASK_EXCEPTION_WAIT_INTERVAL = 5 * 60
-TASK_LEASE_SECONDS = 6 * 60 * 60  # Can be overridden via environment variable.
-TASK_LEASE_SECONDS_BY_COMMAND = {
-    'corpus_pruning': 24 * 60 * 60,
-    'regression': 24 * 60 * 60,
-}
-
-
-def get_task_duration(command):
-  """Gets the duration of a task."""
-  return TASK_LEASE_SECONDS_BY_COMMAND.get(command, TASK_LEASE_SECONDS)
-
+TASK_LEASE_SECONDS = task_utils.TASK_LEASE_SECONDS
+TASK_LEASE_SECONDS_BY_COMMAND = task_utils.TASK_LEASE_SECONDS_BY_COMMAND
 
 TASK_QUEUE_DISPLAY_NAMES = {
     'LINUX': 'Linux',
@@ -168,11 +169,7 @@ MAX_UTASKS = 3000
 _QUEUE_LIMIT_INTERVAL = 5 * 60  # 5 minutes.
 
 
-class Error(Exception):
-  """Base exception class."""
-
-
-class InvalidRedoTask(Error):
+class InvalidRedoTask(errors.Error):
 
   def __init__(self, task):
     super().__init__("The task '%s' is invalid." % task)
@@ -1170,7 +1167,7 @@ def add_task(command,
   if job_type != 'none':
     job = data_types.Job.query(data_types.Job.name == job_type).get()
     if not job:
-      raise Error(f'Job {job_type} not found.')
+      raise errors.InvalidJobError(job_type)
 
     if utils.is_oss_fuzz():
       project = data_types.OssFuzzProject.query(
@@ -1200,17 +1197,43 @@ def add_task(command,
   bulk_add_tasks([task], queue=queue)
 
 
-def get_task_lease_timeout():
-  """Return the task lease timeout."""
-  return environment.get_value('TASK_LEASE_SECONDS', TASK_LEASE_SECONDS)
+def get_task_lease_timeout(command: str | None = None) -> int:
+  """Returns the task lease timeout in seconds.
+
+  Args:
+    command: Optional task command name.
+
+  Returns:
+    The task lease timeout in seconds.
+  """
+  lease_seconds = environment.get_value('TASK_LEASE_SECONDS')
+  if (isinstance(lease_seconds,
+                 (int, float)) and not isinstance(lease_seconds, bool) and
+      math.isfinite(lease_seconds) and int(lease_seconds) > 0):
+    return int(lease_seconds)
+
+  return task_utils.get_task_duration(command)
 
 
-def get_task_completion_deadline():
-  """Return task completion deadline. This gives an additional buffer over the
-  task lease deadline."""
+def get_task_completion_deadline() -> float:
+  """Returns the task completion deadline timestamp.
+
+  Gives an additional buffer before the task lease deadline or uworker signed
+  upload URL expiration.
+
+  Returns:
+    The task completion deadline as a Unix timestamp in seconds.
+  """
   start_time = time.time()
-  task_lease_timeout = get_task_lease_timeout()
-  return start_time + task_lease_timeout - TASK_COMPLETION_BUFFER
+  end_time = start_time + get_task_lease_timeout(
+      environment.get_value_string('TASK_NAME'))
+  upload_expiration = environment.get_value(
+      'UWORKER_UPLOAD_EXPIRATION_TIMESTAMP')
+  if (isinstance(upload_expiration,
+                 (int, float)) and not isinstance(upload_expiration, bool) and
+      math.isfinite(upload_expiration)):
+    end_time = min(end_time, upload_expiration)
+  return end_time - TASK_COMPLETION_BUFFER
 
 
 @functools.lru_cache
@@ -1237,7 +1260,7 @@ def queue_for_job(job_name, is_high_end=False):
   """Queue for job."""
   job = data_types.Job.query(data_types.Job.name == job_name).get()
   if not job:
-    raise Error('Job {} not found.'.format(job_name))
+    raise errors.InvalidJobError(job_name)
 
   return queue_for_platform(job.platform, is_high_end)
 
@@ -1249,12 +1272,6 @@ def redo_testcase(testcase, tasks, user_email):
     if task not in VALID_REDO_TASKS:
       raise InvalidRedoTask(task)
 
-  # TODO(crbug.com/582825425): Support blame and impact tasks for Swarming jobs.
-  if swarming.is_swarming_applicable(testcase.job_type):
-    for task in tasks:
-      if task in ('impact', 'blame'):
-        raise InvalidRedoTask(task)
-
   minimize = 'minimize' in tasks
   regression = 'regression' in tasks
   progression = 'progression' in tasks
@@ -1263,6 +1280,9 @@ def redo_testcase(testcase, tasks, user_email):
 
   task_list = []
   testcase_id = testcase.key.id()
+
+  # Capture closure state before progression redo reopens the testcase.
+  was_closed = not testcase.open or bool(testcase.fixed)
 
   # Metadata keys to clear based on which redo tasks were selected.
   metadata_keys_to_clear = ['potentially_flaky']
@@ -1305,6 +1325,15 @@ def redo_testcase(testcase, tasks, user_email):
     task_list.append('blame')
     testcase.set_metadata('blame_pending', True, update_testcase=False)
     testcase.set_metadata('predator_result', None, update_testcase=False)
+
+  if minimize or regression:
+    metadata_keys_to_clear += list(STUCK_RETRY_METADATA_KEYS)
+    # Record redo time so retry_stuck_tasks gives manual redos a full stage
+    # deadline instead of retrying old testcases in parallel.
+    testcase.set_metadata(
+        LAST_ANALYSIS_REDO_TIME_KEY, utils.utcnow(), update_testcase=False)
+  elif progression and was_closed:
+    metadata_keys_to_clear += list(STUCK_RETRY_METADATA_KEYS)
 
   for key in metadata_keys_to_clear:
     testcase.delete_metadata(key, update_testcase=False)

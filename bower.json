@@ -10,6 +10,7 @@
   "dependencies": {
     "app-layout": "PolymerElements/app-layout#^2.0.1",
     "app-route": "PolymerElements/app-route#^2.0.0",
+    "dompurify": "cure53/DOMPurify#3.5.0",
     "iron-a11y-keys-behavior": "PolymerElements/iron-a11y-keys-behavior#^2.0.0",
     "iron-ajax": "PolymerElements/iron-ajax#^2.0.0",
     "iron-collapse": "PolymerElements/iron-collapse#^2.0.0",

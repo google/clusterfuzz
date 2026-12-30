@@ -1466,6 +1466,72 @@ class UpdateComponentsTest(unittest.TestCase):
     self.assertEqual('123456', self.issue.component_id)
     self.assertIn('Test-Predator-Auto-Components', self.issue.labels)
 
+  def test_webnn_timeout_overrides_libfuzzer_prediction(self):
+    """A timeout on libFuzzer's timer thread belongs to the WebNN target."""
+    self.testcase.project_name = 'chromium'
+    self.testcase.crash_type = 'Timeout'
+    self.testcase.fuzzer_name = 'libFuzzer'
+    self.testcase.set_metadata(
+        'fuzzer_binary_name', 'webnn_graph_impl_fuzzer_CPU_DQLeakyReluQ_fuzzer')
+    # Simulate Predator selecting libFuzzer because the Windows timeout stack
+    # shows the timer thread instead of the WebNN code being fuzzed.
+    self.testcase.set_metadata(
+        'predator_result', {
+            'result': {
+                'suspected_components': ['Tools>Stability>libFuzzer'],
+                'suspected_buganizer_component_id': '1457297',
+            }
+        })
+
+    cleanup.update_component_labels_and_id(self.policy, self.testcase,
+                                           self.issue)
+
+    self.assertEqual('1456206', self.issue.component_id)
+    self.assertIn('Blink>WebML', self.issue.components)
+    self.assertNotIn('Tools>Stability>libFuzzer', self.issue.components)
+    # Mark routing as done so later cleanup runs respect manual reassignment.
+    self.assertIn(data_types.CHROMIUM_ISSUE_PREDATOR_AUTO_COMPONENTS_LABEL,
+                  self.issue.labels)
+
+  def test_webnn_timeout_without_predator_result(self):
+    """Routing a WebNN timeout does not require a stack prediction."""
+    self.testcase.project_name = 'chromium'
+    self.testcase.crash_type = 'Timeout'
+    self.testcase.set_metadata('fuzzer_binary_name', 'webnn_graph_impl_fuzzer')
+
+    cleanup.update_component_labels_and_id(self.policy, self.testcase,
+                                           self.issue)
+
+    self.assertEqual('1456206', self.issue.component_id)
+    self.assertIn('Blink>WebML', self.issue.components)
+
+  def test_only_chromium_webnn_graph_impl_timeouts_override_predator(self):
+    """Other reports keep the component predicted by Predator."""
+    self.testcase.set_metadata(
+        'predator_result',
+        {'result': {
+            'suspected_buganizer_component_id': '123456'
+        }})
+    for project, crash_type, binary in [
+        ('chromium', 'Out-of-memory', 'webnn_graph_impl_fuzzer'),
+        ('chromium', 'Timeout', 'webnn_graph_mojolpm_textproto_fuzzer'),
+        ('chromium', 'Timeout', 'other_fuzzer'),
+        ('chromium', 'Timeout', None),
+        ('other', 'Timeout', 'webnn_graph_impl_fuzzer'),
+    ]:
+      with self.subTest(project=project, crash_type=crash_type, binary=binary):
+        self.testcase.project_name = project
+        self.testcase.crash_type = crash_type
+        self.testcase.set_metadata('fuzzer_binary_name', binary)
+        issue = appengine_test_utils.create_generic_issue()
+        issue.component_id = 0
+
+        cleanup.update_component_labels_and_id(self.policy, self.testcase,
+                                               issue)
+
+        self.assertEqual('123456', issue.component_id)
+        self.assertNotIn('Blink>WebML', issue.components)
+
   def test_component_id_without_suspected_components(self):
     """Ensure we set a component_id even when missing suspected components."""
     self.testcase.set_metadata(

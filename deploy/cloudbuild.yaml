@@ -138,7 +138,7 @@ steps:
   - '-c'
   - |
     cd /workspace/clusterfuzz-config/configs/${_PROJECT}/terraform
-    terraform apply -target=module.compute -auto-approve || exit 1
+    terraform apply -target=module.compute -lock-timeout=5m -auto-approve || exit 1
 
 timeout: 3000s
 options:

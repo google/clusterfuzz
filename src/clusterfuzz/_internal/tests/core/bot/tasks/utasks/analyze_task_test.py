@@ -23,6 +23,7 @@ from unittest import mock
 import parameterized
 
 from clusterfuzz._internal.bot.tasks.utasks import analyze_task
+from clusterfuzz._internal.bot.tasks.utasks import uworker_io
 from clusterfuzz._internal.datastore import data_handler
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.metrics import events
@@ -383,3 +384,115 @@ class HandleEventEmissionNonCrashTest(unittest.TestCase):
         events.TestcaseRejectionEvent(
             testcase=self.testcase,
             rejection_reason=events.RejectionReason.ANALYZE_NO_REPRO))
+
+
+@test_utils.with_cloud_emulators('datastore')
+class StacktraceUploadUrlTest(unittest.TestCase):
+  """Tests signed stacktrace upload URL plumbing in analyze_task."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, [
+        'clusterfuzz._internal.build_management.build_manager.get_job_bad_revisions',
+        'clusterfuzz._internal.google_cloud_utils.blobs.generate_new_blob_name',
+        'clusterfuzz._internal.google_cloud_utils.blobs.get_signed_upload_url',
+    ])
+    self.mock.get_job_bad_revisions.return_value = [100]
+    self.mock.generate_new_blob_name.return_value = 'stacktrace-blob'
+    self.mock.get_signed_upload_url.return_value = 'https://signed-upload-url'
+    self.written_blob_data = None
+    self.bot_tmpdir = None
+
+  def _capture_write_blob(self, file_handle_or_path):
+    """Captures the bytes passed to blobs.write_blob before the temporary file
+    is closed and deleted by filter_stacktrace."""
+    self.written_blob_data = file_handle_or_path.read()
+    return 'direct-blob'
+
+  def _run_utask_main(self, analyze_task_input):
+    """Runs _utask_main with a stacktrace longer than STACKTRACE_LENGTH_LIMIT,
+    keeping data_handler.filter_stacktrace real."""
+    helpers.patch(self, [
+        'clusterfuzz._internal.bot.tasks.utasks.analyze_task.prepare_env_for_main',
+        'clusterfuzz._internal.bot.tasks.utasks.analyze_task.setup_testcase_and_build',
+        'clusterfuzz._internal.bot.tasks.utasks.analyze_task.test_for_crash_with_retries',
+        'clusterfuzz._internal.bot.testcase_manager.get_command_line_for_application',
+        'clusterfuzz._internal.bot.testcase_manager.get_fuzz_target_from_input',
+        'clusterfuzz._internal.google_cloud_utils.blobs.write_blob',
+        'clusterfuzz._internal.google_cloud_utils.storage.upload_signed_url',
+        'clusterfuzz._internal.metrics.monitoring_metrics.ANALYZE_TASK_REPRODUCIBILITY.increment',
+    ])
+    self.mock.upload_signed_url.return_value = True
+    self.mock.write_blob.side_effect = self._capture_write_blob
+
+    length_limit_patcher = mock.patch.object(data_types,
+                                             'STACKTRACE_LENGTH_LIMIT', 10)
+    length_limit_patcher.start()
+    self.addCleanup(length_limit_patcher.stop)
+
+    bot_tmpdir = tempfile.TemporaryDirectory()
+    self.addCleanup(bot_tmpdir.cleanup)
+    self.bot_tmpdir = bot_tmpdir.name
+    os.environ['BOT_TMPDIR'] = self.bot_tmpdir
+    os.environ['APP_REVISION'] = '1234'
+    os.environ['TEST_TIMEOUT'] = '10'
+
+    testcase = test_utils.create_generic_testcase()
+    upload_metadata = data_types.TestcaseUploadMetadata(
+        testcase_id=testcase.key.id())
+    upload_metadata.put()
+
+    self.mock.get_fuzz_target_from_input.return_value = None
+    self.mock.setup_testcase_and_build.return_value = ('/fake/testcase', None)
+    self.mock.get_command_line_for_application.return_value = 'app /fake/testcase'
+    crash_result = mock.MagicMock()
+    crash_result.is_crash.return_value = False
+    crash_result.get_crash_time.return_value = 0.0
+    crash_result.get_symbolized_data.return_value = mock.MagicMock(
+        crash_stacktrace='sym-stack')
+    crash_result.get_stacktrace.return_value = 'raw-stack'
+    self.mock.test_for_crash_with_retries.return_value = (crash_result, False)
+
+    uworker_input = uworker_msg_pb2.Input(
+        testcase=uworker_io.entity_to_protobuf(testcase),
+        testcase_upload_metadata=uworker_io.entity_to_protobuf(upload_metadata),
+        testcase_id=str(testcase.key.id()),
+        job_type='linux_asan_chrome',
+        fuzzer_name='fuzzer',
+        analyze_task_input=analyze_task_input,
+    )
+    return analyze_task._utask_main(uworker_input)  # pylint: disable=protected-access
+
+  def test_get_analyze_task_input_includes_signed_stacktrace_upload_url(self):
+    """Ensure get_analyze_task_input populates stacktrace upload URL fields."""
+    task_input = analyze_task.get_analyze_task_input()
+    self.assertEqual(list(task_input.bad_revisions), [100])
+    self.assertEqual(task_input.stacktrace_blob_name, 'stacktrace-blob')
+    self.assertEqual(task_input.stacktrace_upload_url,
+                     'https://signed-upload-url')
+    self.mock.get_signed_upload_url.assert_called_once_with('stacktrace-blob')
+
+  def test_utask_main_uploads_long_stacktrace_via_signed_url(self):
+    """Ensure a long stacktrace is uploaded via the signed URL."""
+    output = self._run_utask_main(analyze_task.get_analyze_task_input())
+
+    self.mock.upload_signed_url.assert_called_once_with(
+        mock.ANY, 'https://signed-upload-url')
+    uploaded_data = self.mock.upload_signed_url.call_args[0][0]
+    self.assertIn(b'sym-stack', uploaded_data)
+    self.mock.write_blob.assert_not_called()
+    self.assertEqual(output.analyze_task_output.crash_stacktrace,
+                     f'{data_types.BLOBSTORE_STACK_PREFIX}stacktrace-blob')
+
+  def test_utask_main_falls_back_to_write_blob_when_upload_url_unset(self):
+    """Ensure inputs without upload URL fields fall back to blobs.write_blob."""
+    output = self._run_utask_main(
+        uworker_msg_pb2.AnalyzeTaskInput(bad_revisions=[100]))  # pylint: disable=no-member
+
+    self.mock.upload_signed_url.assert_not_called()
+    self.mock.write_blob.assert_called_once()
+    self.assertIn(b'sym-stack', self.written_blob_data)
+    self.assertFalse(
+        os.path.exists(os.path.join(self.bot_tmpdir, 'stacktrace.tmp')))
+    self.assertEqual(output.analyze_task_output.crash_stacktrace,
+                     f'{data_types.BLOBSTORE_STACK_PREFIX}direct-blob')

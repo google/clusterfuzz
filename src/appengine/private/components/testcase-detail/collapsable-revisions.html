@@ -15,6 +15,7 @@
 -->
 <link rel="import" href="../../bower_components/polymer/polymer.html">
 <link rel="import" href="../../components/common/confirm-dialog/confirm-dialog.html">
+<link rel="import" href="../../components/common/dompurify/dompurify.html">
 <link rel="import" href="../../components/common/if-else/if-else.html">
 <link rel="import" href="../../bower_components/paper-icon-button/paper-icon-button.html">
 
@@ -122,11 +123,11 @@
         <tr class="body preview">
           <td>
             <if-else condition="[[showFixed]]">
-              <span slot="t" inner-h-t-m-l="[[fixedRevisionLines.0]]"></span>
-              <span slot="f" inner-h-t-m-l="[[lastTestedRevisionLines.0]]"></span>
+              <span slot="t" inner-h-t-m-l="[[sanitize(fixedRevisionLines.0)]]"></span>
+              <span slot="f" inner-h-t-m-l="[[sanitize(lastTestedRevisionLines.0)]]"></span>
             </if-else>
           </td>
-          <td inner-h-t-m-l="[[regressionRevisionLines.0]]"></td>
+          <td inner-h-t-m-l="[[sanitize(regressionRevisionLines.0)]]"></td>
         </tr>
       </template>
       <template is="dom-if" if="[[!shouldPreview]]">
@@ -135,19 +136,19 @@
             <if-else condition="[[showFixed]]">
               <span slot="t">
                 <template is="dom-repeat" items="[[fixedRevisionLines]]">
-                  <span inner-h-t-m-l="[[item]]"></span>
+                  <span inner-h-t-m-l="[[sanitize(item)]]"></span>
                 </template>
               </span>
               <span slot="f">
                 <template is="dom-repeat" items="[[lastTestedRevisionLines]]">
-                  <span inner-h-t-m-l="[[item]]"></span>
+                  <span inner-h-t-m-l="[[sanitize(item)]]"></span>
                 </template>
               </span>
             </if-else>
           </td>
           <td>
             <template is="dom-repeat" items="[[regressionRevisionLines]]">
-              <span inner-h-t-m-l="[[item]]"></span>
+              <span inner-h-t-m-l="[[sanitize(item)]]"></span>
             </template>
           </td>
         </tr>
@@ -190,6 +191,14 @@
         this.fixedRevisionLines = (info.fixed_full || info.fixed).split(brRegex).filter(Boolean);
         this.lastTestedRevisionLines = (info.last_tested || '').split(brRegex).filter(Boolean);
         this.showFixed = info.fixed == 'YES';
+      },
+      sanitize(line) {
+        return DOMPurify.sanitize(line || '', {
+          ALLOWED_TAGS: ['a'],
+          ALLOWED_ATTR: ['href', 'target'],
+          ALLOWED_URI_REGEXP: /^https?:\/\//i,
+          ADD_URI_SAFE_ATTR: ['target'],
+        });
       },
       canExpand(showFixed, lastTestedRevisionLines, fixedRevisionLines, regressionRevisionLines) {
         if (regressionRevisionLines && regressionRevisionLines.length > 1)

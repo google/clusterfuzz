@@ -32,6 +32,12 @@ from libs import helpers
 _OSS_FUZZ_REPRODUCER_DELAY = 30
 
 
+def _is_eligible_for_public_download(blob_info, testcase):
+  """Check local preconditions for serving a testcase publicly."""
+  return ((utils.is_oss_fuzz() or utils.is_chromium()) and
+          blob_info.key() == testcase.minimized_keys)
+
+
 class Handler(base_handler.Handler, gcs.SignedGcsHandler):
   """Download a file from GCS."""
 
@@ -77,10 +83,7 @@ class Handler(base_handler.Handler, gcs.SignedGcsHandler):
 
     |issue| is the already-fetched issue (or None).
     """
-    if not utils.is_oss_fuzz() and not utils.is_chromium():
-      return False
-
-    if blob_info.key() != testcase.minimized_keys:
+    if not _is_eligible_for_public_download(blob_info, testcase):
       return False
 
     if not issue:
@@ -151,22 +154,29 @@ class Handler(base_handler.Handler, gcs.SignedGcsHandler):
     # Testcase blob. Check testcase-level access first (this enforces the
     # security_flag privileged-access requirement). Authorized users are served
     # without an issue-tracker call.
-    if access.can_user_access_testcase(testcase):
+    issue_cache = {}
+    if access.can_user_access_testcase(testcase, issue_cache=issue_cache):
       return self._send_blob(blob_info, testcase_id, is_minimized,
                              fuzzer_binary_name)
 
     # Unauthorized: allow a public download only if the testcase's bug has been
-    # made public on a public issue tracker (OSS-Fuzz or Chromium). Fetch the
-    # issue once and reuse it below.
-    issue = None
-    if testcase.bug_information:
-      issue_tracker = issue_tracker_utils.get_issue_tracker_for_testcase(
-          testcase)
-      if issue_tracker:
-        issue = issue_tracker.get_issue(testcase.bug_information)
+    # made public on a public issue tracker (OSS-Fuzz or Chromium). Check local
+    # preconditions before reading from the issue tracker, and reuse the issue
+    # if can_user_access_testcase already fetched it in this request.
+    if (_is_eligible_for_public_download(blob_info, testcase) and
+        testcase.bug_information):
+      bug_id = str(testcase.bug_information)
+      if bug_id in issue_cache:
+        issue = issue_cache[bug_id]
+      else:
+        issue = None
+        issue_tracker = issue_tracker_utils.get_issue_tracker_for_testcase(
+            testcase)
+        if issue_tracker:
+          issue = issue_tracker.get_issue(testcase.bug_information)
 
-    if self.check_public_testcase(issue, blob_info, testcase):
-      return self._send_blob(blob_info, testcase.key.id(), is_minimized,
-                             fuzzer_binary_name)
+      if self.check_public_testcase(issue, blob_info, testcase):
+        return self._send_blob(blob_info, testcase.key.id(), is_minimized,
+                               fuzzer_binary_name)
 
     raise helpers.AccessDeniedError()

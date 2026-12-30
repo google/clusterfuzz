@@ -36,6 +36,18 @@ ENGINE_ERROR_MESSAGE = 'libFuzzer: engine encountered an error'
 DICT_PARSING_FAILED_REGEX = re.compile(
     r'ParseDictionaryFile: error in line (\d+)')
 MULTISTEP_MERGE_SUPPORT_TOKEN = b'fuzz target overwrites its const input'
+CRASH_ARTIFACT_PREFIXES = ('crash-', 'oom-', 'timeout-', 'leak-')
+
+
+def _is_valid_crash_testcase_path(testcase_path, reproducers_dir):
+  """Returns True if |testcase_path| is a valid crash artifact in
+  |reproducers_dir|."""
+  basename = os.path.basename(testcase_path)
+  return (basename.startswith(CRASH_ARTIFACT_PREFIXES) and
+          (os.path.sep == '\\' or '\\' not in testcase_path) and
+          shell.is_path_inside_directory(
+              testcase_path, reproducers_dir, allow_missing=False) and
+          not os.path.islink(testcase_path))
 
 
 def _is_multistep_merge_supported(target_path):
@@ -333,6 +345,11 @@ class Engine(engine.Engine):
 
     # Check if we crashed, and get the crash testcase path.
     crash_testcase_file_path = runner.get_testcase_path(log_lines)
+    if crash_testcase_file_path and not _is_valid_crash_testcase_path(
+        crash_testcase_file_path, reproducers_dir):
+      logs.error(f'Invalid crash testcase path {crash_testcase_file_path!r} '
+                 f'for reproducers_dir {reproducers_dir!r}.')
+      crash_testcase_file_path = None
 
     # If we exited with a non-zero return code with no crash file in output from
     # libFuzzer, this is most likely a startup crash. Alternatively, this case

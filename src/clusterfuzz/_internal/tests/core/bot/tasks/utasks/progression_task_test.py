@@ -22,7 +22,6 @@ from unittest import mock
 from pyfakefs import fake_filesystem_unittest
 
 from clusterfuzz._internal.base import errors
-from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.bot import testcase_manager
 from clusterfuzz._internal.bot.tasks.utasks import progression_task
 from clusterfuzz._internal.bot.tasks.utasks import uworker_io
@@ -737,6 +736,49 @@ class UpdateIssueMetadataTest(unittest.TestCase):
     self.assertNotIn('last_tested_crash_revision', metadata)
     self.assertNotIn('last_progression_max', metadata)
 
+  def test_update_issue_metadata_predator_result_rejected(self):
+    """Test that untrusted issue metadata cannot set predator_result."""
+    progression_task._update_issue_metadata(self.testcase, {  # pylint: disable=protected-access
+        'predator_result': {
+            'result': {
+                'found': True,
+                'suspected_cls': [{
+                    'url': 'javascript:alert(1)'
+                }],
+                'feedback_url': 'javascript:alert(2)',
+            }
+        },
+        'issue_labels': 'label2',
+    })
+    testcase = self.testcase.key.get()
+    metadata = json.loads(testcase.additional_metadata)
+    self.assertNotIn('predator_result', metadata)
+    self.assertEqual(metadata.get('issue_labels'), 'label2')
+
+  def test_update_issue_metadata_predator_result_not_overwritten(self):
+    """Test that untrusted issue metadata cannot replace a predator_result."""
+    predator_result = {
+        'result': {
+            'found': True,
+            'suspected_cls': [{
+                'url': 'https://cl/1'
+            }],
+            'feedback_url': 'https://feedback/',
+        }
+    }
+    self.testcase.set_metadata('predator_result', predator_result)
+
+    progression_task._update_issue_metadata(self.testcase, {  # pylint: disable=protected-access
+        'predator_result': {
+            'result': {
+                'feedback_url': 'javascript:alert(1)'
+            }
+        },
+    })
+    testcase = self.testcase.key.get()
+    metadata = json.loads(testcase.additional_metadata)
+    self.assertEqual(predator_result, metadata.get('predator_result'))
+
 
 @test_utils.with_cloud_emulators('datastore')
 class StoreTestcaseForRegressionTesting(fake_filesystem_unittest.TestCase):
@@ -920,12 +962,13 @@ class ProgressionRescheduleGuardTest(unittest.TestCase):
     self.assertIsNone(updated.get_metadata('progression_retry'))
 
   def test_no_crash_second_attempt_mark_flaky_error_clears_pending(self):
-    """Test tasks.Error in mark_unreproducible_if_flaky clears pending."""
+    """Test errors.InvalidJobError in mark_unreproducible_if_flaky
+    clears pending."""
     self.testcase.set_metadata('progression_retry', True)
     output = self._make_output('deleted_job_type',
                                uworker_msg_pb2.ErrorType.PROGRESSION_NO_CRASH)
-    self.mock.mark_unreproducible_if_flaky.side_effect = tasks.Error(
-        'Job deleted')
+    self.mock.mark_unreproducible_if_flaky.side_effect = errors.InvalidJobError(
+        'Deleted Job')
 
     progression_task.handle_progression_no_crash(output)
 
@@ -1959,7 +2002,11 @@ class FindFixedRangeBadMinRevisionAndErrorTest(unittest.TestCase):
       tested_revisions.append(revision)
       return True
 
-    def fake_run_process(command, timeout=None, current_working_directory=None):  # pylint: disable=unused-argument
+    def fake_run_process(  # pylint: disable=unused-argument
+        command,
+        timeout=None,
+        current_working_directory=None,
+        dont_terminate_android_app=False):
       if tested_revisions[-1] == 200:
         return (0, 0.1, '')
       return (127, 0.1, '/out/chrome: error while loading shared libraries: '

@@ -460,6 +460,9 @@ def file_issue(testcase,
   for cc in ccs:
     issue.ccs.add(cc)
 
+  for cc in properties.non_accountable_ccs:
+    issue.non_accountable_ccs.add(cc)
+
   # Apply extension fields.
   issue.apply_extension_fields(properties.extension_fields)
 

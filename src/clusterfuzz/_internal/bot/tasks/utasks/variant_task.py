@@ -77,6 +77,15 @@ def _delete_pending_variant(testcase_id, job_type):
     variant.key.delete()
 
 
+def cleanup_for_deleted_job(output: uworker_msg_pb2.Output) -> None:  # pylint: disable=no-member
+  """Deletes a pending TestcaseVariant when the variant job is deleted."""
+  uworker_input = output.uworker_input
+  if (uworker_input.testcase_id and
+      uworker_input.variant_task_input.original_job_type !=
+      uworker_input.job_type):
+    _delete_pending_variant(uworker_input.testcase_id, uworker_input.job_type)
+
+
 def utask_preprocess(testcase_id, job_type, uworker_env):
   """Run a test case with a different job type to see if they reproduce."""
   try:

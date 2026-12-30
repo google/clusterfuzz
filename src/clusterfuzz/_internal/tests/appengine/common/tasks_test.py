@@ -410,35 +410,29 @@ class RedoTestcaseSwarmingTest(unittest.TestCase):
     self.testcase.set_metadata('blame_pending', False, update_testcase=False)
     self.testcase.put()
 
-  def test_redo_supported_task_succeeds_when_swarming_enabled(self):
-    """Tests that supported redo tasks still run on Swarming jobs."""
+  def test_redo_schedules_impact_and_blame_when_swarming_enabled(self):
+    """Tests that redoing impact and blame schedules them on Swarming jobs."""
     data_types.FeatureFlag(id='swarming_remote_execution', enabled=True).put()
 
-    tasks.redo_testcase(self.testcase, ['minimize'], 'user@example.com')
+    tasks.redo_testcase(self.testcase, ['impact', 'blame'], 'user@example.com')
 
-    self.mock.add_task.assert_called_once_with(
-        'minimize',
-        self.testcase.key.id(),
-        'android_emu_swarming',
-        queue='jobs-android-emulator',
-        wait_time=0)
+    self.assertEqual([
+        mock.call(
+            'impact',
+            self.testcase.key.id(),
+            'android_emu_swarming',
+            'jobs-android-emulator',
+            wait_time=0),
+        mock.call(
+            'blame',
+            self.testcase.key.id(),
+            'android_emu_swarming',
+            'jobs-android-emulator',
+            wait_time=0),
+    ], self.mock.add_task.call_args_list)
     testcase = self.testcase.key.get()
-    self.assertTrue(testcase.is_impact_set_flag)
-    self.assertFalse(testcase.get_metadata('blame_pending'))
-
-  def test_redo_rejects_impact_and_blame_when_swarming_enabled(self):
-    """Tests that redoing impact or blame on a Swarming job raises InvalidRedoTask."""
-    data_types.FeatureFlag(id='swarming_remote_execution', enabled=True).put()
-    original_comments = self.testcase.comments
-
-    with self.assertRaises(tasks.InvalidRedoTask):
-      tasks.redo_testcase(self.testcase, ['minimize', 'impact', 'blame'],
-                          'user@example.com')
-
-    self.mock.add_task.assert_not_called()
-    testcase = self.testcase.key.get()
-    self.assertTrue(testcase.get_metadata('potentially_flaky'))
-    self.assertEqual(testcase.comments, original_comments)
+    self.assertFalse(testcase.is_impact_set_flag)
+    self.assertTrue(testcase.get_metadata('blame_pending'))
 
 
 @test_utils.with_cloud_emulators('datastore', 'pubsub')
@@ -545,3 +539,119 @@ class OsVersionedTopicAndSubscriptionIntegrationTest(unittest.TestCase):
     self.assertEqual('999', pulled.argument)
     self.assertEqual('jobs-linux', pulled.queue)
     self.assertEqual({}, pulled.extra_info)
+
+
+class GetTaskTimeoutAndDeadlineTest(unittest.TestCase):
+  """Tests for get_task_lease_timeout and get_task_completion_deadline."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+    helpers.patch(self, ['time.time'])
+    self.mock.time.return_value = 100000.0
+    os.environ.pop('TASK_LEASE_SECONDS', None)
+    os.environ.pop('TASK_NAME', None)
+    os.environ.pop('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP', None)
+
+  def test_get_task_lease_timeout_falls_back_to_command_duration(self):
+    """Falls back to command duration when TASK_LEASE_SECONDS is unset."""
+    self.assertEqual(86400, tasks.get_task_lease_timeout('regression'))
+    self.assertEqual(21600, tasks.get_task_lease_timeout('minimize'))
+    self.assertEqual(21600, tasks.get_task_lease_timeout())
+
+  def test_get_task_lease_timeout_respects_env_override(self):
+    """Prefers explicit TASK_LEASE_SECONDS over command duration."""
+    os.environ['TASK_LEASE_SECONDS'] = '43200'
+    self.assertEqual(43200, tasks.get_task_lease_timeout('regression'))
+
+    os.environ['TASK_LEASE_SECONDS'] = '43200.9'
+    self.assertEqual(43200, tasks.get_task_lease_timeout('regression'))
+
+  def test_get_task_lease_timeout_ignores_invalid_env_values(self):
+    """Falls back to command duration when TASK_LEASE_SECONDS is invalid."""
+    invalid_values = [
+        'True',
+        'False',
+        '0',
+        '-10',
+        '-1.5',
+        '0.5',
+        '1e309',
+        '',
+        '   ',
+        'not_a_number',
+    ]
+    for invalid_value in invalid_values:
+      with self.subTest(value=invalid_value):
+        os.environ['TASK_LEASE_SECONDS'] = invalid_value
+        self.assertEqual(86400, tasks.get_task_lease_timeout('regression'))
+        self.assertEqual(21600, tasks.get_task_lease_timeout('minimize'))
+
+  def test_get_task_completion_deadline_uses_task_name_fallback(self):
+    """Falls back to TASK_NAME when TASK_LEASE_SECONDS is unset."""
+    start = 100000.0
+    buffer_secs = tasks.TASK_COMPLETION_BUFFER
+
+    os.environ['TASK_NAME'] = 'regression'
+    self.assertEqual(start + 86400 - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    os.environ['TASK_NAME'] = 'minimize'
+    self.assertEqual(start + 21600 - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    os.environ['TASK_NAME'] = 'regression'
+    os.environ['TASK_LEASE_SECONDS'] = '43200'
+    self.assertEqual(start + 43200 - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+  def test_get_task_completion_deadline_caps_at_upload_expiration_on_uworker(
+      self):
+    """Caps completion deadline at UWORKER_UPLOAD_EXPIRATION_TIMESTAMP minus buffer."""
+    start = 100000.0
+    self.mock.time.return_value = start
+    buffer_secs = 90 * 60
+    one_hour = 60 * 60
+
+    # Regression (24h) with 0h queue wait uses start + 24h - 90m.
+    os.environ['TASK_LEASE_SECONDS'] = str(24 * one_hour)
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(start +
+                                                            24 * one_hour)
+    self.assertEqual(start + 24 * one_hour - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    # Regression (24h) with 3h queue wait caps at upload_expiration - 90m.
+    upload_expiration = start - 3 * one_hour + 24 * one_hour
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(upload_expiration)
+    self.assertEqual(upload_expiration - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+    # Minimize (6h) with 3h queue wait still uses start + 6h - 90m.
+    os.environ['TASK_LEASE_SECONDS'] = str(6 * one_hour)
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(upload_expiration)
+    self.assertEqual(start + 6 * one_hour - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+  def test_get_task_completion_deadline_without_upload_expiration(self):
+    """Uses start + lease_timeout - buffer when UWORKER_UPLOAD_EXPIRATION_TIMESTAMP is unset."""
+    start = 100000.0
+    self.mock.time.return_value = start
+    buffer_secs = 90 * 60
+    one_hour = 60 * 60
+
+    os.environ['TASK_LEASE_SECONDS'] = str(24 * one_hour)
+    os.environ.pop('UWORKER_UPLOAD_EXPIRATION_TIMESTAMP', None)
+    self.assertEqual(start + 24 * one_hour - buffer_secs,
+                     tasks.get_task_completion_deadline())
+
+  def test_get_task_completion_deadline_already_expired_after_long_wait(self):
+    """Returns past deadline when upload_expiration minus buffer is earlier than start."""
+    start = 100000.0
+    self.mock.time.return_value = start
+    buffer_secs = 90 * 60
+    upload_expiration = start + 30 * 60
+
+    os.environ['TASK_LEASE_SECONDS'] = str(24 * 60 * 60)
+    os.environ['UWORKER_UPLOAD_EXPIRATION_TIMESTAMP'] = str(upload_expiration)
+    deadline = tasks.get_task_completion_deadline()
+    self.assertEqual(upload_expiration - buffer_secs, deadline)
+    self.assertLess(deadline, start)

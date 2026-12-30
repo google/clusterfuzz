@@ -476,3 +476,145 @@ class TestFormatBuiltinFieldValue(unittest.TestCase):
             '<a href="/gcs-redirect?path=gs%3A%2F%2Fcorpus-bucket%2FlibFuzzer%2F'
             'my_target%2F">15 (1.5 KB)</a>',
     }, cells[1])
+
+
+class TestBuildRowsEscapesQueryStrings(unittest.TestCase):
+  """Tests that string cells from BigQuery cannot inject HTML into the stats
+  table, which the page draws with allowHtml."""
+
+  def _build_result(self, group_by, group_by_column, group_by_value):
+    """Builds the response for one BigQuery row grouped by |group_by_column|,
+    with the default columns, through the functions _build_results uses."""
+    bq_result = {
+        'schema': {
+            'fields': [
+                {
+                    'name': group_by_column,
+                    'type': 'STRING'
+                },
+                {
+                    'name': 'testcases_executed',
+                    'type': 'INTEGER'
+                },
+                {
+                    'name': 'total_crashes',
+                    'type': 'INTEGER'
+                },
+                {
+                    'name': 'new_crashes',
+                    'type': 'INTEGER'
+                },
+                {
+                    'name': 'known_crashes',
+                    'type': 'INTEGER'
+                },
+            ],
+        },
+        'rows': [{
+            'f': [{
+                'v': group_by_value
+            }, {
+                'v': '1'
+            }, {
+                'v': '0'
+            }, {
+                'v': '0'
+            }, {
+                'v': '0'
+            }]
+        }],
+    }
+    columns = fuzzer_stats._parse_stats_column_fields(
+        bq_result, fuzzer_stats.fuzzer_stats.JobQuery.DEFAULT_FIELDS, group_by,
+        'libFuzzer', None)
+    # Otherwise the value would not go through the string cell under test.
+    self.assertEqual(group_by_column, columns[0].field.select_alias)
+    self.assertEqual('string', columns[0].bigquery_type)
+
+    result = {'cols': [], 'rows': []}
+    fuzzer_stats._build_columns(result, columns)
+    fuzzer_stats._build_rows(result, columns, bq_result['rows'], group_by)
+    return result
+
+  def test_html_in_group_by_value_is_not_sent_to_the_page(self):
+    """Tests that HTML stored as the job or fuzzer of the stats, as an
+    untrusted worker can do, reaches the page escaped."""
+    payload = '<img src=x onerror=alert(document.domain)>'
+    cases = [
+        ('job', fuzzer_stats.fuzzer_stats.QueryGroupBy.GROUP_BY_JOB),
+        ('fuzzer', fuzzer_stats.fuzzer_stats.QueryGroupBy.GROUP_BY_FUZZER),
+    ]
+    for group_by_column, group_by in cases:
+      with self.subTest(group_by=group_by_column):
+        result = self._build_result(group_by, group_by_column, payload)
+
+        self.assertEqual({
+            'v': '&lt;img src=x onerror=alert(document.domain)&gt;'
+        }, result['rows'][0]['c'][0])
+        # What the handler sends. The default columns have no links, so no
+        # markup at all is expected.
+        response = json.dumps(result)
+        self.assertNotIn(payload, response)
+        self.assertNotIn('<', response)
+
+  def test_group_by_value_is_escaped_for_text_and_attributes(self):
+    """Tests the escaping of the first column, which the page also places
+    inside a double-quoted href."""
+    cases = [
+        ('attribute_breakout', '"><svg/onload=alert(1)>',
+         '&quot;&gt;&lt;svg/onload=alert(1)&gt;'),
+        ('single_quote', "' onmouseover='alert(1)",
+         '&#x27; onmouseover=&#x27;alert(1)'),
+        ('already_escaped_is_not_trusted', '&lt;b&gt;', '&amp;lt;b&amp;gt;'),
+        ('plain_name_is_unchanged', 'libfuzzer_asan_proj',
+         'libfuzzer_asan_proj'),
+        ('non_string_is_converted', 7, '7'),
+    ]
+    for case_name, value, expected in cases:
+      with self.subTest(case=case_name):
+        result = self._build_result(
+            fuzzer_stats.fuzzer_stats.QueryGroupBy.GROUP_BY_JOB, 'job', value)
+
+        self.assertEqual({'v': expected}, result['rows'][0]['c'][0])
+
+  def test_build_rows_escapes_query_strings_and_keeps_raw_lookup_key(self):
+    """Tests that string cells from BigQuery are escaped, while builtin fields
+    are still looked up by the raw value."""
+    spec = fuzzer_stats.fuzzer_stats.BuiltinFieldSpecifier('_FUZZER_RUN_LOGS')
+    fake_field = unittest.mock.MagicMock()
+    fake_field.VALUE_TYPE = str
+    fake_field.get.return_value = None
+    columns = [
+        fuzzer_stats.QueryField(
+            fuzzer_stats.fuzzer_stats.QueryField('j', 'job', None), 0, 'string',
+            'STRING'),
+        fuzzer_stats.QueryField(
+            fuzzer_stats.fuzzer_stats.QueryField('t', 'custom', None), 1,
+            'string', 'STRING'),
+        fuzzer_stats.QueryField(
+            fuzzer_stats.fuzzer_stats.QueryField('t', 'nullable', None), 2,
+            'string', 'STRING'),
+        fuzzer_stats.BuiltinField(spec, fake_field),
+    ]
+    raw_job = '<img src=x onerror=alert(1)>'
+    rows = [{
+        'f': [{
+            'v': raw_job
+        }, {
+            'v': '"><svg/onload=alert(2)>'
+        }, {
+            'v': None
+        }]
+    }]
+    result = {'rows': []}
+
+    fuzzer_stats._build_rows(
+        result, columns, rows,
+        fuzzer_stats.fuzzer_stats.QueryGroupBy.GROUP_BY_JOB)
+
+    cells = result['rows'][0]['c']
+    self.assertEqual({'v': '&lt;img src=x onerror=alert(1)&gt;'}, cells[0])
+    self.assertEqual({'v': '&quot;&gt;&lt;svg/onload=alert(2)&gt;'}, cells[1])
+    self.assertEqual({'v': None}, cells[2])
+    fake_field.get.assert_called_once_with(
+        fuzzer_stats.fuzzer_stats.QueryGroupBy.GROUP_BY_JOB, raw_job)

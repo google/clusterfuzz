@@ -207,13 +207,32 @@ def fields_match(string_1,
   return True
 
 
+def quote_url_path(path):
+  """Percent-encodes a URL path in UTF-8 without failing on surrogates."""
+  try:
+    return urllib.parse.quote(
+        path, safe='/', encoding='utf-8', errors='surrogateescape')
+  except UnicodeEncodeError:
+    return urllib.parse.quote(
+        path, safe='/', encoding='utf-8', errors='surrogatepass')
+
+
 def file_path_to_file_url(path):
   """Return a path as a file scheme url."""
   if not path:
     return ''
 
   path = path.lstrip(WINDOWS_PREFIX_PATH)
-  return urllib.parse.urljoin('file:', urllib.request.pathname2url(path))
+  try:
+    url_path = urllib.request.pathname2url(path)
+  except UnicodeEncodeError:
+    normalized = path.replace('\\', '/')
+    if (os.name == 'nt' and len(normalized) >= 2 and normalized[1] == ':' and
+        normalized[0].isalpha()):
+      url_path = '///' + normalized[:2] + quote_url_path(normalized[2:])
+    else:
+      url_path = quote_url_path(normalized)
+  return urllib.parse.urljoin('file:', url_path)
 
 
 def filter_file_list(file_list):
@@ -241,25 +260,47 @@ def filter_file_list(file_list):
   return filtered_file_list
 
 
-def find_binary_path(app_directory, binary_file_subpath):
-  """Find the path to a binary given the app directory and the file name.
+def find_binary_by_relative_path(app_directory: str,
+                                 binary_file_subpath: str) -> str | None:
+  """Finds a binary matching ``binary_file_subpath`` under ``app_directory``.
 
-  This is necessary as cov files are created in the root app directory, and we
-  need a way to find the corresponding binary to symbolize addresses."""
+  Checks ``<app_directory>/<binary_file_subpath>`` first, then walks
+  ``app_directory`` for a path ending with ``/<binary_file_subpath>``. Unlike
+  ``find_binary_path``, does not fall back to matching by filename alone.
+
+  Args:
+    app_directory: Root directory to search.
+    binary_file_subpath: Relative path to match (e.g.
+      ``lib.unstripped/foo.so``).
+
+  Returns:
+    Path to the matching binary if found, otherwise ``None``.
+  """
+  binary_file_subpath = binary_file_subpath.lstrip(os.sep)
   binary_path = os.path.join(app_directory, binary_file_subpath)
-  if os.path.exists(binary_path):
+  if os.path.isfile(binary_path):
     # Common case: the binary exists in the root directory.
     return binary_path
 
   # Match the longest file sub-path suffix.
-  binary_file_subpath_with_sep = binary_file_subpath
-  if not binary_file_subpath_with_sep.startswith(os.sep):
-    binary_file_subpath_with_sep = os.sep + binary_file_subpath_with_sep
+  binary_file_subpath_with_sep = os.sep + binary_file_subpath
   for root, _, filenames in os.walk(app_directory):
     for filename in filenames:
       file_path = os.path.join(root, filename)
       if file_path.endswith(binary_file_subpath_with_sep):
         return file_path
+
+  return None
+
+
+def find_binary_path(app_directory, binary_file_subpath):
+  """Find the path to a binary given the app directory and the file name.
+
+  This is necessary as cov files are created in the root app directory, and we
+  need a way to find the corresponding binary to symbolize addresses."""
+  binary_path = find_binary_by_relative_path(app_directory, binary_file_subpath)
+  if binary_path:
+    return binary_path
 
   # Otherwise, do a search for the filename.
   binary_filename = os.path.basename(binary_file_subpath)
@@ -1021,6 +1062,9 @@ def parse_manifest_data(file_data: str | None) -> dict[str, str] | None:
 
 def get_instance_name() -> str:
   """Return the instance name based on the running environment."""
+  if environment.is_running_on_swarming():
+    return (environment.get_value('BOT_NAME') or
+            environment.get_value('HOSTNAME', ''))
   if environment.is_running_on_k8s():
     return environment.get_value('HOSTNAME', '')
   if environment.is_running_on_app_engine():

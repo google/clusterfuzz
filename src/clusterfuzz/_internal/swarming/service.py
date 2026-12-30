@@ -18,6 +18,8 @@ from clusterfuzz._internal.base.feature_flags import FeatureFlags
 from clusterfuzz._internal.base.tasks import task_utils
 from clusterfuzz._internal.base.tasks.pub_sub_task_queue import \
     get_max_size_for_queue
+from clusterfuzz._internal.base.tasks.pub_sub_task_queue import \
+    get_swarming_queue_limit
 from clusterfuzz._internal.metrics import logs
 from clusterfuzz._internal.protos import swarming_pb2
 from clusterfuzz._internal.remote_task import remote_task_types
@@ -51,8 +53,10 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
         return dimension.value
     return ""
 
-  def _is_queue_full(self,
-                     count_request: swarming_pb2.TasksCountRequest) -> bool:  # pylint: disable=no-member
+  def _is_queue_full(
+      self,
+      count_request: swarming_pb2.TasksCountRequest,  # pylint: disable=no-member
+      max_pending_tasks: int) -> bool:
     """Checks if the queue is full based on pending tasks count.
 
     Returns True if the queue is full or if the check fails (Fail Closed).
@@ -67,12 +71,9 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
       return True
 
     count = response.count if response.count else 0
-    max_pending_tasks = get_max_size_for_queue(
-        SWARMING_MAIN_QUEUE_LIMIT_DEFAULT,
-        FeatureFlags.SWARMING_MAX_PENDING_TASKS)
     if count >= max_pending_tasks:
-      logs.info(f'[Swarming] Backpressure applied. Queue size: {count}. '
-                'Stopping scheduling.')
+      logs.info(f'[Swarming] Backpressure applied. Queue size: {count}, '
+                f'limit: {max_pending_tasks}.')
       return True
 
     return False
@@ -104,7 +105,27 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
       return remote_tasks
 
     logs.info(f'[Swarming] Pushing {len(remote_tasks)} tasks trough service.')
-    for i, task in enumerate(remote_tasks):
+    base_max_pending_tasks = None
+    limits_by_command = {}
+    max_full_limit = None
+    for task in remote_tasks:
+      if base_max_pending_tasks is None:
+        base_max_pending_tasks = get_max_size_for_queue(
+            SWARMING_MAIN_QUEUE_LIMIT_DEFAULT,
+            FeatureFlags.SWARMING_MAX_PENDING_TASKS)
+      max_pending_tasks = limits_by_command.get(task.command)
+      if max_pending_tasks is None:
+        max_pending_tasks = get_swarming_queue_limit(base_max_pending_tasks,
+                                                     task.command)
+        limits_by_command[task.command] = max_pending_tasks
+
+      # Per-platform queues keep each batch on one OS. Skip tasks at or below a
+      # limit already seen full before checking job eligibility or building a
+      # request, while still scanning for higher-limit (non-fuzz) tasks.
+      if max_full_limit is not None and max_pending_tasks <= max_full_limit:
+        unscheduled_tasks.append(task)
+        continue
+
       if not swarming.is_swarming_job(task.job_type):
         unscheduled_tasks.append(task)
         logs.debug(
@@ -136,13 +157,11 @@ class SwarmingService(remote_task_types.RemoteTaskInterface):
           tags=[f'pool:{pool_val}', f'os:{os_val}'],
           state=swarming_pb2.QUERY_PENDING)  # pylint: disable=no-member
 
-      # If the queue is full, there is no sense in continuing to schedule
-      # tasks in this session, so we return the remaining tasks as
-      # unscheduled.
       # TODO(b/524280052): Memoize queue state check.
-      if self._is_queue_full(count_request):
-        unscheduled_tasks.extend(remote_tasks[i:])
-        break
+      if self._is_queue_full(count_request, max_pending_tasks):
+        max_full_limit = max_pending_tasks
+        unscheduled_tasks.append(task)
+        continue
 
       response: swarming_pb2.NewTaskResponse
       try:

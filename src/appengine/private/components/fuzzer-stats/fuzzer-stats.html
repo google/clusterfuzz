@@ -310,7 +310,10 @@
             var url = this.prefix;
             var urlQueryParams = this._getURLQueryParams(settings);
             url += '?' + Object.keys(urlQueryParams).map(
-                function(key) { return key + "=" + urlQueryParams[key] }).join("&");
+                function(key) {
+                  return encodeURIComponent(key) + "=" +
+                      encodeURIComponent(urlQueryParams[key]);
+                }).join("&");
 
             firstCol['f'] = `<a href="${url}">${val}</a>`;
           }

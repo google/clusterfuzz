@@ -36,19 +36,29 @@ class BuildInfo:
     self.revision = revision
 
 
+_CHROMIUMDASH_PLATFORMS = {
+    'ANDROID': 'Android',
+    'LINUX': 'Linux',
+    'MAC': 'Mac',
+    'WINDOWS': 'Win32',
+}
+
+
 def _convert_platform_to_chromiumdash_platform(platform):
   """Converts platform to Chromium Dash platform.
   Note that Windows in Chromium Dash is win64 and we only want win32."""
-  platform_lower = platform.lower()
-  if platform_lower == 'windows':
-    return 'Win32'
-  return platform_lower.capitalize()
+  base_platform = environment.base_platform(platform).upper()
+  platform_family = base_platform.split('_', 1)[0]
+  return _CHROMIUMDASH_PLATFORMS.get(platform_family)
 
 
 def _fetch_releases_from_chromiumdash(platform, channel=None):
   """Makes a Call to chromiumdash's fetch_releases api,
   and returns its json array response."""
   chromiumdash_platform = _convert_platform_to_chromiumdash_platform(platform)
+  if not chromiumdash_platform:
+    logs.warning(f'Unsupported ChromiumDash platform: {platform}')
+    return []
   query_url = BUILD_INFO_URL_CD.format(platform=chromiumdash_platform)
   if channel:
     query_url = query_url + '&channel=' + channel
@@ -90,7 +100,7 @@ def get_production_builds_info_from_cd(platform):
 
   # Hack: pretend Windows extended stable info to be Linux extended stable info.
   # Because Linux doesn't have extended stable channel.
-  if platform.lower() == 'linux':
+  if _convert_platform_to_chromiumdash_platform(platform) == 'Linux':
     es_info = _fetch_releases_from_chromiumdash(
         'WINDOWS', channel='Extended')[0]
     builds_metadata.append(
@@ -141,7 +151,7 @@ def get_build_to_revision_mappings(platform=None):
 
   # Hack: pretend Windows extended stable info to be Linux extended stable info.
   # Because Linux doesn't have extended stable channel.
-  if platform.lower() == 'linux':
+  if _convert_platform_to_chromiumdash_platform(platform) == 'Linux':
     es_info = _fetch_releases_from_chromiumdash(
         'WINDOWS', channel='Extended')[0]
     result['extended_stable'] = {

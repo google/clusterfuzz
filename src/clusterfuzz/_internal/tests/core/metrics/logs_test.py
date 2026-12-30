@@ -1563,3 +1563,56 @@ class TestLogContextSingleton(unittest.TestCase):
 
     # Number of increments plus the common context.
     self.assertEqual(len(run_bot_logs.log_contexts.contexts), num_it + 1)
+
+
+class ShutdownTest(unittest.TestCase):
+  """Tests for logs.shutdown."""
+
+  def setUp(self):
+    helpers.patch_environ(self)
+
+  @mock.patch('logging.shutdown')
+  @mock.patch('logging.getLogger')
+  def test_stops_worker_and_flushes_handlers(self, mock_get_logger,
+                                             mock_logging_shutdown):
+    """Tests that shutdown stops Cloud Logging workers and flushes handlers."""
+    os.environ['LOGGING_CLOUD_GRACE_PERIOD'] = '7'
+    cloud_handler = mock.Mock()
+    cloud_handler.transport = mock.Mock()
+    cloud_handler.transport.worker = mock.Mock(spec=['stop'])
+
+    sync_handler = mock.Mock()
+    sync_handler.transport = mock.Mock(spec=['flush'])
+
+    plain_handler = mock.Mock(spec=['flush'])
+
+    root_logger = mock.Mock()
+    root_logger.handlers = [cloud_handler, sync_handler, plain_handler]
+    mock_get_logger.return_value = root_logger
+
+    logs.shutdown()
+
+    cloud_handler.transport.worker.stop.assert_called_once_with(grace_period=7)
+    cloud_handler.flush.assert_called_once_with()
+    sync_handler.transport.flush.assert_called_once_with()
+    sync_handler.flush.assert_called_once_with()
+    plain_handler.flush.assert_called_once_with()
+    mock_logging_shutdown.assert_called_once_with()
+
+  @mock.patch('logging.shutdown')
+  @mock.patch('logging.getLogger')
+  def test_ignores_handler_flush_errors(self, mock_get_logger,
+                                        mock_logging_shutdown):
+    """Tests that an exception in one handler does not block flushing others."""
+    failing_handler = mock.Mock(spec=['flush'])
+    failing_handler.flush.side_effect = RuntimeError('flush failed')
+    good_handler = mock.Mock(spec=['flush'])
+
+    root_logger = mock.Mock()
+    root_logger.handlers = [failing_handler, good_handler]
+    mock_get_logger.return_value = root_logger
+
+    logs.shutdown()
+
+    good_handler.flush.assert_called_once_with()
+    mock_logging_shutdown.assert_called_once_with()

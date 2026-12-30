@@ -12,8 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Common functions for task creation for test cases."""
-from clusterfuzz._internal import swarming
 from clusterfuzz._internal.base import bisection
+from clusterfuzz._internal.base import errors
 from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.base.tasks import task_utils
@@ -82,10 +82,6 @@ def create_blame_task_if_needed(testcase):
   if not testcase.is_chromium():
     return
 
-  # TODO(crbug.com/582825425): Support blame tasks for Swarming jobs.
-  if swarming.is_swarming_applicable(testcase.job_type):
-    return
-
   # We cannot run blame job for custom binaries since we don't have any context
   # on the crash revision and regression range.
   if build_manager.is_custom_binary():
@@ -128,10 +124,6 @@ def create_impact_task_if_needed(testcase):
   if testcase.project_name != 'chromium':
     return
 
-  # TODO(crbug.com/582825425): Support impact tasks for Swarming jobs.
-  if swarming.is_swarming_applicable(testcase.job_type):
-    return
-
   # We cannot run impact job for custom binaries since we don't have any
   # archived production builds for these.
   if build_manager.is_custom_binary():
@@ -171,6 +163,8 @@ def create_variant_tasks_if_needed(testcase):
   if not testcase_job_is_engine:
     testcase_job = (
         data_types.Job.query(data_types.Job.name == testcase.job_type).get())
+    if not testcase_job:
+      raise errors.InvalidJobError(testcase.job_type)
     testcase_job_environment = testcase_job.get_environment()
     testcase_job_app_name = testcase_job_environment.get('APP_NAME')
   num_variant_tasks = 0
@@ -203,7 +197,12 @@ def create_variant_tasks_if_needed(testcase):
           not task_types.is_no_privilege_workload('variant', job_type)):
         continue
     queue = tasks.queue_for_platform(job.platform)
-    tasks.add_task('variant', testcase_id, job_type, queue)
+    try:
+      tasks.add_task('variant', testcase_id, job_type, queue)
+    except errors.InvalidJobError:
+      logs.warning(f'Skipping variant task for testcase {testcase_id}: '
+                   f'job "{job_type}" no longer exists.')
+      continue
 
     variant = data_handler.get_or_create_testcase_variant(testcase_id, job_type)
     variant.status = data_types.TestcaseVariantStatus.PENDING
