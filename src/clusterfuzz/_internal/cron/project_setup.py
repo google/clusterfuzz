@@ -457,6 +457,17 @@ def has_maintainer(info):
   return info.get('primary_contact') or info.get('auto_ccs')
 
 
+def _auto_cc_for_existing_cc(current_auto_cc, use_cc_groups):
+  """Return the auto CC type for a project CC that already has a permission."""
+  if use_cc_groups:
+    return data_types.AutoCCType.USE_CC_GROUP
+
+  if current_auto_cc == data_types.AutoCCType.USE_CC_GROUP:
+    return data_types.AutoCCType.ALL
+
+  return current_auto_cc
+
+
 def ccs_from_info(info):
   """Get list of CC's from project info."""
 
@@ -984,11 +995,11 @@ class ProjectSetup:
   def sync_user_permissions(self, project, info):
     """Sync permissions of project based on project.yaml."""
     ccs = ccs_from_info(info)
-    fflag = feature_flags.FeatureFlags.UPDATE_OSS_FUZZ_USERS_AUTO_CC
-    update_cc_to_groups = fflag.enabled
-    auto_cc_type = (
+    fflag = feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS
+    use_cc_groups = fflag.enabled
+    new_auto_cc = (
         data_types.AutoCCType.USE_CC_GROUP
-        if update_cc_to_groups else data_types.AutoCCType.ALL)
+        if use_cc_groups else data_types.AutoCCType.ALL)
 
     for template in get_jobs_for_project(project, info):
       job_name = template.job_name(project, self._config_suffix)
@@ -1013,18 +1024,21 @@ class ProjectSetup:
 
         existing_permission = query.get()
         if existing_permission:
-          if (update_cc_to_groups and
-              existing_permission.auto_cc != auto_cc_type):
-            existing_permission.auto_cc = auto_cc_type
+          # Follow the feature flag in both directions, so that disabling it
+          # CCs the users directly again.
+          auto_cc = _auto_cc_for_existing_cc(existing_permission.auto_cc,
+                                             use_cc_groups)
+          if existing_permission.auto_cc != auto_cc:
+            existing_permission.auto_cc = auto_cc
             existing_permission.put()
           continue
-        # For OSS-Fuzz issue tracker, use the project cc google group.
+
         data_types.ExternalUserPermission(
             email=cc,
             entity_kind=data_types.PermissionEntityKind.JOB,
             entity_name=job_name,
             is_prefix=False,
-            auto_cc=auto_cc_type).put()
+            auto_cc=new_auto_cc).put()
 
   def set_up(self, projects):
     """Do project setup. Return a list of all the project names that were set

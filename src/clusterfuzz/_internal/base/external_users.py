@@ -13,6 +13,7 @@
 # limitations under the License.
 """External user permission utilities."""
 
+from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import memoize
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.config import local_config
@@ -225,9 +226,16 @@ def _cc_users_for_entity(name,
       name, entity_type, data_types.AutoCCType.USE_CC_GROUP)
   if users_in_cc_group:
     # Assume users are synced with the project group.
-    group_name = get_cc_group_from_job(name)
+    group_name = None
+    if feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS.enabled:
+      group_name = get_cc_group_from_job(name)
+
     if group_name:
       users.append(group_name)
+    else:
+      # The CC groups are disabled or not configured. CC the users directly,
+      # as before.
+      users.extend(users_in_cc_group)
 
   return sorted(users)
 
@@ -381,9 +389,9 @@ def get_cc_group_from_job(job_type: str) -> str | None:
   return get_project_cc_group(project_name)
 
 
-def get_project_cc_group(project_name: str) -> str:
-  """Return issue tracker CC group email for a project."""
+def get_project_cc_group(project_name: str) -> str | None:
+  """Return issue tracker CC group email for a project, if configured."""
   group_domain = local_config.ProjectConfig().get('issue_cc_groups.domain')
   if not group_domain:
-    group_domain = 'google.com'
+    return None
   return f'{project_name}{CC_GROUP_SUFFIX}@{group_domain}'

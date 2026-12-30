@@ -95,6 +95,9 @@ def sync_project_cc_group(project_name: str,
                           creator_sa_email: str | None = None):
   """Sync the oss-fuzz project's group used for CCing in the issue tracker."""
   group_name = external_users.get_project_cc_group(project_name)
+  if not group_name:
+    logs.warning(f'No issue tracker CC group is configured for {project_name}.')
+    return
 
   group_id = google_groups.get_group_id(group_name)
   # Create the group and bail out since the CIG API might delay to create a
@@ -156,6 +159,11 @@ def sync_project_cc_group(project_name: str,
 def main():
   """Sync OSS-Fuzz projects groups used to CC owners in the issue tracker."""
   logs.info('OSS-Fuzz CC groups sync started.')
+  if not local_config.ProjectConfig().get('issue_cc_groups.domain'):
+    logs.error('OSS-Fuzz CC groups sync failed: issue_cc_groups.domain is not '
+               'set in the project config.')
+    return False
+
   creator_sa_email = credentials.get_service_account_email()
   if not creator_sa_email:
     logs.warning('Could not determine service account email; falling back to '

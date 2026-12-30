@@ -57,7 +57,8 @@ class FeatureFlags(Enum):
   # Authenticate requests to Git-on-Borg (*.googlesource.com) hosts.
   GOB_AUTHENTICATED_REQUESTS = 'gob_authenticated_requests'
 
-  UPDATE_OSS_FUZZ_USERS_AUTO_CC = 'update_oss_fuzz_users_auto_cc'
+  # CC the project group, instead of each user, on OSS-Fuzz issues.
+  OSS_FUZZ_ISSUE_CC_GROUPS = 'oss_fuzz_issue_cc_groups'
 
   @property
   def flag(self):

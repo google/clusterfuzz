@@ -12,12 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for oss_fuzz_build_status."""
+# pylint: disable=protected-access
 
 import datetime
 import json
 import unittest
 from unittest import mock
 
+from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.cron import oss_fuzz_build_status
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.issue_management import issue_tracker_policy
@@ -132,6 +134,9 @@ class OssFuzzBuildStatusTest(unittest.TestCase):
     self.mock.ProjectConfig.return_value = {
         'issue_cc_groups.domain': 'oss-fuzz.com'
     }
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS.value,
+        enabled=True).put()
     self.mock.utcnow.return_value = datetime.datetime(2018, 2, 1)
     self.mock.is_cron.return_value = True
 
@@ -665,3 +670,25 @@ class OssFuzzBuildStatusTest(unittest.TestCase):
         'Latest build log: https://oss-fuzz-build-logs.storage.googleapis.com/'
         'log-proj0-id.txt\n', self.itm.issues[1].comment)
     self.assertEqual('', self.itm.issues[2].comment)
+
+  def test_get_issue_ccs(self):
+    """Test the project CC group is CCed when the feature flag is enabled."""
+    project = data_types.OssFuzzProject(name='proj', ccs=['a@user.com'])
+    self.assertEqual(['proj-ccs@oss-fuzz.com'],
+                     oss_fuzz_build_status._get_issue_ccs(project))
+
+  def test_get_issue_ccs_without_cc_group_config(self):
+    """Test the project CCs are CCed when no CC group is configured."""
+    self.mock.ProjectConfig.return_value = {}
+    project = data_types.OssFuzzProject(name='proj', ccs=['a@user.com'])
+    self.assertEqual(['a@user.com'],
+                     oss_fuzz_build_status._get_issue_ccs(project))
+
+  def test_get_issue_ccs_with_flag_disabled(self):
+    """Test the project CCs are CCed when the feature flag is disabled."""
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS.value,
+        enabled=False).put()
+    project = data_types.OssFuzzProject(name='proj', ccs=['a@user.com'])
+    self.assertEqual(['a@user.com'],
+                     oss_fuzz_build_status._get_issue_ccs(project))

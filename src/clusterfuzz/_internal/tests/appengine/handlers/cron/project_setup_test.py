@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for project_setup."""
+# pylint: disable=protected-access
+
 import ast
 import copy
 import json
@@ -237,7 +239,7 @@ class OssFuzzProjectSetupTest(unittest.TestCase):
     pubsub_client.create_subscription(old_subscription_name, old_topic_name)
 
     data_types.FeatureFlag(
-        id=feature_flags.FeatureFlags.UPDATE_OSS_FUZZ_USERS_AUTO_CC.value,
+        id=feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS.value,
         enabled=True).put()
 
     self.mock.get_oss_fuzz_projects.return_value = [
@@ -1665,6 +1667,32 @@ class MockRequestsGet:
     else:
       self.text = None
       self.status_code = 500
+
+
+class AutoCcForExistingCcTest(unittest.TestCase):
+  """Test _auto_cc_for_existing_cc()."""
+
+  def test_cc_groups_enabled(self):
+    """Test every project CC moves to the project CC group."""
+    for auto_cc in (data_types.AutoCCType.NONE, data_types.AutoCCType.ALL,
+                    data_types.AutoCCType.SECURITY,
+                    data_types.AutoCCType.USE_CC_GROUP):
+      self.assertEqual(
+          data_types.AutoCCType.USE_CC_GROUP,
+          project_setup._auto_cc_for_existing_cc(auto_cc, use_cc_groups=True))
+
+  def test_cc_groups_disabled(self):
+    """Test only the users of a CC group change, back to a direct CC."""
+    self.assertEqual(
+        data_types.AutoCCType.ALL,
+        project_setup._auto_cc_for_existing_cc(
+            data_types.AutoCCType.USE_CC_GROUP, use_cc_groups=False))
+
+    for auto_cc in (data_types.AutoCCType.NONE, data_types.AutoCCType.ALL,
+                    data_types.AutoCCType.SECURITY):
+      self.assertEqual(
+          auto_cc,
+          project_setup._auto_cc_for_existing_cc(auto_cc, use_cc_groups=False))
 
 
 @test_utils.with_cloud_emulators('datastore')

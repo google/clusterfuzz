@@ -123,6 +123,16 @@ class OssFuzzCcGroupsTest(unittest.TestCase):
     self.mock.add_member_to_group.assert_not_called()
     self.mock.delete_google_group_membership.assert_not_called()
 
+  def test_no_cc_group_domain(self):
+    """Test the sync fails when no CC group domain is configured."""
+    self.mock.ProjectConfig.return_value = {}
+    data_types.OssFuzzProject(
+        name='project1', ccs=['member2@example.com']).put()
+
+    self.assertFalse(oss_fuzz_cc_groups.main())
+    self.mock.get_group_id.assert_not_called()
+    self.mock.create_google_group.assert_not_called()
+
   def test_skip_creator_sa_deletion_only(self):
     """Test only the creator SA is preserved; spoofed/other SAs are deleted."""
     project1 = data_types.OssFuzzProject(name='project1')
