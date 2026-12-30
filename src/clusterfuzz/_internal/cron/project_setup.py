@@ -23,6 +23,7 @@ from google.cloud import ndb
 import requests
 import yaml
 
+from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import tasks
 from clusterfuzz._internal.base import untrusted
 from clusterfuzz._internal.base import utils
@@ -454,6 +455,17 @@ def add_service_account_to_bucket(client, bucket_name, service_account, role):
 def has_maintainer(info):
   """Return whether or not a project has at least one maintainer."""
   return info.get('primary_contact') or info.get('auto_ccs')
+
+
+def _auto_cc_for_existing_cc(current_auto_cc, use_cc_groups):
+  """Return the auto CC type for a project CC that already has a permission."""
+  if use_cc_groups:
+    return data_types.AutoCCType.USE_CC_GROUP
+
+  if current_auto_cc == data_types.AutoCCType.USE_CC_GROUP:
+    return data_types.AutoCCType.ALL
+
+  return current_auto_cc
 
 
 def ccs_from_info(info):
@@ -983,6 +995,11 @@ class ProjectSetup:
   def sync_user_permissions(self, project, info):
     """Sync permissions of project based on project.yaml."""
     ccs = ccs_from_info(info)
+    fflag = feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS
+    use_cc_groups = fflag.enabled
+    new_auto_cc = (
+        data_types.AutoCCType.USE_CC_GROUP
+        if use_cc_groups else data_types.AutoCCType.ALL)
 
     for template in get_jobs_for_project(project, info):
       job_name = template.job_name(project, self._config_suffix)
@@ -1007,6 +1024,13 @@ class ProjectSetup:
 
         existing_permission = query.get()
         if existing_permission:
+          # Follow the feature flag in both directions, so that disabling it
+          # CCs the users directly again.
+          auto_cc = _auto_cc_for_existing_cc(existing_permission.auto_cc,
+                                             use_cc_groups)
+          if existing_permission.auto_cc != auto_cc:
+            existing_permission.auto_cc = auto_cc
+            existing_permission.put()
           continue
 
         data_types.ExternalUserPermission(
@@ -1014,7 +1038,7 @@ class ProjectSetup:
             entity_kind=data_types.PermissionEntityKind.JOB,
             entity_name=job_name,
             is_prefix=False,
-            auto_cc=data_types.AutoCCType.ALL).put()
+            auto_cc=new_auto_cc).put()
 
   def set_up(self, projects):
     """Do project setup. Return a list of all the project names that were set

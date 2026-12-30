@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Tests for project_setup."""
+# pylint: disable=protected-access
+
 import ast
 import copy
 import json
@@ -23,6 +25,7 @@ from unittest import mock
 from google.cloud import ndb
 import googleapiclient
 
+from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.cron import project_setup
 from clusterfuzz._internal.datastore import data_types
@@ -140,7 +143,7 @@ class OssFuzzProjectSetupTest(unittest.TestCase):
     data_types.ExternalUserPermission(
         entity_kind=data_types.PermissionEntityKind.JOB,
         is_prefix=False,
-        auto_cc=data_types.AutoCCType.ALL,
+        auto_cc=data_types.AutoCCType.USE_CC_GROUP,
         entity_name='libfuzzer_asan_lib1',
         email='willberemoved@example.com').put()
 
@@ -148,7 +151,7 @@ class OssFuzzProjectSetupTest(unittest.TestCase):
     data_types.ExternalUserPermission(
         entity_kind=data_types.PermissionEntityKind.JOB,
         is_prefix=False,
-        auto_cc=data_types.AutoCCType.ALL,
+        auto_cc=data_types.AutoCCType.USE_CC_GROUP,
         entity_name='libfuzzer_asan_lib1',
         email='primary@example.com').put()
 
@@ -234,6 +237,10 @@ class OssFuzzProjectSetupTest(unittest.TestCase):
     pubsub_client.create_topic(old_topic_name)
     pubsub_client.create_topic(other_topic_name)
     pubsub_client.create_subscription(old_subscription_name, old_topic_name)
+
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS.value,
+        enabled=True).put()
 
     self.mock.get_oss_fuzz_projects.return_value = [
         ('lib1', {
@@ -1353,91 +1360,91 @@ class OssFuzzProjectSetupTest(unittest.TestCase):
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_asan_lib1',
             'email': 'primary@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_ubsan_lib1',
             'email': 'primary@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_ubsan_lib1',
             'email': 'user@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_ubsan_lib1',
             'email': 'user2@googlemail.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_asan_lib1',
             'email': 'user@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_asan_lib1',
             'email': 'user2@googlemail.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'afl_asan_lib1',
             'email': 'primary@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'afl_asan_lib1',
             'email': 'user@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'afl_asan_lib1',
             'email': 'user2@googlemail.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_msan_lib3',
             'email': 'user@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_ubsan_lib3',
             'email': 'user@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'libfuzzer_asan_lib3',
             'email': 'user@example.com'
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
-            'auto_cc': 1,
+            'auto_cc': 3,
             'entity_name': 'asan_lib4',
             'email': 'user@example.com'
         },
@@ -1446,168 +1453,168 @@ class OssFuzzProjectSetupTest(unittest.TestCase):
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'libfuzzer_asan_i386_lib3',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'libfuzzer_msan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'libfuzzer_ubsan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'libfuzzer_asan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'afl_asan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor1@example.com',
             'entity_name': 'libfuzzer_msan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor1@example.com',
             'entity_name': 'libfuzzer_ubsan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor1@example.com',
             'entity_name': 'libfuzzer_asan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor1@example.com',
             'entity_name': 'afl_asan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor2@example.com',
             'entity_name': 'libfuzzer_msan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor2@example.com',
             'entity_name': 'libfuzzer_ubsan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor2@example.com',
             'entity_name': 'libfuzzer_asan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'vendor2@example.com',
             'entity_name': 'afl_asan_lib6',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'primary@example.com',
             'entity_name': 'honggfuzz_asan_lib1',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'honggfuzz_asan_lib1',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user2@googlemail.com',
             'entity_name': 'honggfuzz_asan_lib1',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'primary@example.com',
             'entity_name': 'libfuzzer_asan_lib7',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'libfuzzer_asan_lib7',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'libfuzzer_nosanitizer_lib8',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'libfuzzer_nosanitizer_i386_lib8',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'primary@example.com',
             'entity_name': 'libfuzzer_nosanitizer_lib8',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'primary@example.com',
             'entity_name': 'libfuzzer_nosanitizer_i386_lib8',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'user@example.com',
             'entity_name': 'centipede_asan_lib9',
-            'auto_cc': 1
+            'auto_cc': 3
         },
         {
             'entity_kind': 1,
             'is_prefix': False,
             'email': 'primary@example.com',
             'entity_name': 'centipede_asan_lib9',
-            'auto_cc': 1
+            'auto_cc': 3
         },
     ])
 
@@ -1660,6 +1667,32 @@ class MockRequestsGet:
     else:
       self.text = None
       self.status_code = 500
+
+
+class AutoCcForExistingCcTest(unittest.TestCase):
+  """Test _auto_cc_for_existing_cc()."""
+
+  def test_cc_groups_enabled(self):
+    """Test every project CC moves to the project CC group."""
+    for auto_cc in (data_types.AutoCCType.NONE, data_types.AutoCCType.ALL,
+                    data_types.AutoCCType.SECURITY,
+                    data_types.AutoCCType.USE_CC_GROUP):
+      self.assertEqual(
+          data_types.AutoCCType.USE_CC_GROUP,
+          project_setup._auto_cc_for_existing_cc(auto_cc, use_cc_groups=True))
+
+  def test_cc_groups_disabled(self):
+    """Test only the users of a CC group change, back to a direct CC."""
+    self.assertEqual(
+        data_types.AutoCCType.ALL,
+        project_setup._auto_cc_for_existing_cc(
+            data_types.AutoCCType.USE_CC_GROUP, use_cc_groups=False))
+
+    for auto_cc in (data_types.AutoCCType.NONE, data_types.AutoCCType.ALL,
+                    data_types.AutoCCType.SECURITY):
+      self.assertEqual(
+          auto_cc,
+          project_setup._auto_cc_for_existing_cc(auto_cc, use_cc_groups=False))
 
 
 @test_utils.with_cloud_emulators('datastore')

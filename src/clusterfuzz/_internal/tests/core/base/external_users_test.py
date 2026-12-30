@@ -17,6 +17,7 @@ import datetime
 import unittest
 
 from clusterfuzz._internal.base import external_users
+from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.tests.test_libs import helpers
 from clusterfuzz._internal.tests.test_libs import test_utils
@@ -127,6 +128,13 @@ class ExternalUsersTest(unittest.TestCase):
         auto_cc=data_types.AutoCCType.NONE).put()
 
     data_types.ExternalUserPermission(
+        email='user11@example.com',
+        entity_name='job',
+        entity_kind=data_types.PermissionEntityKind.JOB,
+        is_prefix=False,
+        auto_cc=data_types.AutoCCType.USE_CC_GROUP).put()
+
+    data_types.ExternalUserPermission(
         email='uploader1@example.com',
         entity_name=None,
         entity_kind=data_types.PermissionEntityKind.UPLOADER,
@@ -137,7 +145,7 @@ class ExternalUsersTest(unittest.TestCase):
     data_types.Fuzzer(name='fuzzer').put()
     data_types.Fuzzer(name='parent', jobs=['job', 'job2', 'job3']).put()
 
-    data_types.Job(name='job').put()
+    data_types.Job(name='job', environment_string='PROJECT_NAME=project1').put()
     data_types.Job(name='job2').put()
     data_types.Job(name='job3').put()
 
@@ -310,14 +318,54 @@ class ExternalUsersTest(unittest.TestCase):
 
   def test_cc_users_for_job(self):
     """cc_users_for_job tests."""
-    result = external_users.cc_users_for_job('job', security_flag=False)
-    self.assertEqual(result, ['user2@example.com', 'user@example.com'])
+    helpers.patch(self,
+                  ['clusterfuzz._internal.config.local_config.ProjectConfig'])
+    self.mock.ProjectConfig.return_value = {
+        'issue_cc_groups.domain': 'oss-fuzz.com'
+    }
+    self._set_cc_groups_flag(True)
 
-    result = external_users.cc_users_for_job('job', security_flag=True)
+    result = external_users.cc_users_for_job('job', security_flag=False)
+    self.assertEqual(
+        result,
+        ['project1-ccs@oss-fuzz.com', 'user2@example.com', 'user@example.com'])
+
+    result = external_users.cc_users_for_job(
+        'job', security_flag=True, allow_cc_group=False)
     self.assertEqual(result, ['user2@example.com', 'user@example.com'])
 
     result = external_users.cc_users_for_job('job2', security_flag=False)
     self.assertEqual(result, ['user2@example.com', 'user3@example.com'])
+
+  def _set_cc_groups_flag(self, enabled):
+    """Sets the feature flag for the issue CC groups."""
+    data_types.FeatureFlag(
+        id=feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS.value,
+        enabled=enabled).put()
+
+  def test_cc_users_for_job_without_cc_group_config(self):
+    """Test the users of a CC group are CCed when no group is configured."""
+    self._set_cc_groups_flag(True)
+    result = external_users.cc_users_for_job('job', security_flag=False)
+    self.assertEqual(
+        result, ['user11@example.com', 'user2@example.com', 'user@example.com'])
+
+  def test_cc_users_for_job_with_cc_groups_disabled(self):
+    """Test the users of a CC group are CCed when the flag is disabled."""
+    helpers.patch(self,
+                  ['clusterfuzz._internal.config.local_config.ProjectConfig'])
+    self.mock.ProjectConfig.return_value = {
+        'issue_cc_groups.domain': 'oss-fuzz.com'
+    }
+    expected = ['user11@example.com', 'user2@example.com', 'user@example.com']
+
+    # No feature flag entity.
+    result = external_users.cc_users_for_job('job', security_flag=False)
+    self.assertEqual(result, expected)
+
+    self._set_cc_groups_flag(False)
+    result = external_users.cc_users_for_job('job', security_flag=False)
+    self.assertEqual(result, expected)
 
   def test_allowed_jobs(self):
     """Test allowed_jobs_for_user."""

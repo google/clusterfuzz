@@ -20,6 +20,8 @@ import re
 from google.cloud import ndb
 import requests
 
+from clusterfuzz._internal.base import external_users
+from clusterfuzz._internal.base import feature_flags
 from clusterfuzz._internal.base import utils
 from clusterfuzz._internal.datastore import data_types
 from clusterfuzz._internal.issue_management import issue_tracker_policy
@@ -134,6 +136,17 @@ def get_build_time(build):
 
   return datetime.datetime.strptime(
       stripped_timestamp.group(0), TIMESTAMP_FORMAT)
+
+
+def _get_issue_ccs(oss_fuzz_project):
+  """Return who to CC on a build failure issue of the project."""
+  if feature_flags.FeatureFlags.OSS_FUZZ_ISSUE_CC_GROUPS.enabled:
+    project_cc_group = external_users.get_project_cc_group(
+        oss_fuzz_project.name)
+    if project_cc_group:
+      return [project_cc_group]
+
+  return oss_fuzz_project.ccs
 
 
 def file_bug(issue_tracker, policy, project_name, build_id, ccs, build_type):
@@ -259,9 +272,9 @@ def _process_failures(projects, build_type):
               'Project %s is disabled, skipping bug filing.' % project_name)
           continue
 
-        build_failure.issue_id = file_bug(issue_tracker, policy, project_name,
-                                          build['build_id'],
-                                          oss_fuzz_project.ccs, build_type)
+        build_failure.issue_id = file_bug(
+            issue_tracker, policy, project_name, build['build_id'],
+            _get_issue_ccs(oss_fuzz_project), build_type)
       elif (build_failure.consecutive_failures -
             MIN_CONSECUTIVE_BUILD_FAILURES) % REMINDER_INTERVAL == 0:
         send_reminder(issue_tracker, build_failure.issue_id, build['build_id'])
