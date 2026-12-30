@@ -29,8 +29,14 @@ from clusterfuzz._internal.metrics import logs
 _FAIL_RETRIES = 3
 GROUP_ID_CACHE_TTL = 12 * 60 * 60  # 12 hours.
 GROUP_MEMBERSHIP_CACHE_TTL = 60 * 60  # 1 hour.
+_DIRECTORY_MEMBER_SCOPE = (
+    'https://www.googleapis.com/auth/admin.directory.group.member')
 
 _local = threading.local()
+
+
+class GoogleGroupsError(Exception):
+  """Error that is not specific to one group or one member."""
 
 
 def get_identity_api() -> discovery.Resource | None:
@@ -52,6 +58,19 @@ def get_group_settings_api() -> discovery.Resource | None:
         'groupssettings', 'v1', credentials=creds, cache_discovery=False)
 
   return _local.groups_settings_service
+
+
+def get_directory_api() -> discovery.Resource | None:
+  """Return the Admin SDK Directory API client."""
+  if not hasattr(_local, 'directory_service'):
+    creds = credentials.get_scoped_service_account_credentials(
+        [_DIRECTORY_MEMBER_SCOPE])
+    if not creds:
+      return None
+    _local.directory_service = discovery.build(
+        'admin', 'directory_v1', credentials=creds, cache_discovery=False)
+
+  return _local.directory_service
 
 
 @memoize.wrap(memoize.Memcache(GROUP_ID_CACHE_TTL))
@@ -169,28 +188,34 @@ def get_google_group_memberships(group_id: str) -> dict[str, str] | None:
     return None
 
 
-def add_member_to_group(group_id: str, member: str) -> bool:
-  """Add a new member to a google group."""
-  identity_service = get_identity_api()
+def add_member_to_group(group_email: str, member: str) -> bool:
+  """Add a new member to a google group.
+
+  This uses the Directory API instead of the Cloud Identity API. The Cloud
+  Identity API cannot add an email that has no Google account, and it reports
+  that as `Error(2028): Permission denied`. The Directory API can add it.
+
+  A credentials failure is raised instead of returned as a failed add. It
+  affects every member, so the caller should stop instead of retrying each one.
+  """
+  directory_service = get_directory_api()
+  if not directory_service:
+    raise GoogleGroupsError('No credentials for the Directory API.')
 
   try:
-    # Create a membership object with a role type MEMBER
-    membership = {
-        'preferredMemberKey': {
-            'id': member
-        },
-        'roles': {
-            'name': 'MEMBER',
-        }
-    }
-    # Create a membership using the group ID and the membership object
-    response = identity_service.groups().memberships().create(
-        parent=group_id, body=membership).execute(num_retries=_FAIL_RETRIES)
+    membership = {'email': member, 'role': 'MEMBER'}
+    response = directory_service.members().insert(
+        groupKey=group_email,
+        body=membership).execute(num_retries=_FAIL_RETRIES)
     logs.info(
-        f'Added {member} to google group {group_id}', request_response=response)
+        f'Added {member} to google group {group_email}',
+        request_response=response)
     return True
-  except errors.HttpError:
-    logs.error(f'Failed to add {member} to google group {group_id}')
+  except errors.HttpError as e:
+    if e.resp.status == 409:
+      logs.info(f'{member} is already a member of google group {group_email}')
+      return True
+    logs.error(f'Failed to add {member} to google group {group_email}: {e}')
     return False
 
 

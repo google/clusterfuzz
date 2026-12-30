@@ -68,9 +68,9 @@ def normalize_email_for_group(email: str | None) -> str | None:
     delay=_API_DELAY,
     function='cron.oss_fuzz_cc_groups._add_member_with_retry',
     retry_on_false=True)
-def _add_member_with_retry(group_id, member):
+def _add_member_with_retry(group_email, member):
   """Add a member to a group with retry."""
-  return google_groups.add_member_to_group(group_id, member)
+  return google_groups.add_member_to_group(group_email, member)
 
 
 @retry.wrap(
@@ -128,7 +128,7 @@ def sync_project_cc_group(project_name: str,
   for member in to_add:
     if not member:
       continue
-    _add_member_with_retry(group_id, member)
+    _add_member_with_retry(group_name, member)
 
   for member in to_delete:
     # Ignore the SA that created the group from members to delete.
