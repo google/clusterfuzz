@@ -16,7 +16,6 @@
 import threading
 from urllib import parse
 
-from google.auth import exceptions as auth_exceptions
 from googleapiclient import discovery
 from googleapiclient import errors
 
@@ -34,6 +33,10 @@ _DIRECTORY_MEMBER_SCOPE = (
     'https://www.googleapis.com/auth/admin.directory.group.member')
 
 _local = threading.local()
+
+
+class GoogleGroupsError(Exception):
+  """Error that is not specific to one group or one member."""
 
 
 def get_identity_api() -> discovery.Resource | None:
@@ -191,14 +194,15 @@ def add_member_to_group(group_email: str, member: str) -> bool:
   This uses the Directory API instead of the Cloud Identity API. The Cloud
   Identity API cannot add an email that has no Google account, and it reports
   that as `Error(2028): Permission denied`. The Directory API can add it.
-  """
-  try:
-    directory_service = get_directory_api()
-    if not directory_service:
-      logs.error(f'Failed to add {member} to google group {group_email}: '
-                 'no credentials for the Directory API.')
-      return False
 
+  A credentials failure is raised instead of returned as a failed add. It
+  affects every member, so the caller should stop instead of retrying each one.
+  """
+  directory_service = get_directory_api()
+  if not directory_service:
+    raise GoogleGroupsError('No credentials for the Directory API.')
+
+  try:
     membership = {'email': member, 'role': 'MEMBER'}
     response = directory_service.members().insert(
         groupKey=group_email,
@@ -211,9 +215,6 @@ def add_member_to_group(group_email: str, member: str) -> bool:
     if e.resp.status == 409:
       logs.info(f'{member} is already a member of google group {group_email}')
       return True
-    logs.error(f'Failed to add {member} to google group {group_email}: {e}')
-    return False
-  except auth_exceptions.GoogleAuthError as e:
     logs.error(f'Failed to add {member} to google group {group_email}: {e}')
     return False
 

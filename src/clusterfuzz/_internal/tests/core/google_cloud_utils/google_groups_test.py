@@ -126,22 +126,29 @@ class AddMemberToGroupTest(DirectoryApiTestBase):
     self.assertIn('Not Authorized to access this resource/api', message)
 
   def test_no_credentials(self):
-    """Test missing credentials fail without calling the API."""
+    """Test missing credentials raise without calling the API."""
     self.mock.get_scoped_service_account_credentials.return_value = None
 
-    self.assertFalse(google_groups.add_member_to_group(_GROUP_EMAIL, _MEMBER))
+    with self.assertRaises(google_groups.GoogleGroupsError):
+      google_groups.add_member_to_group(_GROUP_EMAIL, _MEMBER)
     self.insert.assert_not_called()
-    self.mock.error.assert_called_once()
 
   def test_credentials_error(self):
-    """Test a credentials error fails without calling the API."""
+    """Test a credentials error is raised without calling the API."""
     self.mock.get_scoped_service_account_credentials.side_effect = (
         auth_exceptions.RefreshError('denied'))
 
-    self.assertFalse(google_groups.add_member_to_group(_GROUP_EMAIL, _MEMBER))
+    with self.assertRaises(auth_exceptions.RefreshError):
+      google_groups.add_member_to_group(_GROUP_EMAIL, _MEMBER)
     self.insert.assert_not_called()
-    self.mock.error.assert_called_once()
-    self.assertIn('denied', self.mock.error.call_args[0][0])
+
+  def test_credentials_error_on_request(self):
+    """Test a credentials error during the request is raised."""
+    self.insert.return_value.execute.side_effect = (
+        auth_exceptions.RefreshError('expired'))
+
+    with self.assertRaises(auth_exceptions.RefreshError):
+      google_groups.add_member_to_group(_GROUP_EMAIL, _MEMBER)
 
   def test_does_not_use_cloud_identity_api(self):
     """Test the Cloud Identity API client is not built to add a member."""

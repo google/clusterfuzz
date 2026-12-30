@@ -14,7 +14,9 @@
 """Tests for oss_fuzz_cc_groups cron."""
 
 import unittest
+from unittest import mock
 
+from google.auth import exceptions as auth_exceptions
 import parameterized
 
 from clusterfuzz._internal.cron import oss_fuzz_cc_groups
@@ -115,6 +117,29 @@ class OssFuzzCcGroupsTest(unittest.TestCase):
 
     self.assertTrue(oss_fuzz_cc_groups.main())
     self.mock.add_member_to_group.assert_not_called()
+    self.mock.delete_google_group_membership.assert_not_called()
+
+  def test_add_member_credentials_error(self):
+    """Test a credentials error on add stops the cron at the first member."""
+    data_types.OssFuzzProject(
+        name='project1', ccs=['member1@example.com',
+                              'member2@example.com']).put()
+    self.mock.get_group_id.return_value = 'group1_id'
+    self.mock.get_google_group_memberships.return_value = {
+        'creator@developer.gserviceaccount.com': 'membership_creator',
+        'other@example.com': 'membership_other',
+    }
+    self.mock.add_member_to_group.side_effect = (
+        auth_exceptions.RefreshError('denied'))
+
+    with mock.patch('clusterfuzz._internal.base.retry.sleep'):
+      with self.assertRaises(auth_exceptions.RefreshError):
+        oss_fuzz_cc_groups.main()
+
+    # Only the first member is tried, with the retries of the wrapper.
+    calls = self.mock.add_member_to_group.call_args_list
+    self.assertEqual(len(calls), 4)
+    self.assertEqual(len({call.args for call in calls}), 1)
     self.mock.delete_google_group_membership.assert_not_called()
 
   def test_skip_creator_sa_deletion_only(self):
