@@ -81,3 +81,28 @@ class IsSecurityIssueTest(unittest.TestCase):
         ):
           self.assertTrue(
               crash_analyzer.is_security_issue(stacktrace, crash_type, ''))
+
+
+class IsMemoryToolCrashTest(unittest.TestCase):
+  """Tests is_memory_tool_crash Android signal check."""
+
+  def setUp(self):
+    test_helpers.patch_environ(self)
+    test_helpers.patch(
+        self, ['clusterfuzz._internal.system.environment.is_android'])
+    self.mock.is_android.return_value = True
+
+  def test_android_signal_fault_addr(self):
+    """A genuine Android signal crash is still detected."""
+    stacktrace = 'signal 11 (SIGSEGV), code 1, fault addr 0x0\n'
+    self.assertTrue(crash_analyzer.is_memory_tool_crash(stacktrace))
+
+  def test_android_signal_markers_out_of_order(self):
+    """Markers in the wrong order do not match."""
+    stacktrace = 'fault addr 0x0 (SIGSEGV) signal 11\n'
+    self.assertFalse(crash_analyzer.is_memory_tool_crash(stacktrace))
+
+  def test_android_signal_long_near_miss(self):
+    """Long near-miss output completes instead of backtracking."""
+    stacktrace = 'signal (SIG x ' * 10000
+    self.assertFalse(crash_analyzer.is_memory_tool_crash(stacktrace))
