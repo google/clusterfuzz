@@ -62,8 +62,9 @@ ASAN_REGEX = re.compile(
     r'.*ERROR: (HWAddressSanitizer|AddressSanitizer)[: ]*[ ]*([^(:;]+)')
 ASSERT_REGEX = re.compile(
     r'(?:\[.*?\]|.*\.(?:%s):.*)?' % ('|'.join(C_CPP_EXTENSIONS)) +
-    r'\s*(?:(?:DEBUG )?ASSERT(?:ION)? FAIL(?:URE|ED)'
-    r'(?:\s+at\s+\([^)]+\))?|panic): (.*)', re.IGNORECASE)
+    r'\s*(?:ASSERT(?:ION)? FAIL(?:URE|ED)|panic): (.*)', re.IGNORECASE)
+ASSERT_REGEX_FUCHSIA = re.compile(
+    r'\s*(?:DEBUG )?ASSERT FAILED at \([^)]+\): (.*)')
 ASSERT_REGEX_GOOGLE = re.compile(GOOGLE_LOG_FATAL_PREFIX +
                                  r'.*assertion failed at\s.*\sin\s*.*: (.*)')
 ASSERT_REGEX_GLIBC = re.compile(

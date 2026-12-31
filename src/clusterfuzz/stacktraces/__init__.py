@@ -479,6 +479,7 @@ class StackParser:
           if not RUST_ASSERT_MULTILINE_REGEX.match(line):
             self.match_assert(line, state, RUST_ASSERT_MESSAGE_REGEX)
         self.match_assert(line, state, ASSERT_REGEX)
+        self.match_assert(line, state, ASSERT_REGEX_FUCHSIA)
         self.match_assert(line, state, ASSERT_REGEX_GOOGLE, group=2)
         self.match_assert(line, state, ASSERT_REGEX_GLIBC)
         self.match_assert(line, state, ASSERT_REGEX_GLIBC_SUFFIXED)
