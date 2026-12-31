@@ -227,6 +227,27 @@ def is_check_failure_crash(stacktrace):
   return False
 
 
+def _is_android_signal_crash(stacktrace):
+  """Return true for an Android signal crash with a fault address.
+
+  This is an ordered substring search for the same markers the previous
+  regex required ('signal', then '(SIG', then 'fault addr '), in the same
+  order. The regex used greedy '.*' between the markers with DOTALL, which
+  backtracks superlinearly on long near-miss output that repeats the early
+  markers without ever completing the match. Substring searches are linear,
+  so a long logcat/crash output cannot stall crash analysis. The trailing
+  space after 'fault addr' is kept because the old capture group could be
+  empty, so that space was the only required character after 'addr'.
+  """
+  signal_index = stacktrace.find('signal')
+  if signal_index == -1:
+    return False
+  sig_index = stacktrace.find('(SIG', signal_index + len('signal'))
+  if sig_index == -1:
+    return False
+  return stacktrace.find('fault addr ', sig_index + len('(SIG')) != -1
+
+
 def is_memory_tool_crash(stacktrace):
   """Return true if it is a memory debugging tool crash."""
   # Job-specific generic checks.
@@ -235,9 +256,7 @@ def is_memory_tool_crash(stacktrace):
     return True
 
   # Android specific check.
-  # FIXME: Share this regex with stack_analyzer.
-  if (environment.is_android() and
-      re.match(r'.*signal.*\(SIG.*fault addr ([^ ]*)', stacktrace, re.DOTALL)):
+  if environment.is_android() and _is_android_signal_crash(stacktrace):
     return True
 
   # Check if we have a complete stacktrace by location stacktrace end marker.
