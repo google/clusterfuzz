@@ -1917,6 +1917,47 @@ class StackAnalyzerTestcase(unittest.TestCase):
                                   expected_state, expected_stacktrace,
                                   expected_security_flag)
 
+  def test_fuchsia_asan_ansi_and_relative_compiler_rt(self):
+    """Test Fuchsia ASan with ANSI escapes and relative compiler-rt paths."""
+    data = self._read_test_data('fuchsia_asan_ansi.txt')
+    expected_type = 'Heap-use-after-free\nREAD 8'
+    expected_state = ('CodecBuffer::base\n'
+                      'CodecBuffer::base\n'
+                      'BufferPool::AllocateBuffer\n')
+    expected_address = '0x28c64723be20'
+    expected_stacktrace = data
+    expected_security_flag = True
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_fuchsia_zx_assert(self):
+    """Test Fuchsia ZX_ASSERT / ZX_DEBUG_ASSERT failure parsing."""
+    environment.set_value('ASSERTS_HAVE_SECURITY_IMPLICATION', False)
+
+    data = self._read_test_data('fuchsia_zx_assert.txt')
+    expected_type = 'ASSERT'
+    expected_address = ''
+    expected_state = ('buffer->size() >= total_plane_size\n'
+                      'LinearBufferManager::ProcessOutputSurface\n'
+                      'CodecAdapterVaApiDecoder::ProcessOutput\n')
+    expected_stacktrace = data
+    expected_security_flag = False
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+    debug_assert = (
+        'DEBUG ASSERT FAILED at (../../src/foo/bar.cc:42): x != nullptr\n'
+        '==1== ERROR: libFuzzer: deadly signal\n'
+        '   #0 0x1000 in __zx_panic(const char*) '
+        '../../sdk/lib/zircon-assert/zx_panic_libc.cc:59 <libc.so>+0x10\n'
+        '   #1 0x2000 in Foo::Check() ../../src/foo/bar.cc:42 '
+        '<<application>>+0x20\n')
+    parsed = StackParser().parse(debug_assert)
+    self.assertEqual(parsed.crash_type, 'ASSERT')
+    self.assertEqual(parsed.crash_state, 'x != nullptr\nFoo::Check\n')
+
   def test_windows_asan_divide_by_zero(self):
     """Test for Windows ASan divide by zero crashes."""
     data = self._read_test_data('windows_asan_divide_by_zero.txt')
@@ -3749,6 +3790,80 @@ class StackAnalyzerTestcase(unittest.TestCase):
     self._validate_get_crash_data(data, expected_type, expected_address,
                                   expected_state, expected_stacktrace,
                                   expected_security_flag)
+
+  def test_rust_panic_multiline_fuchsia(self):
+    """Test Rust 1.73+ two-line panic format with Rust backtrace on Fuchsia."""
+    environment.set_value('ASSERTS_HAVE_SECURITY_IMPLICATION', False)
+
+    data = self._read_test_data('rust_panic_multiline_fuchsia.txt')
+    expected_type = 'ASSERT'
+    expected_address = ''
+    expected_state = ('called `Option::unwrap()` on a `None` value\n'
+                      'my_crate::object_manager::ObjectManager::'
+                      'root_parent_store\n'
+                      'my_crate::journal::Journal::'
+                      'zero_journal_before_checkpoint\n')
+    expected_stacktrace = data
+    expected_security_flag = False
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_rust_panic_multiline_fuchsia_asan(self):
+    """Test Rust 1.73+ two-line panic format with ASan unwinding on Fuchsia."""
+    environment.set_value('ASSERTS_HAVE_SECURITY_IMPLICATION', False)
+
+    data = self._read_test_data('rust_panic_multiline_fuchsia_asan.txt')
+    expected_type = 'ASSERT'
+    expected_address = ''
+    expected_state = ('called `Result::unwrap()` on an `Err` value: '
+                      'the size limit has been reached\n'
+                      'my_crate::writer::JournalWriter::write_record\n'
+                      'my_crate::fuzz_journal\n')
+    expected_stacktrace = data
+    expected_security_flag = False
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_rust_panic_multiline_edge_cases(self):
+    """Test Rust 1.73+ two-line panic variants and empty-message handling."""
+    # Rust 1.73-1.88 format without thread ID.
+    no_tid = ("thread 'main' panicked at src/lib.rs:10:5:\n"
+              'index out of bounds: the len is 3 but the index is 4\n'
+              '   #0 0x1000 in my_crate::parse src/lib.rs:10\n')
+    parsed = StackParser().parse(no_tid)
+    self.assertEqual(parsed.crash_type, 'ASSERT')
+    self.assertEqual(
+        parsed.crash_state,
+        'index out of bounds: the len is 3 but the index is 4\n'
+        'my_crate::parse\n')
+
+    # assertion failed: prefix is still stripped by ASSERT_REGEX.
+    assert_failed = ("thread 'worker' (2) panicked at src/dev.rs:139:9:\n"
+                     'assertion failed: block_size.is_aligned(offset)\n'
+                     '   #0 0x1000 in my_crate::read src/dev.rs:139\n')
+    parsed = StackParser().parse(assert_failed)
+    self.assertEqual(parsed.crash_type, 'ASSERT')
+    self.assertEqual(parsed.crash_state,
+                     'block_size.is_aligned(offset)\nmy_crate::read\n')
+
+    # Empty panic message must not treat 'stack backtrace:' as the message.
+    empty_msg = ("thread 'main' panicked at src/lib.rs:10:5:\n"
+                 '\n'
+                 'stack backtrace:\n'
+                 '   #0 0x1000 in my_crate::foo src/lib.rs:10\n'
+                 '   #1 0x2000 in my_crate::bar src/lib.rs:20\n')
+    parsed = StackParser().parse(empty_msg)
+    self.assertEqual(parsed.crash_type, 'ASSERT')
+    self.assertEqual(parsed.crash_state, 'my_crate::foo\nmy_crate::bar\n')
+
+    # ReDoS check for long malformed Rust panic / ANSI lines.
+    adversarial = ("thread 'a' panicked at " + '1:' * 25000 + 'x\n' + '\x1b[' +
+                   '0;' * 25000 + 'x\n')
+    with _cpu_time_limit(1.0):
+      parsed = StackParser().parse(adversarial)
+    self.assertEqual(parsed.crash_type, '')
 
   def test_rust_oom(self):
     """Test for out of memory in Rust."""

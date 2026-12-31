@@ -1,0 +1,30 @@
+Running: data/test_input
+
+thread 'executor_worker' (13454) panicked at ../../src/storage/fxfs/src/object_store/journal/writer.rs:59:43:
+called `Result::unwrap()` on an `Err` value: the size limit has been reached
+==77502== ERROR: libFuzzer: deadly signal
+NOTE: libFuzzer has rudimentary signal handlers.
+      Combine libFuzzer with AddressSanitizer or similar for better crash reports.
+SUMMARY: libFuzzer: deadly signal
+   #0    0x000023cf65877931 in __sanitizer_print_stack_trace() compiler-rt/lib/asan/asan_stack.cpp:87 <libclang_rt.asan.so>+0x6c931[m
+   #1    0x000023cf658778de in UnwindImpl() compiler-rt/lib/asan/asan_stack.cpp:77 <libclang_rt.asan.so>+0x6c8de[m
+   #2    0x000023cf6587795e in __sanitizer_print_stack_trace() compiler-rt/lib/asan/asan_stack.cpp:87 <libclang_rt.asan.so>+0x6c95e[m
+   #3    0x0000225159f68c78 in PrintStackTrace() compiler-rt/lib/fuzzer/FuzzerUtil.cpp:210 <<application>>+0x1e8c78[m
+   #4    0x0000225159f4bf33 in fuzzer::Fuzzer::CrashCallback() compiler-rt/lib/fuzzer/FuzzerLoop.cpp:233 <<application>>+0x1cbf33[m
+   #5    0x0000225159f68ea8 in fuzzer::(anonymous namespace)::StaticCrashHandler() compiler-rt/lib/fuzzer/FuzzerUtilFuchsia.cpp:205 <<application>>+0x1e8ea8[m
+   #6    0x0000225159f68e93 in CrashTrampolineAsm <<application>>+0x1e8e93[m
+   #7    0x000041a29da30cdf in __fuchsia_user_libc_asan::__abort_impl__() ../../sdk/lib/c/stdlib/abort.cc:13 <libc.so>+0x97cdf[m
+   #8    0x00002382922217b8 in std::sys::pal::unix::abort_internal() library/std/src/sys/pal/unix/mod.rs:305 <libstd-3a7b5574355a6894.so>+0xa67b8[m
+   #9    0x000023829221dca8 in std::process::abort() library/std/src/process.rs:2657 <libstd-3a7b5574355a6894.so>+0xa2ca8[m
+   #10   0x00002382921fee18 in std::rt::__rust_abort() library/std/src/rt.rs:33 <libstd-3a7b5574355a6894.so>+0x83e18[m
+   #11   0x0000238292237658 in panic_abort::__rust_start_panic(&mut dyn alloc::panicking::PanicPayload) library/panic_abort/src/lib.rs:46 <libstd-3a7b5574355a6894.so>+0xbc658[m
+   #12   0x00002382921fed6c in std::panicking::rust_panic(&mut dyn alloc::panicking::PanicPayload) library/std/src/panicking.rs:893 <libstd-3a7b5574355a6894.so>+0x83d6c[m
+   #13   0x000023829221dfc3 in std::panicking::panic_with_hook(&mut dyn alloc::panicking::PanicPayload, core::panic::location::Location*, bool, bool) library/std/src/panicking.rs:846 <libstd-3a7b5574355a6894.so>+0xa2fc3[m
+   #14   0x00002382921fdbbf in std::panicking::panic_handler::λ() library/std/src/panicking.rs:695 <libstd-3a7b5574355a6894.so>+0x82bbf[m
+   #15   0x00002382921f63a8 in std::sys::backtrace::__rust_end_short_backtrace<std::panicking::panic_handler::{closure_env#0}, !>(std::panicking::panic_handler::{closure_env#0}) library/std/src/sys/backtrace.rs:182 <libstd-3a7b5574355a6894.so>+0x7b3a8[m
+   #16   0x00002382921fef1b in std::panicking::panic_handler(core::panic::panic_info::PanicInfo*) library/std/src/panicking.rs:686 <libstd-3a7b5574355a6894.so>+0x83f1b[m
+   #17   0x0000238292271f2a in core::panicking::panic_fmt(core::fmt::Arguments) library/core/src/panicking.rs:80 <libstd-3a7b5574355a6894.so>+0xf6f2a[m
+   #18   0x00002382922793d0 in core::result::unwrap_failed::unwrap_failed_inner(&str, &dyn core::fmt::Debug) library/core/src/result.rs:1946 <libstd-3a7b5574355a6894.so>+0xfe3d0[m
+   #19   0x000022515a6f71b2 in core::result::unwrap_failed<anyhow::Error>(&str, anyhow::Error) /b/s/w/ir/x/w/rust-rust/library/core/src/result.rs:1948 <<application>>+0x9771b2[m
+   #20   0x0000225159f9820e in my_crate::writer::JournalWriter::write_record(my_crate::writer::JournalWriter*) ../../src/storage/fxfs/src/object_store/journal/writer.rs:59 <<application>>+0x21820e[m
+   #21   0x000022515ad88d0c in my_crate::fuzz_journal(unsigned char const*, unsigned long) ../../src/storage/fxfs/src/object_store/journal.rs:5812 <<application>>+0x1008d0c[m
