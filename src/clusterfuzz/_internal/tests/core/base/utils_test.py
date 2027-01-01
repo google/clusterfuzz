@@ -753,6 +753,27 @@ class CreateTempFileTest(unittest.TestCase):
       self.assertTrue(file_path.endswith('_suffix'))
 
 
+class ReadDataFromFileTest(unittest.TestCase):
+  """Tests for read_data_from_file."""
+
+  def _read(self, content):
+    with tempfile.TemporaryDirectory() as tmpdir:
+      file_path = os.path.join(tmpdir, 'data')
+      with open(file_path, 'wb') as file_handle:
+        file_handle.write(content)
+      return utils.read_data_from_file(file_path)
+
+  def test_valid_literal(self):
+    self.assertEqual(self._read(b'1700000000'), 1700000000)
+
+  def test_malformed_literal_returns_none(self):
+    # ast.literal_eval raises ValueError for a bare name.
+    self.assertIsNone(self._read(b'not_a_timestamp'))
+
+  def test_non_utf8_returns_none(self):
+    self.assertIsNone(self._read(b'\xff\xfe\x00bad'))
+
+
 class GetInstanceNameTest(unittest.TestCase):
   """Tests for get_instance_name."""
 

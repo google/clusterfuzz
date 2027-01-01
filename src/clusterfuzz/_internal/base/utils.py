@@ -725,7 +725,7 @@ def read_data_from_file(file_path, eval_data=True, default=None):
 
   try:
     return ast.literal_eval(file_content.decode('utf-8'))
-  except (SyntaxError, TypeError):
+  except (SyntaxError, TypeError, ValueError, UnicodeDecodeError):
     return None
 
 
