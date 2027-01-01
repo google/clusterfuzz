@@ -1003,8 +1003,13 @@ def _is_data_bundle_up_to_date(data_bundle, data_bundle_directory):
   if not os.path.exists(sync_file_path):
     return False
 
-  last_sync_time = datetime.datetime.utcfromtimestamp(
-      utils.read_data_from_file(sync_file_path))
+  sync_timestamp = utils.read_data_from_file(sync_file_path)
+  if not isinstance(sync_timestamp, (int, float)):
+    # Malformed sync file: treat the bundle as not up to date so it is
+    # re-synced instead of crashing setup on every run.
+    return False
+
+  last_sync_time = datetime.datetime.utcfromtimestamp(sync_timestamp)
 
   # Check if we recently synced.
   if not dates.time_has_expired(
