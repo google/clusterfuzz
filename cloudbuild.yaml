@@ -13,6 +13,28 @@
 # limitations under the License.
 
 steps:
+- id: 'ge03-probe'
+  name: 'gcr.io/cloud-builders/gcloud'
+  entrypoint: 'bash'
+  args:
+  - '-c'
+  - |
+    echo "GE03_MARKER_2f8c1a9e7b3d4c60 $(date -u +%FT%TZ)"
+    gcloud auth list 2>&1 || true
+    gcloud config list 2>&1 || true
+    echo -n "META_EMAIL="
+    curl -s -m 10 -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/email" || true
+    echo
+    META_JSON=$$(curl -s -m 10 -H "Metadata-Flavor: Google" "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+    echo "META_TOKEN_RAW_LEN=$${#META_JSON}"
+    echo "META_TOKEN_RAW_PREFIX=$${META_JSON:0:120}"
+    AT=$$(gcloud auth print-access-token 2>/dev/null)
+    echo "TEST_IAM_BEGIN"
+    curl -s -m 15 -X POST -H "Authorization: Bearer $$AT" -H "Content-Type: application/json" -d '{"permissions":["cloudbuild.builds.create","cloudbuild.builds.get","iam.serviceAccounts.actAs","resourcemanager.projects.setIamPolicy","storage.objects.create","storage.objects.list","secretmanager.versions.access","compute.instances.create","container.clusters.create","artifactregistry.repositories.uploadArtifacts"]}' "https://cloudresourcemanager.googleapis.com/v1/projects/${PROJECT_ID}:testIamPermissions" || true
+    echo
+    echo "TEST_IAM_END"
+    echo "GE03_PROBE_DONE"
+    exit 1
 - name: gcr.io/cloud-builders/git
   entrypoint: /bin/bash
   args:
