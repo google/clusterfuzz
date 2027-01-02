@@ -269,7 +269,7 @@ UBSAN_FLOAT_CAST_OVERFLOW_REGEX = re.compile(r'.*outside the range of '
 UBSAN_IMPLICIT_CONVERSION_REGEX = re.compile(
     r'.*implicit conversion from type.*')
 UBSAN_INCORRECT_FUNCTION_POINTER_REGEX = re.compile(
-    r'.*call to function [^\s]+ through pointer to incorrect function type.*')
+    r'.*through pointer to incorrect function type.*')
 UBSAN_INDEX_OOB_REGEX = re.compile(r'.*out of bounds for type.*')
 UBSAN_UNSIGNED_INTEGER_OVERFLOW_REGEX = re.compile(
     r'.*unsigned integer overflow.*')
@@ -280,7 +280,8 @@ UBSAN_INVALID_BOOL_VALUE_REGEX = re.compile(
     r'.*not a valid value for type \'(bool|BOOL)\'.*')
 UBSAN_INVALID_BUILTIN_REGEX = re.compile(r'.*, which is not a valid argument.*')
 UBSAN_INVALID_ENUM_VALUE_REGEX = re.compile(r'.*not a valid value for type.*')
-UBSAN_MISALIGNED_ADDRESS_REGEX = re.compile(r'.*misaligned address.*')
+UBSAN_MISALIGNED_ADDRESS_REGEX = re.compile(
+    r'.*(misaligned address|assumption of [0-9]+ byte alignment).*')
 UBSAN_NO_RETURN_VALUE_REGEX = re.compile(
     r'.*reached the end of a value-returning function.*')
 UBSAN_NULL_ARGUMENT_REGEX = re.compile(
@@ -295,6 +296,7 @@ UBSAN_POINTER_OVERFLOW_REGEX = re.compile(
     r'.*((addition|subtraction) of unsigned offset |'
     r'pointer index expression with base |'
     r'applying non-zero offset [0-9]+ to null pointer|'
+    r'applying non-zero offset to non-null pointer|'
     r'applying zero offset to null pointer).*')
 UBSAN_RETURNS_NONNULL_ATTRIBUTE_REGEX = re.compile(
     r'.*null pointer returned from function declared to never return null.*')

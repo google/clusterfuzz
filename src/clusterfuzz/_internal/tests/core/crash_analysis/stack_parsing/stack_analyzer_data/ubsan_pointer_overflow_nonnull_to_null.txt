@@ -1,0 +1,10 @@
+/src/project/project.cc:20:50: runtime error: applying non-zero offset to non-null pointer 0x7ffd6d194e87 produced null pointer
+    #0 0x55bc06f3b445 in project::Reader::Advance(unsigned long) /src/project/project.cc:20:50
+    #1 0x55bc06f3b282 in project::Reader::Skip() /src/project/project.cc:21:25
+    #2 0x55bc06f3afc9 in project::ParseInput(int, char*) /src/project/project.cc:35:32
+    #3 0x55bc06f3b162 in main /src/project/project.cc:43:18
+    #4 0x7f6b8e47c249  (/lib/x86_64-linux-gnu/libc.so.6+0x27249)
+    #5 0x7f6b8e47c304 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x27304)
+    #6 0x55bc06f11380 in _start (/tmp/a+0x5380)
+
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /src/project/project.cc:20:50 in 

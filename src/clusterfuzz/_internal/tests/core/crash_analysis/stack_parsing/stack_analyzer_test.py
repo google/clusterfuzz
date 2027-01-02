@@ -403,6 +403,22 @@ class StackAnalyzerTestcase(unittest.TestCase):
                                   expected_state, expected_stacktrace,
                                   expected_security_flag)
 
+  def test_ubsan_incorrect_function_pointer_type_with_args(self):
+    """Test the incorrect function pointer type format with a C++ signature."""
+    data = self._read_test_data(
+        'ubsan_incorrect_function_pointer_type_with_args.txt')
+    expected_type = 'Incorrect-function-pointer-type'
+    expected_address = ''
+    expected_state = ('project::Registry::Call\n'
+                      'project::Registry::Dispatch\n'
+                      'project::ParseInput\n')
+    expected_stacktrace = data
+    expected_security_flag = True
+
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
   def test_ubsan_index_oob(self):
     """Test the ubsan index out-of-bounds format."""
     data = self._read_test_data('ubsan_index_oob.txt')
@@ -469,6 +485,21 @@ class StackAnalyzerTestcase(unittest.TestCase):
                       'decode_simple_internal\n'
                       'decode_simple_receive_frame\n')
     expected_address = ''
+    expected_stacktrace = data
+    expected_security_flag = False
+
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_ubsan_misaligned_address_assumption(self):
+    """Test the ubsan alignment assumption format."""
+    data = self._read_test_data('ubsan_misaligned_address_assumption.txt')
+    expected_type = 'Misaligned-address'
+    expected_address = ''
+    expected_state = ('project::Reader::Aligned\n'
+                      'project::Reader::ReadHeader\n'
+                      'project::ParseInput\n')
     expected_stacktrace = data
     expected_security_flag = False
 
@@ -616,6 +647,21 @@ class StackAnalyzerTestcase(unittest.TestCase):
     expected_state = ('courgette::DisassemblerWin32::ParseRelocs\n'
                       'courgette::DisassemblerWin32::ExtractAbs32Locations\n'
                       'courgette::Disassembler::CreateProgram\n')
+    expected_stacktrace = data
+    expected_security_flag = False
+
+    self._validate_get_crash_data(data, expected_type, expected_address,
+                                  expected_state, expected_stacktrace,
+                                  expected_security_flag)
+
+  def test_ubsan_pointer_overflow_nonnull_to_null(self):
+    """Test the non-null pointer becoming null case for pointer overflow."""
+    data = self._read_test_data('ubsan_pointer_overflow_nonnull_to_null.txt')
+    expected_type = 'Pointer-overflow'
+    expected_address = ''
+    expected_state = ('project::Reader::Advance\n'
+                      'project::Reader::Skip\n'
+                      'project::ParseInput\n')
     expected_stacktrace = data
     expected_security_flag = False
 
