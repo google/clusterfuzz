@@ -1,0 +1,11 @@
+/src/project/project.cc:12:5: runtime error: call to function project::OnEvent(int, char const*) through pointer to incorrect function type 'void (*)(long)'
+/src/project/project.cc:7: note: project::OnEvent(int, char const*) defined here
+    #0 0x6452a44bc37d in project::Registry::Call(void*) /src/project/project.cc:12:5
+    #1 0x6452a44bc21d in project::Registry::Dispatch() /src/project/project.cc:14:21
+    #2 0x6452a44bbfb6 in project::ParseInput(int, char*) /src/project/project.cc:34:29
+    #3 0x6452a44bc162 in main /src/project/project.cc:43:18
+    #4 0x7321828ba249  (/lib/x86_64-linux-gnu/libc.so.6+0x27249)
+    #5 0x7321828ba304 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x27304)
+    #6 0x6452a4492380 in _start (/tmp/a+0x5380)
+
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /src/project/project.cc:12:5 in 

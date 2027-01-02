@@ -1,0 +1,13 @@
+/src/project/project.cc:22:60: runtime error: assumption of 16 byte alignment for pointer of type 'char *' failed
+0x7ffdab599e87: note: address is 1 aligned, misalignment offset is 7 bytes
+ 70 2f 61 00 32  00 55 56 5f 54 4f 4f 4c  5f 42 49 4e 5f 44 49 52  3d 2f 75 73 72 2f 6c 6f  63 61 6c
+             ^ 
+    #0 0x5765389a44c2 in project::Reader::Aligned(char*) /src/project/project.cc:22:35
+    #1 0x5765389a42df in project::Reader::ReadHeader() /src/project/project.cc:24:12
+    #2 0x5765389a3fe5 in project::ParseInput(int, char*) /src/project/project.cc:36:32
+    #3 0x5765389a4162 in main /src/project/project.cc:43:18
+    #4 0x7dcd13d2e249  (/lib/x86_64-linux-gnu/libc.so.6+0x27249)
+    #5 0x7dcd13d2e304 in __libc_start_main (/lib/x86_64-linux-gnu/libc.so.6+0x27304)
+    #6 0x57653897a380 in _start (/tmp/a+0x5380)
+
+SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior /src/project/project.cc:22:60 in 
